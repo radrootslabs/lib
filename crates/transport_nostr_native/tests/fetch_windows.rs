@@ -20,8 +20,10 @@ use std::{
 use tokio::net::TcpListener;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn real_capped_eose_preserves_received_ties_and_yields_explicit_older_history() {
+    const EVENTS_PER_BATCH: usize = 32;
+
     let keys =
         Keys::parse("0000000000000000000000000000000000000000000000000000000000000001").unwrap();
     let mut history = (0..1001)
@@ -61,10 +63,11 @@ async fn real_capped_eose_preserves_received_ties_and_yields_explicit_older_hist
             server_calls.fetch_add(1, Ordering::SeqCst);
             assert_eq!(request[2]["limit"], 1000);
             let until = request[2]["until"].as_u64().unwrap_or(u64::MAX);
-            for event in history
+            for (index, event) in history
                 .iter()
                 .filter(|event| event["created_at"].as_u64().unwrap() <= until)
                 .take(1000)
+                .enumerate()
             {
                 socket
                     .send(Message::Text(
@@ -74,6 +77,10 @@ async fn real_capped_eose_preserves_received_ties_and_yields_explicit_older_hist
                     ))
                     .await
                     .unwrap();
+                if (index + 1).is_multiple_of(EVENTS_PER_BATCH) {
+                    // Allow the socket and original-event collector to drain between bursts.
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
             }
             socket
                 .send(Message::Text(
@@ -157,4 +164,7 @@ async fn real_capped_eose_preserves_received_ties_and_yields_explicit_older_hist
     .await
     .unwrap();
     server.abort();
+    if let Err(error) = server.await {
+        assert!(error.is_cancelled(), "loopback relay task failed: {error}");
+    }
 }

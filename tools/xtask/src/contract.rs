@@ -4147,7 +4147,7 @@ fn validate_release_record(
 
 fn validate_sqlite_runtime_contract(workspace_root: &Path) -> Result<(), String> {
     const PACKAGE_NAME: &str = "libsqlite3-sys";
-    const PACKAGE_VERSION: &str = "0.37.0";
+    const PACKAGE_VERSION: &str = "0.40.0";
     const PACKAGE_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
     const ACTIVATION_ROUTE: [&str; 3] = [
         "radroots_event_store/sqlite",

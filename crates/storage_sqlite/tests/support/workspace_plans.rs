@@ -301,7 +301,18 @@ async fn admitted_plan_outlives_its_observer_and_byte_budget_refuses_unadmitted_
 }
 #[tokio::test]
 async fn expiry_during_protection_and_known_sql_rollback_preserve_unbound_preparation() {
-    for expire in [false, true] {
+    for trigger in [
+        Some(
+            "CREATE TRIGGER reject_plan BEFORE INSERT ON signing_plan_parts
+             WHEN NEW.part = 2 BEGIN SELECT RAISE(ABORT, 'synthetic storage failure'); END",
+        ),
+        Some(
+            "CREATE TRIGGER reject_plan BEFORE INSERT ON signing_plan_parts
+             WHEN NEW.part = 2 BEGIN SELECT RAISE(ROLLBACK, 'synthetic storage failure'); END",
+        ),
+        None,
+    ] {
+        let expire = trigger.is_none();
         let fixture = Fixture::new();
         let (store, _, proof, binding) = fixture.create().await;
         let prepared = committed(
@@ -312,8 +323,8 @@ async fn expiry_during_protection_and_known_sql_rollback_preserve_unbound_prepar
         );
         let supplied = plan(prepared.request().chat_command().unwrap(), 100, "one");
         let mut database = fixture.database().await;
-        if !expire {
-            sqlx::raw_sql("CREATE TRIGGER reject_plan BEFORE INSERT ON signing_plan_parts WHEN NEW.part=2 BEGIN SELECT RAISE(ABORT,'synthetic storage failure'); END").execute(&mut database).await.unwrap();
+        if let Some(trigger) = trigger {
+            sqlx::raw_sql(trigger).execute(&mut database).await.unwrap();
         }
         let (arrived, resume) = fixture.clock.arm(1);
         let mut call = store.bind_signing_intents(binding.clone(), (supplied).into(), copy(&proof));
@@ -369,7 +380,16 @@ async fn unknown_plan_completion_latches_until_reopen_and_preserves_original_ope
     );
     let supplied = plan(prepared.request().chat_command().unwrap(), 100, "one");
     let mut database = fixture.database().await;
-    sqlx::raw_sql("CREATE TRIGGER unknown_plan BEFORE INSERT ON signing_plan_parts WHEN NEW.part=2 BEGIN SELECT RAISE(ROLLBACK,'synthetic unknown completion'); END").execute(&mut database).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE plan_commit_fault (
+             parent INTEGER REFERENCES workspace_grant(singleton) DEFERRABLE INITIALLY DEFERRED
+         );
+         CREATE TRIGGER plan_commit_fault_trigger AFTER INSERT ON signing_plan_parts
+         WHEN NEW.part = 2 BEGIN INSERT INTO plan_commit_fault VALUES(2); END",
+    )
+    .execute(&mut database)
+    .await
+    .unwrap();
     let outcome = store
         .bind_signing_intents(binding.clone(), (supplied).into(), copy(&proof))
         .await
@@ -384,7 +404,7 @@ async fn unknown_plan_completion_latches_until_reopen_and_preserves_original_ope
             );
             assert!(anchor.transaction_id().is_some());
         }
-        _ => panic!("uncertain rollback must remain unknown"),
+        _ => panic!("unconfirmed plan commit must remain unknown"),
     }
     assert!(matches!(
         store
@@ -397,7 +417,7 @@ async fn unknown_plan_completion_latches_until_reopen_and_preserves_original_ope
             .await,
         Err(OperationError::RecoveryRequired)
     ));
-    sqlx::raw_sql("DROP TRIGGER unknown_plan")
+    sqlx::raw_sql("DROP TRIGGER plan_commit_fault_trigger; DROP TABLE plan_commit_fault")
         .execute(&mut database)
         .await
         .unwrap();

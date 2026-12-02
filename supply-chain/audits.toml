@@ -201,6 +201,12 @@ criteria = "crypto-reviewed"
 version = "0.14.0"
 notes = "Reviewed the no_std/forbid-unsafe feature boundary and field trait definitions, random generation/error propagation, CtOption inversion/square-root contracts and constant-time versus variable-time method distinctions. Concrete curve implementations own arithmetic; identity's checked parser selects the reviewed k256 field implementation and calls no random sampler. This same-version dependency review does not certify arbitrary third-party Field implementations, derive-generated fields or every exponentiation caller. This is automated single-owner source review, not an independent full-crate audit."
 
+[[audits.form_urlencoded]]
+who = "Codex (automated single-owner source review)"
+criteria = "network-parser-reviewed"
+delta = "1.2.2 -> 1.2.3"
+notes = "Reviewed the released archive checksum and Rust production delta. URL form serialization clamps the caller's suffix offset to the current buffer length. The parsing and decoding paths retain their existing behavior. The review covers the selected URL parser and serializer use."
+
 [[audits.getrandom]]
 who = "Codex (automated single-owner source review)"
 criteria = "network-parser-reviewed"
@@ -254,6 +260,12 @@ who = "Codex (automated single-owner RDP050 crypto dependency review)"
 criteria = "crypto-reviewed"
 version = "0.2.16"
 notes = "Reviewed the no_std feature/module boundary and num-traits' optional libm edge. This already selected same-version floating-point helper is absent from the identity normal/build graph; the admitted crypto path uses fixed-width integer/field operations and calls no floating-point approximation. It owns neither keys nor entropy in that composition. This criterion extension is limited to that inactive edge, and does not assert constant-time floating-point math or review every libm algorithm. This is automated single-owner source review, not an independent full-crate audit."
+
+[[audits.libsqlite3-sys]]
+who = "Codex (automated single-owner source review)"
+criteria = "safe-to-deploy"
+delta = "0.37.0 -> 0.40.0"
+notes = "Reviewed the registry archive, manifest, build-script selection, Rust wrapper and the selected bundled SQLite 3.54.1 provenance. The driver compiles one bundled SQLite library from its archive and uses the corresponding generated bindings. Lib selects the ordinary SQLite feature. Farm's separately qualified encrypted build selects SQLCipher from its own exact source archive. This review inherits the baseline vet exemption and covers the selected build and FFI boundary. Independent C amalgamation review and consumer encryption qualification are separate."
 
 [[audits.lru]]
 who = "Codex (automated single-owner source review)"
@@ -369,6 +381,12 @@ criteria = "network-parser-reviewed"
 version = "0.10.1"
 notes = "Reviewed the TryRng/Rng and crypto-marker trait interfaces, dereference forwarding, complete UnwrapErr adapter and integer/byte conversion helpers used by SysRng. These interfaces own no network decoder or variable-length packet queue; they forward bounded caller buffers and propagate fallible completion. The explicit UnwrapErr conversion panics on provider errors, and a crypto marker alone proves no algorithm properties. The selected native SDK supplies fixed-size arrays and trusted sampling bounds. This focused automated source review does not qualify optional block/seed generators, arbitrary provider implementations or secret generation policy."
 
+[[audits.rustix]]
+who = "Codex (automated single-owner source review)"
+criteria = "secret-handling-reviewed"
+delta = "1.1.4 -> 1.1.6"
+notes = "Reviewed the archive identity, manifest, extended-attribute fix, and selected file descriptor and owner checks in the libc and Linux backends. The fix separates metadata size queries from results backed by initialized bytes. Lib's callers still enforce descriptor-relative access, no-follow, owner and mode rules. This review inherits the 1.1.4 vet baseline and covers the current native storage use."
+
 [[audits.sec1]]
 who = "Codex (automated single-owner RDP050 crypto dependency review)"
 criteria = "crypto-reviewed"
@@ -381,11 +399,47 @@ criteria = "network-parser-reviewed"
 delta = "0.29.1 -> 0.30.0"
 notes = "Reviewed the complete published Rust release delta and manifest. Fixed-array key/signature constructors reject incorrect slice lengths before FFI; recovery IDs become a closed checked enum. Schnorr signing and verification now pass an explicit message slice length through the existing C backend, and the admitted Nostr path supplies a fixed 32-byte event digest. Secret Debug output remains hidden or an explicit feature-gated fingerprint, and removed no-context parsing paths no longer panic unconditionally. The resolved secp256k1-sys 0.10.1 source is unchanged. This automated delta review inherits the existing 0.29.1 network-parser exemption and does not claim a fresh C/cryptographic algorithm audit, arbitrary-message signing policy, or another platform's runtime qualification."
 
+[[audits.sha2]]
+who = "Codex (automated single-owner source review)"
+criteria = "safe-to-deploy"
+version = "0.11.3"
+notes = "Reviewed the manifest, fixed-size digest wrappers, SHA-256 and SHA-384 buffering/finalization, and software fallback and CPU-feature dispatch boundaries. The selected SQLx uses hash source-controlled migration and query text. This scope leaves the separate SHA-2 0.10.9 secret-handling criteria intact and covers no new secret operation or custom architecture override."
+
 [[audits.spki]]
 who = "Codex (automated single-owner RDP050 crypto dependency review)"
 criteria = "crypto-reviewed"
 version = "0.8.0"
 notes = "Reviewed the no_std/forbid-unsafe feature boundary, DER reexports and optional digest/PEM gates. The identity arithmetic-only graph excludes this package and never parses algorithm identifiers or SPKI documents. Its new inherited crypto criterion is limited to that inactive edge; separately selected workspace document consumers remain subject to their existing controls. This review does not certify arbitrary ASN.1 input, fingerprint algorithms or secret handling. This is automated single-owner source review, not an independent full-crate audit."
+
+[[audits.sqlx]]
+who = "Codex (automated single-owner source review)"
+criteria = "safe-to-deploy"
+delta = "0.9.0 -> 0.9.1"
+notes = "Reviewed the registry manifest, unchanged SQLite facade code and the query macro documentation changes. The facade still delegates the selected bundled SQLite feature to the SQLite driver and keeps default features disabled in Lib. This owner review inherits the 0.9.0 vet baseline."
+
+[[audits.sqlx-core]]
+who = "Codex (automated single-owner source review)"
+criteria = "safe-to-deploy"
+delta = "0.9.0 -> 0.9.1"
+notes = "Reviewed the selected SQLite core deltas, including idle-count publication, saturating subtraction, bounded maintenance, and the change in migration filename admission. Pool limits still bound maintenance, and Lib supplies an explicit governed migration catalogue. This owner review inherits the 0.9.0 vet baseline."
+
+[[audits.sqlx-macros]]
+who = "Codex (automated single-owner source review)"
+criteria = "safe-to-deploy"
+delta = "0.9.0 -> 0.9.1"
+notes = "Compared the published manifests and proc macro entry points. The production entry point sources are unchanged and the manifest delegates to the matching SQLx 0.9.1 core crates. This owner review inherits the 0.9.0 vet baseline."
+
+[[audits.sqlx-macros-core]]
+who = "Codex (automated single-owner source review)"
+criteria = "safe-to-deploy"
+delta = "0.9.0 -> 0.9.1"
+notes = "Reviewed the selected derive attribute checks, the SQLite no-op description hook, compile-time query environment and cache handling, and build-time SHA-256 input routing. The selected features work from governed project and build inputs. This owner review inherits the 0.9.0 vet baseline."
+
+[[audits.sqlx-sqlite]]
+who = "Codex (automated single-owner source review)"
+criteria = "safe-to-deploy"
+delta = "0.9.0 -> 0.9.1"
+notes = "Reviewed the selected SQLite binding range, transaction depth reconciliation, cached statement invalidation, read-only row counts and connection initialization. The selected graph uses the bundled driver. Native transaction and lifecycle tests exercise the changed driver paths. This owner review inherits the 0.9.0 vet baseline."
 
 [[audits.syn]]
 who = "Codex (automated single-owner source review)"
@@ -428,6 +482,12 @@ who = "Codex (automated single-owner source review)"
 criteria = "network-parser-reviewed"
 version = "0.3.1"
 notes = "Reviewed all production source, feature gates and manifest: native std time uses a OnceLock monotonic origin and explicit wall-clock conversion; checked arithmetic returns Option and duration subtraction saturates, while duration operators can panic on overflow/underflow. There is no network parser or variable-sized input allocation. Native SDK connection durations come from validated adapter configuration, and packet timestamps do not supply Instant arithmetic. The no_std/WASM provider is a separately linked Sync static and is not admitted as the Radroots browser clock. This automated native-use source review is not independent audit, arbitrary-duration panic freedom or browser/no_std runtime qualification."
+
+[[audits.url]]
+who = "Codex (automated single-owner source review)"
+criteria = "network-parser-reviewed"
+delta = "2.5.8 -> 2.5.9"
+notes = "Reviewed the released archive checksum and all changed production parser and origin paths. Origin admission bounds the inner scheme. Path normalization searches within the path, and the port and encoding changes retain explicit validation. Radroots applies its existing scheme, host and credential controls to the normalized relay and Blossom URLs. The review covers that selected network composition."
 
 [[audits.wasip3]]
 who = "Codex (automated single-owner source review)"

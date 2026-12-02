@@ -578,7 +578,16 @@ async fn uncertain_capture_keeps_original_bytes_until_safe_reopen_and_exact_retr
     let evidence = obtain(&first, true).await;
     let raw = evidence.raw_json().to_owned();
     let mut database = fixture.database().await;
-    sqlx::raw_sql("CREATE TRIGGER capture_unknown BEFORE INSERT ON artifact_evidence_parts WHEN NEW.part=2 BEGIN SELECT RAISE(ROLLBACK,'synthetic unknown capture'); END").execute(&mut database).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE capture_commit_fault (
+             parent INTEGER REFERENCES workspace_grant(singleton) DEFERRABLE INITIALLY DEFERRED
+         );
+         CREATE TRIGGER capture_commit_fault_trigger AFTER INSERT ON artifact_evidence_parts
+         WHEN NEW.part = 2 BEGIN INSERT INTO capture_commit_fault VALUES(2); END",
+    )
+    .execute(&mut database)
+    .await
+    .unwrap();
     database.close().await.unwrap();
     let outcome = store
         .capture_evidence(input.clone(), &proof, &evidence)
@@ -591,13 +600,14 @@ async fn uncertain_capture_keeps_original_bytes_until_safe_reopen_and_exact_retr
                 anchor.command_digest(),
                 prepared.identity().command_digest()
             );
+            assert!(anchor.transaction_id().is_some());
         }
         _ => panic!("uncertain capture must not report a known commit/rollback"),
     }
     assert_eq!(evidence.raw_json(), raw);
     store.close().await.unwrap();
     let mut database = fixture.database().await;
-    sqlx::raw_sql("DROP TRIGGER capture_unknown")
+    sqlx::raw_sql("DROP TRIGGER capture_commit_fault_trigger; DROP TABLE capture_commit_fault")
         .execute(&mut database)
         .await
         .unwrap();
