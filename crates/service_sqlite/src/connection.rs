@@ -2023,14 +2023,19 @@ mod tests {
             crate::StorageIntegrity::Verified
         );
 
-        crate::integrity::integrity_test_seam::block(
-            crate::integrity::integrity_test_seam::PHASE_BEFORE_FOREIGN_KEYS,
-        );
-        let timed_out = tokio::time::timeout(
-            Duration::from_millis(20),
-            host.inspect_integrity(integrity_checked_at(1_700_000_000_513)),
-        )
-        .await;
+        let phase = crate::integrity::integrity_test_seam::PHASE_BEFORE_FOREIGN_KEYS;
+        crate::integrity::integrity_test_seam::block(phase);
+        let mut inspection =
+            Box::pin(host.inspect_integrity(integrity_checked_at(1_700_000_000_513)));
+        tokio::select! {
+            result = &mut inspection => panic!("inspection completed before reaching its barrier: {result:?}"),
+            () = async {
+                while crate::integrity::integrity_test_seam::reached() != phase {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        let timed_out = tokio::time::timeout(Duration::from_millis(20), inspection).await;
         assert!(timed_out.is_err(), "caller deadline cancels inspection");
         crate::integrity::integrity_test_seam::release();
         assert!(!host.integrity_driver.lock().await.is_idle());

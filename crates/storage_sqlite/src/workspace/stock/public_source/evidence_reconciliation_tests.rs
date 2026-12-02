@@ -132,12 +132,15 @@ async fn refused_stock_recovery_preflight_keeps_writer_and_cached_original_autho
     let mut recovery = Box::pin(reconcile(&r, &request));
     assert!(futures::poll!(recovery.as_mut()).is_pending());
     provider.gate.entered();
-    // The authorized old snapshot has already been read. Future schema then
-    // refuses read-only preflight after close; no migration or repair occurs.
-    sqlx::raw_sql("PRAGMA user_version=18")
-        .execute(&mut database)
-        .await
-        .unwrap();
+    // The authorized snapshot has already been read. The future catalog must
+    // refuse read-only preflight after the retained connection closes.
+    let future_catalog = r.catalog + 1;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "PRAGMA user_version = {future_catalog}"
+    )))
+    .execute(&mut database)
+    .await
+    .unwrap();
     provider.gate.release();
     assert!(recovery.await.is_err());
     writer_remains_owned(&r).await;
@@ -146,7 +149,7 @@ async fn refused_stock_recovery_preflight_keeps_writer_and_cached_original_autho
             .fetch_one(&mut database)
             .await
             .unwrap(),
-        18
+        future_catalog
     );
     let wrong = AttachmentProof::from_protected_input(&[99; 32]).unwrap();
     assert!(
@@ -155,10 +158,13 @@ async fn refused_stock_recovery_preflight_keeps_writer_and_cached_original_autho
             .is_err()
     );
     request.with_json(|value| assert_eq!(value, raw));
-    sqlx::raw_sql("PRAGMA user_version=17")
-        .execute(&mut database)
-        .await
-        .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "PRAGMA user_version = {}",
+        r.catalog
+    )))
+    .execute(&mut database)
+    .await
+    .unwrap();
     let retained = committed(reconcile(&r, &request).await.unwrap());
     assert_eq!(retained.signing_attempt_id(), report.attempt_id());
     assert_eq!(committed(reconcile(&r, &request).await.unwrap()), retained);

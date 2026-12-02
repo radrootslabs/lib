@@ -12,7 +12,7 @@ const MAX_CONTRACT_BYTES: usize = 65_536;
 const BOUND_INPUTS: [(&str, &str); 3] = [
     (
         "contracts/architecture/decisions/shared_sdk_refactor.v1.json",
-        "cc9906ff7c811b80100a0a1a1d363a7a58fb301b901b3f059eee3cb259e95e9e",
+        "989eb60f1270ac58bdc82a1437a1d7dec0afabeaff535850cb5f9de0326d8236",
     ),
     (
         "contracts/architecture/decisions/services_hardening_source_lock.v4.json",

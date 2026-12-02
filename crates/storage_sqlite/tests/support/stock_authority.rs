@@ -595,6 +595,10 @@ async fn changed_catalog_after_protected_reads_is_refused_before_authenticated_c
         )
         .await
         .unwrap();
+        let original_catalog: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut connection)
+            .await
+            .unwrap();
         sqlx::query("PRAGMA user_version=2")
             .execute(&mut connection)
             .await
@@ -602,10 +606,12 @@ async fn changed_catalog_after_protected_reads_is_refused_before_authenticated_c
         clock.release();
         assert_eq!(operation.await, Err(WorkspaceError::RecoveryRequired));
         store.close().await.unwrap();
-        sqlx::query("PRAGMA user_version=17")
-            .execute(&mut connection)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA user_version = {original_catalog}"
+        )))
+        .execute(&mut connection)
+        .await
+        .unwrap();
         connection.close().await.unwrap();
         let reopened = reopen(&f, &e).await;
         assert_eq!(

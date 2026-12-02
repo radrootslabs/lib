@@ -8,7 +8,7 @@
   "source_inputs": [
     {
       "path": "contracts/architecture/decisions/shared_sdk_refactor.v1.json",
-      "sha256": "cc9906ff7c811b80100a0a1a1d363a7a58fb301b901b3f059eee3cb259e95e9e"
+      "sha256": "989eb60f1270ac58bdc82a1437a1d7dec0afabeaff535850cb5f9de0326d8236"
     },
     {
       "path": "contracts/architecture/decisions/services_hardening_source_lock.v4.json",

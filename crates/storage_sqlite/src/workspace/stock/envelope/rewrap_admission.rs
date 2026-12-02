@@ -86,7 +86,7 @@ pub(super) async fn read_entry(
         .ok_or(OperationError::RecoveryRequired)?;
     let (authority, _, _, _) = super::super::read(connection, input, crypto).await?;
     let body = frame.body.as_slice();
-    if !matches!(catalog, 18 | 19)
+    if !schema::has_rewrap_tables(catalog)
         || frame.header.family != ledger::Family::RewrapAdmission
         || body.len() != BYTES
         || &body[..8] != MAGIC
@@ -256,7 +256,7 @@ pub(in crate::workspace) async fn prepare(
         .fetch_one(&mut *turn.connection)
         .await
         .map_err(|_| OperationError::RecoveryRequired)?;
-    if !matches!(catalog, 18 | 19) {
+    if !schema::has_rewrap_tables(catalog) {
         return Err(OperationError::UnsupportedOperation);
     }
     let auth = Box::pin(super::super::signing_plan::load(
@@ -268,7 +268,7 @@ pub(in crate::workspace) async fn prepare(
         &proof,
     ))
     .await?;
-    if !matches!(auth.access.authority.catalog, 18 | 19)
+    if !schema::has_rewrap_tables(auth.access.authority.catalog)
         || !auth
             .original
             .receipt
@@ -459,7 +459,7 @@ pub(in crate::workspace) async fn reconcile(
     }
     let (authority, record, root, grant) =
         super::super::read(turn.connection, input, turn.crypto).await?;
-    if !matches!(authority.catalog, 18 | 19) {
+    if !schema::has_rewrap_tables(authority.catalog) {
         return Err(OperationError::UnsupportedOperation);
     }
     record.authenticate_retained_capture(input, &proof)?;

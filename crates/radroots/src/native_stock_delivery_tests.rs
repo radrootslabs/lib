@@ -1,5 +1,10 @@
 //! Ordinary stock delivery and original-material recovery against real SQLx.
-use super::*;
+use super::{
+    AcceptOrderInput, AllocationSelection, Arc, CapturedOrderAcceptance, Client, CommandRuntime,
+    NativeConfig, OpenMode, OpenOptions, Ordering, Paths, Rig, SellerAuthoritySelection,
+    SourceGeneration, StartMode, StockConsentCapture, StockConsentMode, StockGrantEnrollment,
+    StockGrantScope, StockResources, UnixSeconds, proof,
+};
 
 #[tokio::test]
 async fn obtained_outer_is_retained_through_statement_and_commit_failure_and_clockless_drain() {

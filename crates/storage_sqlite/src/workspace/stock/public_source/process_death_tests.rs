@@ -288,12 +288,17 @@ async fn stock_process_child() {
     } else {
         work.as_mut().await
     };
-    println!(
-        "\nSTOCK_TRANSACTION={}",
-        serde_json::to_string(&transaction).unwrap()
-    );
-    println!("{BARRIER}");
-    std::io::stdout().flush().unwrap();
+    {
+        let mut output = std::io::stdout().lock();
+        writeln!(
+            output,
+            "\nSTOCK_TRANSACTION={}",
+            serde_json::to_string(&transaction).unwrap()
+        )
+        .unwrap();
+        writeln!(output, "{BARRIER}").unwrap();
+        output.flush().unwrap();
+    }
     loop {
         std::thread::park();
     }
@@ -315,7 +320,6 @@ async fn process_death_before_and_after_confirmed_stock_writes_preserves_origina
         Edge::RewrapObservation,
     ] {
         for before in [true, false] {
-            println!("stock boundary {edge:?} before={before}");
             let mut r = Rig::new().await;
             let receipt = if matches!(edge, Edge::Abort) {
                 Box::pin(prepared(&r)).await.1

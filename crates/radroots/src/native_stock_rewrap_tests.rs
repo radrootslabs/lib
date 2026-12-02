@@ -1,5 +1,9 @@
 //! Ordinary explicit wrapping and exact recovery use the real protected owner.
-use super::*;
+use super::{
+    Arc, CapturedOrderAcceptance, OperationId, Ordering, Rig, SellerAuthoritySelection,
+    StockConsentCapture, StockConsentMode, StockGrantEnrollment, StockGrantScope, StockResources,
+    UnixSeconds, proof,
+};
 fn peer_index(r: &Rig, status: &crate::orders::AcceptanceStatus) -> usize {
     status
         .recipients()
@@ -344,8 +348,13 @@ async fn rewrap_loopback_scopes_partial_acknowledgement_and_retries_exact_bytes_
         Config, RelayAccess, RelayEndpoint, RelayProfile, RelayProfileKind, RelayUrlPolicy,
     };
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use tokio::sync::oneshot;
     use tokio_tungstenite::{accept_async, tungstenite::Message};
-    async fn relay(listener: tokio::net::TcpListener, partial: bool) -> Vec<String> {
+    async fn relay(
+        listener: tokio::net::TcpListener,
+        observe_until: Option<oneshot::Receiver<()>>,
+    ) -> Vec<String> {
+        let partial = observe_until.is_none();
         let (tcp, _) = listener.accept().await.unwrap();
         let mut socket = accept_async(tcp).await.unwrap();
         let mut frames = Vec::new();
@@ -382,14 +391,24 @@ async fn rewrap_loopback_scopes_partial_acknowledgement_and_retries_exact_bytes_
         }
         // Keep the accepted relay connected through the second invocation, so
         // skipping it is actual target selection rather than disconnect luck.
-        if !partial {
-            while let Some(message) = socket.next().await {
-                match message.unwrap() {
+        if let Some(mut observe_until) = observe_until {
+            loop {
+                let message = tokio::select! {
+                    biased;
+                    message = socket.next() => message
+                        .expect("accepted relay must remain connected through the retry")
+                        .expect("accepted relay must remain readable through the retry"),
+                    complete = &mut observe_until => {
+                        complete.expect("fixture retains the relay observation owner");
+                        break;
+                    }
+                };
+                match message {
                     Message::Text(raw) => {
                         let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
                         assert_ne!(value[0], "EVENT", "accepted target must not be retried");
                     }
-                    Message::Close(_) => break,
+                    Message::Close(_) => panic!("accepted relay closed during retry observation"),
                     _ => {}
                 }
             }
@@ -413,8 +432,9 @@ async fn rewrap_loopback_scopes_partial_acknowledgement_and_retries_exact_bytes_
     let recipient = initial.recipients()[index].recipient;
     let original = initial.delivery().unwrap()[index].source().unwrap();
     let originals = r.io.sent.lock().unwrap().clone();
-    let accepted = tokio::spawn(relay(first, false));
-    let partial = tokio::spawn(relay(second, true));
+    let (finish_observation, observe_until) = oneshot::channel();
+    let accepted = tokio::spawn(relay(first, Some(observe_until)));
+    let partial = tokio::spawn(relay(second, None));
     let config = Config::from_profile(
         RelayProfile::explicit(
             RelayProfileKind::Simulator,
@@ -546,7 +566,9 @@ async fn rewrap_loopback_scopes_partial_acknowledgement_and_retries_exact_bytes_
     assert!(!originals.contains(&sent[2]));
     assert_eq!(r.control.signs.load(Ordering::SeqCst), 2);
     assert_eq!(r.io.wraps.load(Ordering::SeqCst), 3);
-    transport.shutdown().await;
+    finish_observation
+        .send(())
+        .expect("accepted relay observer remains active through the retry");
     let accepted = tokio::time::timeout(Duration::from_secs(10), accepted)
         .await
         .unwrap()
@@ -555,6 +577,7 @@ async fn rewrap_loopback_scopes_partial_acknowledgement_and_retries_exact_bytes_
         .await
         .unwrap()
         .unwrap();
+    transport.shutdown().await;
     assert_eq!(accepted.len(), 1);
     assert_eq!(partial.len(), 2);
     assert_eq!(accepted[0], partial[0]);

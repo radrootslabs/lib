@@ -88,6 +88,17 @@ async fn envelope_ports_refuse_stock_without_original_work_and_ordinary_outbox_w
     let outbox_fixture = Fixture::new();
     let (outbox, _, _) = outbox_fixture.create().await;
     let candidate = PrivateEnvelopeCandidate::from_obtained(key(), &carrier(), &[3; 32]).unwrap();
+    let mut connection = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(f.path.join("stock_execution_v1.sqlite"))
+            .read_only(true),
+    )
+    .await
+    .unwrap();
+    let original_catalog: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&mut connection)
+        .await
+        .unwrap();
     for (port, capture_error, query_error) in [
         (
             &store as &dyn InventoryStore,
@@ -114,13 +125,6 @@ async fn envelope_ports_refuse_stock_without_original_work_and_ordinary_outbox_w
         );
     }
     // Current catalog and authoritative history remain unchanged by refusal.
-    let mut connection = sqlx::SqliteConnection::connect_with(
-        &sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(f.path.join("stock_execution_v1.sqlite"))
-            .read_only(true),
-    )
-    .await
-    .unwrap();
     let catalog: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&mut connection)
         .await
@@ -129,7 +133,7 @@ async fn envelope_ports_refuse_stock_without_original_work_and_ordinary_outbox_w
         .fetch_one(&mut connection)
         .await
         .unwrap();
-    assert_eq!(catalog, 17);
+    assert_eq!(catalog, original_catalog);
     assert_eq!(entries, 0);
     connection.close().await.unwrap();
     assert!(
