@@ -624,28 +624,61 @@ async fn retained_acceptance_confirmation_checks_each_movement_and_original_orde
         .execute(&mut connection)
         .await
         .unwrap();
-    let mut damaged = connection.begin().await.unwrap();
+    let crypto = r.fixture.crypto();
+    for statement in [
+        "UPDATE stock_orders SET revision=2 WHERE operation_id=?",
+        "UPDATE stock_orders SET protected=X'' WHERE operation_id=?",
+        "UPDATE stock_orders SET protected=zeroblob(262145) WHERE operation_id=?",
+        "DELETE FROM stock_orders WHERE operation_id=?",
+    ] {
+        let mut damaged = connection.begin().await.unwrap();
+        assert_eq!(
+            sqlx::query(statement)
+                .bind(operation.as_bytes().as_slice())
+                .execute(&mut *damaged)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        assert_eq!(
+            codec::raw_preparation(&mut damaged, actor.as_bytes(), operation.as_bytes()).await,
+            Err(OperationError::RecoveryRequired),
+            "{statement}"
+        );
+        assert_eq!(
+            codec::read(&mut damaged, input, &crypto, operation)
+                .await
+                .err(),
+            Some(OperationError::RecoveryRequired),
+            "{statement}"
+        );
+        damaged.rollback().await.unwrap();
+    }
+    let mut different_order = connection.begin().await.unwrap();
     assert_eq!(
-        sqlx::query("UPDATE stock_orders SET revision=2 WHERE operation_id=?")
+        sqlx::query("UPDATE stock_orders SET order_id=? WHERE operation_id=?")
+            .bind(&[0x9a; 32][..])
             .bind(operation.as_bytes().as_slice())
-            .execute(&mut *damaged)
+            .execute(&mut *different_order)
             .await
             .unwrap()
             .rows_affected(),
         1
     );
-    assert_eq!(
-        codec::raw_preparation(&mut damaged, actor.as_bytes(), operation.as_bytes()).await,
-        Err(OperationError::RecoveryRequired)
+    assert_ne!(
+        codec::raw_preparation(&mut different_order, actor.as_bytes(), operation.as_bytes())
+            .await
+            .unwrap(),
+        witness
     );
-    let crypto = r.fixture.crypto();
     assert_eq!(
-        codec::read(&mut damaged, input, &crypto, operation)
+        codec::read(&mut different_order, input, &crypto, operation)
             .await
             .err(),
         Some(OperationError::RecoveryRequired)
     );
-    damaged.rollback().await.unwrap();
+    different_order.rollback().await.unwrap();
     sqlx::raw_sql("PRAGMA ignore_check_constraints=OFF")
         .execute(&mut connection)
         .await

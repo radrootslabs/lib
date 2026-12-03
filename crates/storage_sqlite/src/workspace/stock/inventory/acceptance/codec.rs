@@ -201,25 +201,47 @@ pub(in crate::workspace::stock) async fn raw_preparation(
     actor: &[u8; 32],
     operation: &[u8; 32],
 ) -> Result<[u8; 32], OperationError> {
-    let row = sqlx::query("SELECT order_id,revision,CASE WHEN length(protected) BETWEEN 1 AND 262144 THEN protected END FROM stock_orders WHERE actor=? AND operation_id=?")
-        .bind(actor.as_slice()).bind(operation.as_slice()).fetch_optional(connection).await
-        .map_err(|_| OperationError::RecoveryRequired)?.ok_or(OperationError::RecoveryRequired)?;
-    let order: [u8; 32] = row
-        .try_get::<Vec<u8>, _>(0)
-        .map_err(|_| OperationError::RecoveryRequired)?
-        .try_into()
-        .map_err(|_| OperationError::RecoveryRequired)?;
-    let revision: i64 = row
-        .try_get(1)
-        .map_err(|_| OperationError::RecoveryRequired)?;
-    if revision != 1 {
-        return Err(OperationError::RecoveryRequired);
-    }
-    let protected: Vec<u8> = row
-        .try_get::<Option<Vec<u8>>, _>(2)
+    let (order, protected) =
+        read_preparation_projection(connection, PreparationKey::Operation { actor, operation })
+            .await?;
+    Ok(preparation_digest(actor, operation, &order, &protected))
+}
+
+enum PreparationKey<'a> {
+    Operation {
+        actor: &'a [u8; 32],
+        operation: &'a [u8; 32],
+    },
+    Order(&'a OrderId),
+}
+
+async fn read_preparation_projection(
+    connection: &mut SqliteConnection,
+    key: PreparationKey<'_>,
+) -> Result<([u8; 32], Vec<u8>), OperationError> {
+    let query = match key {
+        PreparationKey::Operation { actor, operation } => sqlx::query_as(
+            "SELECT order_id, protected FROM stock_orders
+             WHERE actor=? AND operation_id=? AND revision=1
+               AND length(protected) BETWEEN 1 AND 262144",
+        )
+        .bind(actor.as_slice())
+        .bind(operation.as_slice()),
+        PreparationKey::Order(order) => sqlx::query_as(
+            "SELECT order_id, protected FROM stock_orders
+             WHERE order_id=? AND revision=1 AND length(protected) BETWEEN 1 AND 262144",
+        )
+        .bind(order.as_bytes().as_slice()),
+    };
+    let (order, protected): (Vec<u8>, Vec<u8>) = query
+        .fetch_optional(connection)
+        .await
         .map_err(|_| OperationError::RecoveryRequired)?
         .ok_or(OperationError::RecoveryRequired)?;
-    Ok(preparation_digest(actor, operation, &order, &protected))
+    let order = order
+        .try_into()
+        .map_err(|_| OperationError::RecoveryRequired)?;
+    Ok((order, protected))
 }
 pub(super) fn receipt(
     input: &AttachmentInput,
@@ -460,26 +482,18 @@ pub(in crate::workspace::stock) async fn read(
         return Err(OperationError::RecoveryRequired);
     }
     let actor = header.actor.participant();
-    let query = if operation_keyed {
-        sqlx::query("SELECT revision,protected FROM stock_orders WHERE actor=? AND operation_id=? AND order_id=? AND length(protected) BETWEEN 1 AND 262144")
-            .bind(actor.as_bytes().as_slice())
-            .bind(header.operation.as_bytes().as_slice())
-            .bind(expected_fence.order.as_bytes().as_slice())
+    let key = if operation_keyed {
+        PreparationKey::Operation {
+            actor: actor.as_bytes(),
+            operation: header.operation.as_bytes(),
+        }
     } else {
-        sqlx::query("SELECT revision,protected FROM stock_orders WHERE order_id=? AND length(protected) BETWEEN 1 AND 262144")
-            .bind(expected_fence.order.as_bytes().as_slice())
+        PreparationKey::Order(&expected_fence.order)
     };
-    let row = query
-        .fetch_optional(&mut *connection)
-        .await
-        .map_err(|_| OperationError::RecoveryRequired)?
-        .ok_or(OperationError::RecoveryRequired)?;
-    let revision: i64 = row
-        .try_get(0)
-        .map_err(|_| OperationError::RecoveryRequired)?;
-    let order_cipher: Vec<u8> = row
-        .try_get(1)
-        .map_err(|_| OperationError::RecoveryRequired)?;
+    let (order_id, order_cipher) = read_preparation_projection(connection, key).await?;
+    if &order_id != expected_fence.order.as_bytes() {
+        return Err(OperationError::RecoveryRequired);
+    }
     let clear = crypto
         .open_stock_record(
             input,
@@ -491,7 +505,7 @@ pub(in crate::workspace::stock) async fn read(
     let order: Fence = clear
         .expose_secret(|bytes| super::super::super::closed_record(bytes))
         .map_err(|_| OperationError::RecoveryRequired)?;
-    if revision != 1 || order != expected_fence {
+    if order != expected_fence {
         return Err(OperationError::RecoveryRequired);
     }
     let mut movements = Vec::new();
