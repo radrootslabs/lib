@@ -248,6 +248,8 @@ async fn explicit_future_promise_aborts_without_invented_pools_or_movements() {
 #[tokio::test]
 async fn each_abort_write_failure_rolls_back_all_release_index_and_order_effects() {
     let errors = [
+        "CREATE TRIGGER fault BEFORE INSERT ON stock_aborts BEGIN SELECT RAISE(IGNORE); END",
+        "CREATE TRIGGER fault BEFORE INSERT ON stock_movements WHEN (SELECT count(*) FROM stock_movements m JOIN stock_operations o ON o.actor=m.actor AND o.operation_id=m.operation_id WHERE o.family=7)=1 BEGIN SELECT RAISE(IGNORE); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operations WHEN NEW.family=7 BEGIN SELECT RAISE(ABORT,'fault'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts WHEN (SELECT family FROM stock_operations WHERE operation_id=NEW.operation_id)=7 BEGIN SELECT RAISE(ABORT,'fault'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_aborts BEGIN SELECT RAISE(ABORT,'fault'); END",
@@ -277,6 +279,10 @@ async fn each_abort_write_failure_rolls_back_all_release_index_and_order_effects
         let (_, receipt) = Box::pin(prepared(&r)).await;
         let before = inventory_minimum(&r).await;
         let mut raw = database(&r).await;
+        let movement_count: i64 = sqlx::query_scalar("SELECT count(*) FROM stock_movements")
+            .fetch_one(&mut raw)
+            .await
+            .unwrap();
         sqlx::raw_sql(statement).execute(&mut raw).await.unwrap();
         assert_eq!(
             abort(&r, &receipt).await.unwrap_err().code(),
@@ -286,6 +292,13 @@ async fn each_abort_write_failure_rolls_back_all_release_index_and_order_effects
         assert_eq!(inventory_minimum(&r).await, before);
         balances(&r, 80, 9, 1, 0, 2).await;
         balances(&r, 81, 8, 2, 0, 2).await;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM stock_movements")
+                .fetch_one(&mut raw)
+                .await
+                .unwrap(),
+            movement_count
+        );
         assert_eq!(sqlx::query_scalar::<_,i64>("SELECT (SELECT count(*) FROM stock_aborts)+(SELECT count(*) FROM stock_operations WHERE family=7)+(SELECT count(*) FROM stock_order_states WHERE phase<>0)").fetch_one(&mut raw).await.unwrap(),0);
         sqlx::raw_sql("DROP TRIGGER fault")
             .execute(&mut raw)

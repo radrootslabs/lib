@@ -238,6 +238,15 @@ pub(super) async fn prepare(
         header,
     })
 }
+pub(super) fn require_single_insert(
+    result: Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error>,
+) -> Result<(), OperationError> {
+    match result {
+        Ok(inserted) if inserted.rows_affected() == 1 => Ok(()),
+        _ => Err(OperationError::StorageFailure),
+    }
+}
+
 impl Prepared {
     pub async fn insert_record(
         &self,
@@ -265,11 +274,8 @@ impl Prepared {
         .bind(h.related_operation.map(|value| value.as_bytes().to_vec()))
         .bind(h.subject_grant.map(|value| value.as_bytes().to_vec()))
         .execute(&mut *connection)
-        .await
-        .map_err(|_| OperationError::StorageFailure)?;
-        if inserted.rows_affected() != 1 {
-            return Err(OperationError::StorageFailure);
-        }
+        .await;
+        require_single_insert(inserted)?;
         self.insert_parts(connection, h.actor, h.operation).await
     }
     /// Called only within the existing owner's SQL transaction. Protection and
@@ -289,11 +295,8 @@ impl Prepared {
                 .bind(index as i64)
                 .bind(protected)
                 .execute(&mut *connection)
-                .await
-                .map_err(|_| OperationError::StorageFailure)?;
-            if inserted.rows_affected() != 1 {
-                return Err(OperationError::StorageFailure);
-            }
+                .await;
+            require_single_insert(inserted)?;
         }
         Ok(())
     }

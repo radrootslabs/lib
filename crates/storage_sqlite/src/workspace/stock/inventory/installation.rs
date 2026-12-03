@@ -560,7 +560,11 @@ pub(in crate::workspace) async fn install(
         for (index,(effect,original)) in body.effects.iter().zip(&originals).enumerate() {
             let changed=sqlx::query("UPDATE stock_pools SET revision=?,protected=? WHERE pool_id=? AND revision=? AND protected=?").bind(effect.after.version().get() as i64).bind(&pool_bytes[index]).bind(effect.before.id().as_bytes().as_slice()).bind(effect.before.version().get() as i64).bind(&original.protected).execute(&mut *tx).await.map_err(|_|OperationError::StorageFailure)?;
             if changed.rows_affected()!=1 {return Err(OperationError::StaleState);}
-            sqlx::query("INSERT INTO stock_movements(movement_id,actor,grant_id,operation_id,pool_id,protected) VALUES(?,?,?,?,?,?)").bind(effect.movement.as_slice()).bind(turn.selected.participant().as_bytes().as_slice()).bind(current.input().grant_id().as_bytes().as_slice()).bind(entry.as_bytes().as_slice()).bind(effect.before.id().as_bytes().as_slice()).bind(&movement_bytes[index]).execute(&mut *tx).await.map_err(|_|OperationError::StorageFailure)?;
+            let movement = sqlx::query("INSERT INTO stock_movements(movement_id,actor,grant_id,operation_id,pool_id,protected) VALUES(?,?,?,?,?,?)")
+                .bind(effect.movement.as_slice()).bind(turn.selected.participant().as_bytes().as_slice()).bind(current.input().grant_id().as_bytes().as_slice())
+                .bind(entry.as_bytes().as_slice()).bind(effect.before.id().as_bytes().as_slice()).bind(&movement_bytes[index])
+                .execute(&mut *tx).await;
+            ledger::require_single_insert(movement)?;
         }
         if let Some(current_order) = &current_order {
             current_order.advance(&mut tx, super::super::order_state::Marker::from_header(&framed.header, super::super::order_state::Phase::Installed)?).await?;

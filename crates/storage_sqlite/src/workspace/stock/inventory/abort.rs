@@ -345,10 +345,11 @@ async fn abort_authorized(
                 .bind(effect.after.version().get() as i64).bind(&pool_bytes[index]).bind(effect.before.id().as_bytes().as_slice())
                 .bind(effect.before.version().get() as i64).bind(&original.protected).execute(&mut *tx).await.map_err(|_|OperationError::StorageFailure)?;
             if changed.rows_affected()!=1 {return Err(OperationError::StaleState);}
-            sqlx::query("INSERT INTO stock_movements(movement_id,actor,grant_id,operation_id,pool_id,protected) VALUES(?,?,?,?,?,?)")
+            let movement = sqlx::query("INSERT INTO stock_movements(movement_id,actor,grant_id,operation_id,pool_id,protected) VALUES(?,?,?,?,?,?)")
                 .bind(effect.movement.as_slice()).bind(turn.selected.participant().as_bytes().as_slice()).bind(checked.input().grant_id().as_bytes().as_slice())
                 .bind(entry.as_bytes().as_slice()).bind(effect.before.id().as_bytes().as_slice()).bind(&movement_bytes[index])
-                .execute(&mut *tx).await.map_err(|_|OperationError::StorageFailure)?;
+                .execute(&mut *tx).await;
+            ledger::require_single_insert(movement)?;
         }
         current.advance(&mut tx,order_state::Marker::from_header(&framed.header,order_state::Phase::Aborted)?).await?;
         let changed=sqlx::query("UPDATE stock_authority SET protected=? WHERE singleton=1 AND protected=?")

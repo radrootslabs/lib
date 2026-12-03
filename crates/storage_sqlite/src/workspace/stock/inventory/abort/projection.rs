@@ -30,14 +30,14 @@ impl Projection {
         actor: radroots_domain::PublicKey,
         entry: OperationId,
     ) -> Result<(), OperationError> {
-        sqlx::query("INSERT INTO stock_aborts(actor,operation_id,entry_id) VALUES(?,?,?)")
-            .bind(actor.as_bytes().as_slice())
-            .bind(self.operation.as_bytes().as_slice())
-            .bind(entry.as_bytes().as_slice())
-            .execute(connection)
-            .await
-            .map_err(|_| OperationError::StorageFailure)?;
-        Ok(())
+        let inserted =
+            sqlx::query("INSERT INTO stock_aborts(actor,operation_id,entry_id) VALUES(?,?,?)")
+                .bind(actor.as_bytes().as_slice())
+                .bind(self.operation.as_bytes().as_slice())
+                .bind(entry.as_bytes().as_slice())
+                .execute(connection)
+                .await;
+        ledger::require_single_insert(inserted)
     }
     pub(super) async fn confirm(
         self,

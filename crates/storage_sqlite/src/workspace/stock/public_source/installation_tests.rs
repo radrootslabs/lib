@@ -541,6 +541,9 @@ async fn explicit_future_promise_installs_without_manufacturing_physical_stock_o
 #[tokio::test]
 async fn every_t2_write_failure_rolls_back_all_pool_agreement_and_work_effects() {
     let errors = [
+        "CREATE TRIGGER fault BEFORE INSERT ON stock_agreements BEGIN SELECT RAISE(IGNORE); END",
+        "CREATE TRIGGER fault BEFORE INSERT ON stock_publication_work WHEN (SELECT count(*) FROM stock_publication_work)=1 BEGIN SELECT RAISE(IGNORE); END",
+        "CREATE TRIGGER fault BEFORE INSERT ON stock_movements WHEN (SELECT count(*) FROM stock_movements m JOIN stock_operations o ON o.actor=m.actor AND o.operation_id=m.operation_id WHERE o.family=6)=1 BEGIN SELECT RAISE(IGNORE); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operations WHEN NEW.family=6 BEGIN SELECT RAISE(ABORT,'fault'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts WHEN (SELECT family FROM stock_operations WHERE operation_id=NEW.operation_id)=6 BEGIN SELECT RAISE(ABORT,'fault'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_agreements BEGIN SELECT RAISE(ABORT,'fault'); END",
@@ -570,6 +573,10 @@ async fn every_t2_write_failure_rolls_back_all_pool_agreement_and_work_effects()
         retain(&r, &receipt, peer(&r, &receipt)).await;
         let before = inventory_minimum(&r).await;
         let mut db = database(&r).await;
+        let movement_count: i64 = sqlx::query_scalar("SELECT count(*) FROM stock_movements")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
         sqlx::raw_sql(statement).execute(&mut db).await.unwrap();
         assert_eq!(
             install(&r, &receipt).await.unwrap_err().code(),
@@ -579,6 +586,13 @@ async fn every_t2_write_failure_rolls_back_all_pool_agreement_and_work_effects()
         assert_eq!(inventory_minimum(&r).await, before);
         assert_pool(&r, 80, 9, 1, 2).await;
         assert_pool(&r, 81, 8, 2, 2).await;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM stock_movements")
+                .fetch_one(&mut db)
+                .await
+                .unwrap(),
+            movement_count
+        );
         assert_eq!(sqlx::query_scalar::<_,i64>("SELECT (SELECT count(*) FROM stock_agreements)+(SELECT count(*) FROM stock_publication_work)").fetch_one(&mut db).await.unwrap(),0);
         sqlx::raw_sql("DROP TRIGGER fault")
             .execute(&mut db)

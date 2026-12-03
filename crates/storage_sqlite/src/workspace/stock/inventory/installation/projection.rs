@@ -67,9 +67,31 @@ impl Projection {
         actor: PublicKey,
         entry: OperationId,
     ) -> Result<(), OperationError> {
-        sqlx::query("INSERT INTO stock_agreements(order_id,commit_sequence,actor,operation_id,entry_id,record_id) VALUES(?,?,?,?,?,?)").bind(self.order.as_bytes().as_slice()).bind(self.sequence.get() as i64).bind(actor.as_bytes().as_slice()).bind(self.operation.as_bytes().as_slice()).bind(entry.as_bytes().as_slice()).bind(self.record.as_bytes().as_slice()).execute(&mut *connection).await.map_err(|_|OperationError::StorageFailure)?;
+        let agreement = sqlx::query(
+            "INSERT INTO stock_agreements(order_id,commit_sequence,actor,operation_id,entry_id,record_id)
+             VALUES(?,?,?,?,?,?)",
+        )
+        .bind(self.order.as_bytes().as_slice())
+        .bind(self.sequence.get() as i64)
+        .bind(actor.as_bytes().as_slice())
+        .bind(self.operation.as_bytes().as_slice())
+        .bind(entry.as_bytes().as_slice())
+        .bind(self.record.as_bytes().as_slice())
+        .execute(&mut *connection)
+        .await;
+        ledger::require_single_insert(agreement)?;
         for recipient in self.recipients {
-            sqlx::query("INSERT INTO stock_publication_work(actor,operation_id,recipient,installation_entry) VALUES(?,?,?,?)").bind(actor.as_bytes().as_slice()).bind(self.operation.as_bytes().as_slice()).bind(recipient.as_bytes().as_slice()).bind(entry.as_bytes().as_slice()).execute(&mut *connection).await.map_err(|_|OperationError::StorageFailure)?;
+            let work = sqlx::query(
+                "INSERT INTO stock_publication_work(actor,operation_id,recipient,installation_entry)
+                 VALUES(?,?,?,?)",
+            )
+            .bind(actor.as_bytes().as_slice())
+            .bind(self.operation.as_bytes().as_slice())
+            .bind(recipient.as_bytes().as_slice())
+            .bind(entry.as_bytes().as_slice())
+            .execute(&mut *connection)
+            .await;
+            ledger::require_single_insert(work)?;
         }
         Ok(())
     }

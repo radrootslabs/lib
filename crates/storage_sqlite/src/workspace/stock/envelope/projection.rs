@@ -124,12 +124,8 @@ impl Projection {
                 .execute(connection)
                 .await
             }
-        }
-        .map_err(|_| OperationError::StorageFailure)?;
-        if inserted.rows_affected() != 1 {
-            return Err(OperationError::StorageFailure);
-        }
-        Ok(())
+        };
+        ledger::require_single_insert(inserted)
     }
     pub(super) async fn confirm(
         self,
