@@ -6,6 +6,9 @@ use radroots_domain::{
     listing::*,
 };
 
+#[path = "stock_planning.rs"]
+mod stock_planning;
+
 pub(super) fn seller() -> PublicKey {
     PublicKey::from_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798").unwrap()
 }
