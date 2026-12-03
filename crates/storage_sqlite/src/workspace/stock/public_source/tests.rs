@@ -659,7 +659,7 @@ async fn retained_public_parts_and_head_must_match_the_original_observation() {
 
 #[tokio::test]
 async fn every_public_write_window_rolls_back_exact_progress_and_retained_originals() {
-    for (initial, trigger) in [
+    let errors = [
         (
             false,
             "CREATE TRIGGER fault BEFORE INSERT ON stock_public_events BEGIN SELECT RAISE(ABORT,'fixture'); END",
@@ -680,7 +680,34 @@ async fn every_public_write_window_rolls_back_exact_progress_and_retained_origin
             false,
             "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(ABORT,'fixture'); END",
         ),
-    ] {
+    ];
+    let unchanged_rows = [
+        (
+            false,
+            "CREATE TRIGGER fault BEFORE INSERT ON stock_public_parts BEGIN SELECT RAISE(IGNORE); END",
+            OperationError::StorageFailure,
+        ),
+        (
+            false,
+            "CREATE TRIGGER fault BEFORE INSERT ON stock_public_heads BEGIN SELECT RAISE(IGNORE); END",
+            OperationError::StorageFailure,
+        ),
+        (
+            false,
+            "CREATE TRIGGER fault BEFORE INSERT ON stock_public_events BEGIN SELECT RAISE(IGNORE); END",
+            OperationError::StorageFailure,
+        ),
+        (
+            true,
+            "CREATE TRIGGER fault BEFORE UPDATE ON stock_public_heads BEGIN SELECT RAISE(IGNORE); END",
+            OperationError::RecoveryRequired,
+        ),
+    ];
+    for (initial, trigger, expected) in errors
+        .into_iter()
+        .map(|(initial, trigger)| (initial, trigger, OperationError::StorageFailure))
+        .chain(unchanged_rows)
+    {
         let r = Rig::new().await;
         if initial {
             r.retain(&r.capture("listing_fixed")).await;
@@ -693,7 +720,8 @@ async fn every_public_write_window_rolls_back_exact_progress_and_retained_origin
             r.store
                 .retain_stock_listing(r.binding.clone(), minimum, &capture, r.enrollment.proof())
                 .await,
-            Err(OperationError::StorageFailure)
+            Err(expected),
+            "{trigger}"
         );
         assert_eq!(r.minimum().await, minimum);
         let events: i64 = sqlx::query_scalar("SELECT count(*) FROM stock_public_events")
@@ -706,6 +734,11 @@ async fn every_public_write_window_rolls_back_exact_progress_and_retained_origin
             .await
             .unwrap();
         assert_eq!(parts, i64::from(initial));
+        let heads: i64 = sqlx::query_scalar("SELECT count(*) FROM stock_public_heads")
+            .fetch_one(&mut raw)
+            .await
+            .unwrap();
+        assert_eq!(heads, i64::from(initial));
         sqlx::raw_sql("DROP TRIGGER fault")
             .execute(&mut raw)
             .await

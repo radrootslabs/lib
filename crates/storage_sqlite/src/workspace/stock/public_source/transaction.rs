@@ -1,3 +1,4 @@
+use super::super::ledger::require_single_insert;
 use super::*;
 use checkpoint::{Proof, Target};
 use radroots_domain::Sequence;
@@ -296,10 +297,11 @@ pub(in crate::workspace) async fn retain(
         record::confirm_head(&mut tx,coordinate,before.as_ref()).await?;
         let present:i64=sqlx::query_scalar("SELECT count(*) FROM stock_public_events WHERE event_id=?").bind(event.as_bytes().as_slice()).fetch_one(&mut *tx).await.map_err(|_|OperationError::RecoveryRequired)?;
         if present!=0 {return Err(OperationError::StaleState);}
-        sqlx::query("INSERT INTO stock_public_events(event_id,listing_author,listing_d,created_at,transaction_id,revision,chain_head,protected) VALUES(?,?,?,?,?,?,?,?)")
+        let inserted = sqlx::query("INSERT INTO stock_public_events(event_id,listing_author,listing_d,created_at,transaction_id,revision,chain_head,protected) VALUES(?,?,?,?,?,?,?,?)")
             .bind(event.as_bytes().as_slice()).bind(coordinate.author().as_bytes().as_slice()).bind(coordinate.d().as_bytes().as_slice())
             .bind(capture.created_at.to_be_bytes().as_slice()).bind(capture.transaction.as_bytes().as_slice()).bind(revision.get() as i64)
-            .bind(header.head.ok_or(OperationError::RecoveryRequired)?.as_bytes().as_slice()).bind(&protected).execute(&mut *tx).await.map_err(|_|OperationError::StorageFailure)?;
+            .bind(header.head.ok_or(OperationError::RecoveryRequired)?.as_bytes().as_slice()).bind(&protected).execute(&mut *tx).await;
+        require_single_insert(inserted)?;
         parts.insert(&mut tx,event).await?;
         if let Some(protected)=&protected_head {
             if let Some(before)=&before {
@@ -309,10 +311,11 @@ pub(in crate::workspace) async fn retain(
                     .execute(&mut *tx).await.map_err(|_|OperationError::StorageFailure)?;
                 if changed.rows_affected()!=1 {return Err(OperationError::RecoveryRequired);}
             } else {
-                sqlx::query("INSERT INTO stock_public_heads(listing_author,listing_d,event_id,revision,protected) VALUES(?,?,?,?,?)")
+                let inserted = sqlx::query("INSERT INTO stock_public_heads(listing_author,listing_d,event_id,revision,protected) VALUES(?,?,?,?,?)")
                     .bind(coordinate.author().as_bytes().as_slice()).bind(coordinate.d().as_bytes().as_slice())
                     .bind(event.as_bytes().as_slice()).bind(revision.get() as i64).bind(protected)
-                    .execute(&mut *tx).await.map_err(|_|OperationError::StorageFailure)?;
+                    .execute(&mut *tx).await;
+                require_single_insert(inserted)?;
             }
         }
         let changed=sqlx::query("UPDATE stock_authority SET protected=? WHERE singleton=1 AND protected=?").bind(root).bind(&access.root)

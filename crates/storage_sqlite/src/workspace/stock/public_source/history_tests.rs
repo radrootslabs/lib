@@ -37,7 +37,7 @@ fn identity(name: &str) -> RecordId {
 fn source(name: &str) -> SourceId {
     SourceId::from_bytes(identity(name).into_bytes())
 }
-async fn retain(r: &Rig, name: &str) {
+async fn capture_source(r: &Rig, name: &str) -> StockSourceCapture {
     let fixture = data();
     let row = fixture["sources"]
         .as_array()
@@ -74,6 +74,11 @@ async fn retain(r: &Rig, name: &str) {
         StockSourceProfile::Known
     };
     assert_eq!(capture.profile(), expected, "{name}");
+    capture
+}
+
+async fn retain(r: &Rig, name: &str) {
+    let capture = capture_source(r, name).await;
     let (minimum, _, _) = minima(r).await;
     assert!(matches!(
         r.store
@@ -133,6 +138,71 @@ async fn all_independent_sources_have_their_exact_original_authenticated_profile
     for row in fixture["sources"].as_array().unwrap() {
         retain(&r, row["name"].as_str().unwrap()).await;
     }
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn private_source_requires_each_original_write_and_retries_the_same_capture() {
+    const COUNTS: &str = "SELECT
+        (SELECT count(*) FROM stock_source_records),
+        (SELECT count(*) FROM stock_source_evidence),
+        (SELECT count(*) FROM stock_source_parts)";
+    let r = Rig::new().await;
+    retain(&r, "quote").await;
+    let captured = capture_source(&r, "request").await;
+    let before = minima(&r).await;
+    let mut raw = database(&r).await;
+    let counts: (i64, i64, i64) = sqlx::query_as(COUNTS).fetch_one(&mut raw).await.unwrap();
+    for trigger in [
+        "CREATE TRIGGER fault BEFORE INSERT ON stock_source_parts WHEN NEW.role=2 BEGIN SELECT RAISE(IGNORE); END",
+        "CREATE TRIGGER fault BEFORE INSERT ON stock_source_records BEGIN SELECT RAISE(IGNORE); END",
+        "CREATE TRIGGER fault BEFORE INSERT ON stock_source_evidence BEGIN SELECT RAISE(IGNORE); END",
+    ] {
+        sqlx::raw_sql(trigger).execute(&mut raw).await.unwrap();
+        assert_eq!(
+            r.store
+                .retain_stock_source(r.binding.clone(), before.0, &captured, r.enrollment.proof())
+                .await,
+            Err(OperationError::StorageFailure),
+            "{trigger}"
+        );
+        assert_eq!(minima(&r).await, before);
+        assert_eq!(
+            sqlx::query_as::<_, (i64, i64, i64)>(COUNTS)
+                .fetch_one(&mut raw)
+                .await
+                .unwrap(),
+            counts
+        );
+        sqlx::raw_sql("DROP TRIGGER fault")
+            .execute(&mut raw)
+            .await
+            .unwrap();
+    }
+    raw.close().await.unwrap();
+    let StockSourceOutcome::Committed(receipt) = r
+        .store
+        .retain_stock_source(r.binding.clone(), before.0, &captured, r.enrollment.proof())
+        .await
+        .unwrap()
+    else {
+        panic!("exact private source retry must commit");
+    };
+    assert_eq!(receipt.transaction_id(), captured.transaction_id());
+    assert_eq!(receipt.envelope_id(), captured.envelope_id());
+    assert_eq!(receipt.record_id(), captured.record_id());
+    let retained = r
+        .store
+        .stock_source(
+            r.binding.clone(),
+            receipt.checkpoint(),
+            captured.envelope_id(),
+            r.enrollment.proof(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.receipt(), &receipt);
     r.store.close().await.unwrap();
 }
 

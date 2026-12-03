@@ -1,3 +1,4 @@
+use super::super::ledger::require_single_insert;
 use super::*;
 use radroots_domain::{CheckpointDigest, Sequence, UnixSeconds};
 use radroots_storage::command::OperationError;
@@ -464,13 +465,15 @@ impl PreparedParts {
         event: EnvelopeEventId,
     ) -> Result<(), OperationError> {
         for (part, protected) in self.protected.iter().enumerate() {
-            sqlx::query("INSERT INTO stock_public_parts(event_id,part,protected) VALUES(?,?,?)")
-                .bind(event.as_bytes().as_slice())
-                .bind(part as i64)
-                .bind(protected)
-                .execute(&mut *connection)
-                .await
-                .map_err(|_| OperationError::StorageFailure)?;
+            let inserted = sqlx::query(
+                "INSERT INTO stock_public_parts(event_id,part,protected) VALUES(?,?,?)",
+            )
+            .bind(event.as_bytes().as_slice())
+            .bind(part as i64)
+            .bind(protected)
+            .execute(&mut *connection)
+            .await;
+            require_single_insert(inserted)?;
         }
         Ok(())
     }

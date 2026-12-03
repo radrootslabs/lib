@@ -1,4 +1,4 @@
-use super::super::inventory::Turn;
+use super::super::{inventory::Turn, ledger::require_single_insert};
 use super::*;
 use checkpoint::{Proof, Target};
 use radroots_storage::command::protected::same_binding;
@@ -547,14 +547,14 @@ pub(in crate::workspace) async fn retain(
         access.confirm(&mut tx, turn.namespace, turn.clock, &proof).await?;
         observation.confirm(&mut tx, capture.envelope).await?;
         if let Some((id, protected)) = protected_record {
-            sqlx::query("INSERT INTO stock_source_records(record_id,protected) VALUES(?,?)")
+            let inserted = sqlx::query("INSERT INTO stock_source_records(record_id,protected) VALUES(?,?)")
                 .bind(id.as_bytes().as_slice())
                 .bind(protected)
                 .execute(&mut *tx)
-                .await
-                .map_err(|_| OperationError::StorageFailure)?;
+                .await;
+            require_single_insert(inserted)?;
         }
-        sqlx::query("INSERT INTO stock_source_evidence(envelope_id,record_id,transaction_id,revision,chain_head,protected) VALUES(?,?,?,?,?,?)")
+        let evidence = sqlx::query("INSERT INTO stock_source_evidence(envelope_id,record_id,transaction_id,revision,chain_head,protected) VALUES(?,?,?,?,?,?)")
             .bind(capture.envelope.as_bytes().as_slice())
             .bind(header.manifest.record.map(|id| id.as_bytes().to_vec()))
             .bind(capture.transaction.as_bytes().as_slice())
@@ -562,17 +562,17 @@ pub(in crate::workspace) async fn retain(
             .bind(header.head.as_bytes().as_slice())
             .bind(protected_header)
             .execute(&mut *tx)
-            .await
-            .map_err(|_| OperationError::StorageFailure)?;
+            .await;
+        require_single_insert(evidence)?;
         for (role, part, protected) in parts {
-            sqlx::query("INSERT INTO stock_source_parts(envelope_id,role,part,protected) VALUES(?,?,?,?)")
+            let inserted = sqlx::query("INSERT INTO stock_source_parts(envelope_id,role,part,protected) VALUES(?,?,?,?)")
                 .bind(capture.envelope.as_bytes().as_slice())
                 .bind(i64::from(role))
                 .bind(i64::from(part))
                 .bind(protected)
                 .execute(&mut *tx)
-                .await
-                .map_err(|_| OperationError::StorageFailure)?;
+                .await;
+            require_single_insert(inserted)?;
         }
         let changed = sqlx::query("UPDATE stock_authority SET protected=? WHERE singleton=1 AND protected=?")
             .bind(root)
