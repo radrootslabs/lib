@@ -23,6 +23,7 @@ mod runtime_tests;
 #[cfg(test)]
 struct Snapshot {
     original: StockAcceptanceReceipt,
+    checkpoint: InventoryCheckpointRef,
     plan: Option<CommerceSigningPlan>,
     recipients: [AcceptanceRecipient; 2],
     installation: Option<InstalledAcceptance>,
@@ -39,7 +40,7 @@ impl AcceptanceSnapshot for Snapshot {
         self.plan.as_ref()
     }
     fn checkpoint(&self) -> InventoryCheckpointRef {
-        self.original.checkpoint()
+        self.checkpoint
     }
     fn recipients(&self) -> [AcceptanceRecipient; 2] {
         self.recipients
@@ -183,6 +184,7 @@ fn fixture() -> (AcceptanceSelection, Snapshot) {
         },
         Snapshot {
             original,
+            checkpoint: minimum,
             plan: Some(plan),
             recipients,
             installation: None,
@@ -532,6 +534,61 @@ fn retained_observation_requires_the_original_scope_plan_and_recipient_order() {
     snapshot.plan = plan;
     snapshot.recipients[0].claim = snapshot.recipients[1].claim;
     require_recovery(&selection, &snapshot);
+}
+
+#[cfg(test)]
+#[test]
+fn retained_observation_requires_the_selected_checkpoint_and_original_floor() {
+    let (mut selected, mut snapshot) = fixture();
+    let original = snapshot.original.checkpoint();
+    let authority = original.authority();
+    let foreign = AuthorityRef::new(
+        ExecutorId::from_bytes([66; 32]),
+        Generation::new(1).unwrap(),
+    );
+    let checkpoint = |authority, revision, head| {
+        InventoryCheckpointRef::from_host_metadata(
+            authority,
+            Sequence::new(revision).unwrap(),
+            head,
+        )
+        .unwrap()
+    };
+    for changed in [
+        checkpoint(foreign, 1, original.head()),
+        checkpoint(authority, 0, None),
+        checkpoint(authority, 1, Some(CheckpointDigest::from_bytes([67; 32]))),
+    ] {
+        snapshot.checkpoint = changed;
+        require_recovery(&selected, &snapshot);
+    }
+    selected.minimum = checkpoint(foreign, 0, None);
+    snapshot.checkpoint = original;
+    require_recovery(&selected, &snapshot);
+    selected.minimum = checkpoint(authority, 0, None);
+    snapshot.checkpoint = selected.minimum;
+    require_recovery(&selected, &snapshot);
+    snapshot.checkpoint = checkpoint(authority, 1, Some(CheckpointDigest::from_bytes([67; 32])));
+    require_recovery(&selected, &snapshot);
+
+    // Grant-set observations can advance while the inventory head is stable.
+    snapshot.checkpoint = original.with_authorization(
+        StockAuthorizationRef::from_host_metadata(
+            Sequence::new(2).unwrap(),
+            CheckpointDigest::from_bytes([68; 32]),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        observe(&selected, &snapshot).unwrap().checkpoint(),
+        snapshot.checkpoint
+    );
+    selected.minimum = snapshot.checkpoint;
+    snapshot.checkpoint = checkpoint(authority, 2, Some(CheckpointDigest::from_bytes([69; 32])));
+    assert_eq!(
+        observe(&selected, &snapshot).unwrap().checkpoint(),
+        snapshot.checkpoint
+    );
 }
 
 #[cfg(test)]

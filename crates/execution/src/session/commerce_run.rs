@@ -34,14 +34,30 @@ fn same(attempt: CommitAttempt, selection: &AcceptanceSelection) -> bool {
         && attempt.operation_id() == selection.operation
         && attempt.command_digest() == selection.digest
 }
+
+fn covers(checkpoint: InventoryCheckpointRef, floor: InventoryCheckpointRef) -> bool {
+    if checkpoint.authority() != floor.authority() {
+        return false;
+    }
+    match checkpoint.revision().cmp(&floor.revision()) {
+        core::cmp::Ordering::Less => false,
+        core::cmp::Ordering::Equal => checkpoint.head() == floor.head(),
+        core::cmp::Ordering::Greater => true,
+    }
+}
+
 pub(crate) fn observe(
     selection: &AcceptanceSelection,
     snapshot: &dyn AcceptanceSnapshot,
 ) -> Result<AcceptanceStatus, OperationError> {
     let original = snapshot.preparation();
+    let checkpoint = snapshot.checkpoint();
     let recipients = snapshot.recipients();
     if !same(original.attempt(), selection)
         || original.attempt().transaction_id().is_none()
+        || checkpoint.authority() != selection.binding.input().authority()
+        || !covers(checkpoint, selection.minimum)
+        || !covers(checkpoint, original.checkpoint())
         || recipients
             .iter()
             .map(|v| v.recipient)
@@ -49,7 +65,8 @@ pub(crate) fn observe(
     {
         return Err(OperationError::RecoveryRequired);
     }
-    if let Some(plan) = snapshot.plan() {
+    let plan = snapshot.plan();
+    if let Some(plan) = plan {
         CommerceSigningPlan::parse(
             selection.operation,
             selection.digest,
@@ -65,7 +82,7 @@ pub(crate) fn observe(
     }
     for recipient in &recipients {
         if let Some(claim) = recipient.claim {
-            let plan = snapshot.plan().ok_or(OperationError::RecoveryRequired)?;
+            let plan = plan.ok_or(OperationError::RecoveryRequired)?;
             let seal = plan
                 .seals()
                 .iter()
@@ -102,7 +119,8 @@ pub(crate) fn observe(
         }
     }
     let installation = snapshot.installation();
-    if snapshot.aborted()
+    let aborted = snapshot.aborted();
+    if aborted
         && recipients
             .iter()
             .any(|v| v.evidence.is_some() || (v.claim.is_some() && v.original_unissued.is_none()))
@@ -119,7 +137,6 @@ pub(crate) fn observe(
             || installed.order != original.order_id()
             || installed.record != original.rumor().record_id()
             || peer.evidence.is_none()
-            || snapshot.aborted()
         {
             return Err(OperationError::RecoveryRequired);
         }
@@ -128,7 +145,7 @@ pub(crate) fn observe(
         delivery: match snapshot.delivery() {
             Some(values) => {
                 for (value, recipient) in values.iter().zip(&recipients) {
-                    if value.checkpoint() != snapshot.checkpoint()
+                    if value.checkpoint() != checkpoint
                         || value.source().is_some_and(|source| {
                             !same(source.attempt(), selection)
                                 || source.recipient() != recipient.recipient
@@ -148,11 +165,11 @@ pub(crate) fn observe(
         },
         attempt: original.attempt(),
         record: original.rumor().record_id(),
-        checkpoint: snapshot.checkpoint(),
+        checkpoint,
         recipients,
-        plan_bound: snapshot.plan().is_some(),
+        plan_bound: plan.is_some(),
         installation,
-        aborted: snapshot.aborted(),
+        aborted,
     })
 }
 fn call(original: &StockAcceptanceReceipt) -> Result<ProviderCall, OperationError> {
@@ -214,7 +231,7 @@ impl CommandRuntime {
                 v.recipient != snapshot.preparation().rumor().author() && v.evidence.is_some()
             })
         {
-            selection.minimum = snapshot.checkpoint();
+            selection.minimum = status.checkpoint();
             confirm_peer_installation(store.as_ref(), &selection, proof)
                 .await
                 .map_err(fail)?;
@@ -237,7 +254,7 @@ impl CommandRuntime {
                 .acceptance_plan(snapshot.preparation(), signer)
                 .await
                 .map_err(fail)?;
-            selection.minimum = snapshot.checkpoint();
+            selection.minimum = status.checkpoint();
             match store
                 .bind(selection.clone(), plan, proof)
                 .await
@@ -263,11 +280,11 @@ impl CommandRuntime {
                 .snapshot(selection.clone(), proof)
                 .await
                 .map_err(fail)?;
-            observe(&selection, current.as_ref()).map_err(fail)?;
-            if current.aborted() {
-                return observe(&selection, current.as_ref()).map_err(fail);
+            let observed = observe(&selection, current.as_ref()).map_err(fail)?;
+            if observed.aborted() {
+                return Ok(observed);
             }
-            selection.minimum = current.checkpoint();
+            selection.minimum = observed.checkpoint();
             let facts = current
                 .recipients()
                 .into_iter()
@@ -458,13 +475,13 @@ impl CommandRuntime {
                     .snapshot(selection.clone(), proof)
                     .await
                     .map_err(fail)?;
-                observe(&selection, captured.as_ref()).map_err(fail)?;
+                let observed = observe(&selection, captured.as_ref()).map_err(fail)?;
                 let peer_ready = captured
                     .recipients()
                     .iter()
                     .any(|v| v.recipient == peer && v.evidence.is_some());
                 if peer_ready && captured.installation().is_none() {
-                    selection.minimum = captured.checkpoint();
+                    selection.minimum = observed.checkpoint();
                     confirm_peer_installation(store.as_ref(), &selection, proof)
                         .await
                         .map_err(fail)?;
