@@ -797,3 +797,120 @@ pub(in crate::workspace::stock) fn verify_retained_metadata_regressions(
         );
     }
 }
+
+#[cfg(test)]
+pub(in crate::workspace::stock) fn verify_retained_replacement_basis(
+    initial_frame: &ledger::Retained,
+    replacement_frame: &ledger::Retained,
+) {
+    use radroots_domain::{CommerceContent, CommercePayload, TermsAuthorization};
+    use radroots_protocol::commerce::{EncodedRecord, decode as decode_commerce};
+
+    let initial: Body<'_> = super::super::super::closed_record(&initial_frame.body).unwrap();
+    let decode =
+        || super::super::super::closed_record::<Body<'_>>(&replacement_frame.body).unwrap();
+    let original = decode();
+    let command = CapturedStockCommitment::parse(original.command.get().as_bytes()).unwrap();
+    let operation = command.context().operation_id();
+    let basis = original.replacement.as_ref().unwrap();
+    assert!(initial.original_request.is_some());
+    assert!(!initial.allocations.is_empty());
+    assert!(!initial.effects.is_empty());
+    assert!(original.allocations.is_empty());
+    assert!(original.effects.is_empty());
+    assert!(initial.terms.get() != original.terms.get());
+    assert!(!basis.desired.is_empty());
+    assert!(!basis.releases.is_empty());
+    replacement::validate(&original, &command).unwrap();
+
+    type Alteration = for<'a> fn(&mut Body<'a>, &Body<'a>, OperationId);
+    let cases: &[(&str, Alteration)] = &[
+        ("missing replacement basis", |body, _, _| {
+            body.replacement = None
+        }),
+        ("initial version", |body, _, _| body.version = 1),
+        ("initial request", |body, prior, _| {
+            body.original_request = prior.original_request
+        }),
+        ("initial quote field", |body, prior, _| {
+            body.original_quote = prior.original_request
+        }),
+        (
+            "self-referencing original operation",
+            |body, _, operation| {
+                body.replacement.as_mut().unwrap().base_operation = operation;
+            },
+        ),
+        ("self-referencing installation", |body, _, operation| {
+            body.replacement.as_mut().unwrap().base_installation = operation;
+        }),
+        ("proposal record of the wrong kind", |body, _, _| {
+            let basis = body.replacement.as_mut().unwrap();
+            basis.proposal = basis.authorization;
+        }),
+        ("authorization record of the wrong kind", |body, _, _| {
+            let basis = body.replacement.as_mut().unwrap();
+            basis.authorization = basis.proposal;
+        }),
+        ("retired terms", |body, prior, _| body.terms = prior.terms),
+        (
+            "allocations from the original commitment",
+            |body, prior, _| {
+                body.allocations.clone_from(&prior.allocations);
+            },
+        ),
+        ("holds from the original commitment", |body, prior, _| {
+            body.effects.clone_from(&prior.effects);
+        }),
+        ("missing planned allocations", |body, _, _| {
+            body.replacement.as_mut().unwrap().desired.clear();
+        }),
+        ("missing planned releases", |body, _, _| {
+            body.replacement.as_mut().unwrap().releases.clear();
+        }),
+    ];
+    for (name, alter) in cases {
+        let mut crossed = decode();
+        alter(&mut crossed, &initial, operation);
+        assert_eq!(
+            replacement::validate(&crossed, &command),
+            Err(OperationError::RecoveryRequired),
+            "{name}"
+        );
+    }
+
+    let proposed = decode_commerce(basis.proposal.get().as_bytes()).unwrap();
+    let CommercePayload::TermsProposed(proposed) = proposed.content().payload() else {
+        panic!("fixture requires the original typed proposal");
+    };
+    let mut expired = decode();
+    expired.expires = UnixSeconds::new(proposed.expires_at().get() + 1).unwrap();
+    assert_eq!(
+        replacement::validate(&expired, &command),
+        Err(OperationError::RecoveryRequired)
+    );
+
+    let record = decode_commerce(basis.authorization.get().as_bytes()).unwrap();
+    let CommercePayload::TermsAuthorized(authorized) = record.content().payload() else {
+        panic!("fixture requires the original typed authorization");
+    };
+    let earlier = UnixSeconds::new(original.expires.get() - 1).unwrap();
+    let earlier_content = CommerceContent::new(
+        record.content().header().clone(),
+        CommercePayload::TermsAuthorized(TermsAuthorization::new(
+            authorized.proposal(),
+            authorized.terms_digest(),
+            earlier,
+        )),
+    )
+    .unwrap();
+    let earlier_wire = EncodedRecord::capture(&earlier_content).unwrap();
+    let earlier_authorization: &RawValue =
+        serde_json::from_slice(earlier_wire.protected_wire()).unwrap();
+    let mut expired = decode();
+    expired.replacement.as_mut().unwrap().authorization = earlier_authorization;
+    assert_eq!(
+        replacement::validate(&expired, &command),
+        Err(OperationError::RecoveryRequired)
+    );
+}
