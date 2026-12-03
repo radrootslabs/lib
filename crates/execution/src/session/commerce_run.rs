@@ -307,34 +307,29 @@ impl CommandRuntime {
                 let obtained: Option<(SignedArtifact, AcceptanceClaim)> = if let Some(claim) =
                     facts.claim
                 {
-                    if !matches!(&mode, RunMode::Resume)
-                        || plan.replay() != SigningReplay::LocalReplaySafe
-                    {
-                        None
-                    } else {
-                        let (request, report) = store
-                            .exact_replay(
-                                selection.clone(),
-                                recipient,
-                                call(original).map_err(fail)?,
-                                proof,
-                            )
-                            .await
-                            .map_err(fail)?;
-                        if report != claim || request.original().binding() != claim.binding {
-                            return Err(fail(OperationError::RecoveryRequired));
+                    // Existing claims have already passed the mode and plan replay guard.
+                    let (request, report) = store
+                        .exact_replay(
+                            selection.clone(),
+                            recipient,
+                            call(original).map_err(fail)?,
+                            proof,
+                        )
+                        .await
+                        .map_err(fail)?;
+                    if report != claim || request.original().binding() != claim.binding {
+                        return Err(fail(OperationError::RecoveryRequired));
+                    }
+                    self.ensure_ready()?;
+                    match signer.recover_exact(request).await.into_parts().1 {
+                        ExactRecoveryKind::Obtained(artifact) => Some((artifact, report)),
+                        ExactRecoveryKind::Rejected(rejected) => {
+                            return Err(crate::ExecutionFailure::rejected(
+                                selection.operation,
+                                rejected,
+                            ));
                         }
-                        self.ensure_ready()?;
-                        match signer.recover_exact(request).await.into_parts().1 {
-                            ExactRecoveryKind::Obtained(artifact) => Some((artifact, report)),
-                            ExactRecoveryKind::Rejected(rejected) => {
-                                return Err(crate::ExecutionFailure::rejected(
-                                    selection.operation,
-                                    rejected,
-                                ));
-                            }
-                            _ => None,
-                        }
+                        _ => None,
                     }
                 } else {
                     if self.io.now().map_err(fail)? >= original.first_issue_deadline() {

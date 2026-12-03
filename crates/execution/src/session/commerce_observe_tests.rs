@@ -182,6 +182,83 @@ fn require_recovery(selection: &AcceptanceSelection, snapshot: &Snapshot) {
     ));
 }
 
+#[test]
+fn confirmed_stock_admission_checks_both_reports_against_the_selected_operation() {
+    use radroots_storage::inventory::StockAbortReceipt;
+
+    let (selected, _) = fixture();
+    let reports = || {
+        let (_, snapshot) = fixture();
+        let preparation = snapshot.original;
+        let aborted = StockAbortReceipt::from_committed_store(
+            selected.binding.input(),
+            preparation.attempt(),
+            preparation.order_id(),
+            preparation.prepared_at(),
+            preparation.checkpoint(),
+            vec![],
+        )
+        .unwrap();
+        [
+            StockAcceptanceOutcome::Prepared(Box::new(preparation)),
+            StockAcceptanceOutcome::Aborted(Box::new(aborted)),
+        ]
+    };
+    for outcome in reports() {
+        assert!(confirm_acceptance_admission(&selected, outcome).is_ok());
+    }
+    for different in [
+        AcceptanceSelection {
+            binding: binding(
+                WorkspaceId::from_bytes([59; 32]),
+                selected.binding.input().participant(),
+            ),
+            ..selected.clone()
+        },
+        AcceptanceSelection {
+            operation: OperationId::from_bytes([61; 32]),
+            ..selected.clone()
+        },
+        AcceptanceSelection {
+            digest: CommandDigest::from_bytes([62; 32]),
+            ..selected.clone()
+        },
+    ] {
+        for outcome in reports() {
+            let error = confirm_acceptance_admission(&different, outcome).unwrap_err();
+            assert_eq!(error.code(), crate::Code::RecoveryRequired);
+            assert_eq!(error.context().admission(), crate::Admission::Unknown);
+            assert_eq!(error.context().operation_id(), Some(different.operation));
+        }
+    }
+    let (_, snapshot) = fixture();
+    let error = confirm_acceptance_admission(
+        &selected,
+        StockAcceptanceOutcome::Unknown(snapshot.original.attempt()),
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), crate::Code::CommitUnknown);
+    assert_eq!(error.context().operation_id(), Some(selected.operation));
+
+    let unconfirmed = CommitAttempt::new(
+        selected.binding.input().workspace_id(),
+        selected.operation,
+        selected.digest,
+        None,
+    );
+    assert!(
+        StockAbortReceipt::from_committed_store(
+            selected.binding.input(),
+            unconfirmed,
+            snapshot.original.order_id(),
+            snapshot.original.prepared_at(),
+            snapshot.original.checkpoint(),
+            vec![],
+        )
+        .is_err()
+    );
+}
+
 fn installed_fixture() -> (AcceptanceSelection, Snapshot, usize) {
     let (selection, mut snapshot) = fixture();
     let peer = snapshot
