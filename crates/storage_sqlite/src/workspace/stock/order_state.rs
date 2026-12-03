@@ -268,3 +268,180 @@ pub(super) async fn signing_state(
     }
     Ok(Some(checked))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::fmt;
+
+    // The reducer types carry no production Debug surface; tests format the
+    // private markers directly for assertion diagnostics.
+    impl fmt::Debug for Phase {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(match self {
+                Self::Prepared => "Prepared",
+                Self::Installed => "Installed",
+                Self::Aborted => "Aborted",
+            })
+        }
+    }
+
+    impl fmt::Debug for Marker {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("Marker")
+                .field("order", &self.order)
+                .field("actor", &self.actor)
+                .field("operation", &self.operation)
+                .field("entry", &self.entry)
+                .field("revision", &self.revision)
+                .field("phase", &self.phase)
+                .finish()
+        }
+    }
+
+    /// Builds a synthetic marker for one order and one actor.
+    fn marker(phase: Phase, operation: u8, entry: u8, revision: u64) -> Marker {
+        Marker {
+            order: OrderId::from_bytes([0x6f; 32]),
+            actor: PublicKey::from_hex(
+                "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+            )
+            .unwrap(),
+            operation: OperationId::from_bytes([operation; 32]),
+            entry: OperationId::from_bytes([entry; 32]),
+            revision: Sequence::new(revision).unwrap(),
+            phase,
+        }
+    }
+
+    fn prepared_marker(operation: u8, revision: u64) -> Marker {
+        marker(Phase::Prepared, operation, operation, revision)
+    }
+
+    #[test]
+    fn retained_order_chain_keeps_latest_marker() {
+        // Empty history completes at genesis with no retained marker.
+        let empty = Chain::new(13);
+        empty.complete().unwrap();
+        assert_eq!(empty.latest, None);
+
+        // A lone preparation is a complete history.
+        let lone = prepared_marker(0xa1, 1);
+        let mut chain = Chain::new(13);
+        chain.observe(lone).unwrap();
+        chain.complete().unwrap();
+        assert_eq!(chain.latest, Some(lone));
+
+        // A preparation followed by its own installation.
+        let installed = marker(Phase::Installed, 0xa1, 0xb2, 2);
+        let prepared = prepared_marker(0xa1, 1);
+        let mut chain = Chain::new(13);
+        chain.observe(installed).unwrap();
+        chain.observe(prepared).unwrap();
+        chain.complete().unwrap();
+        assert_eq!(chain.latest, Some(installed));
+
+        // A preparation aborted and replaced by a distinct operation.
+        let replacement = prepared_marker(0xa2, 3);
+        let aborted = marker(Phase::Aborted, 0xa1, 0xb2, 2);
+        let prepared = prepared_marker(0xa1, 1);
+        let mut chain = Chain::new(13);
+        chain.observe(replacement).unwrap();
+        chain.observe(aborted).unwrap();
+        chain.observe(prepared).unwrap();
+        chain.complete().unwrap();
+        assert_eq!(chain.latest, Some(replacement));
+    }
+
+    #[test]
+    fn retained_order_chain_refuses_incomplete_or_crossed_transitions() {
+        // A terminal marker without its retained preparation is incomplete.
+        let installed = marker(Phase::Installed, 0xa1, 0xb2, 2);
+        let mut chain = Chain::new(13);
+        chain.observe(installed).unwrap();
+        assert_eq!(chain.complete(), Err(OperationError::RecoveryRequired));
+
+        let aborted = marker(Phase::Aborted, 0xa1, 0xb2, 2);
+        let mut chain = Chain::new(13);
+        chain.observe(aborted).unwrap();
+        assert_eq!(chain.complete(), Err(OperationError::RecoveryRequired));
+
+        // An aborted predecessor whose own preparation is missing.
+        let mut chain = Chain::new(13);
+        chain.observe(prepared_marker(0xa2, 2)).unwrap();
+        chain
+            .observe(marker(Phase::Aborted, 0xa1, 0xb1, 1))
+            .unwrap();
+        assert_eq!(chain.complete(), Err(OperationError::RecoveryRequired));
+
+        // An installation cross-linked to another operation's preparation.
+        let crossed = prepared_marker(0xa2, 1);
+        let mut chain = Chain::new(13);
+        chain.observe(installed).unwrap();
+        assert_eq!(
+            chain.observe(crossed),
+            Err(OperationError::RecoveryRequired)
+        );
+
+        // While looking for its preparation, reject a terminal marker for the same operation.
+        let mut chain = Chain::new(13);
+        chain
+            .observe(marker(Phase::Installed, 0xa1, 0xb3, 3))
+            .unwrap();
+        let terminal = marker(Phase::Aborted, 0xa1, 0xb2, 2);
+        assert_eq!(
+            chain.observe(terminal),
+            Err(OperationError::RecoveryRequired)
+        );
+
+        // A second preparation with no terminal predecessor between them.
+        let successor = prepared_marker(0xa2, 2);
+        let mut chain = Chain::new(13);
+        chain.observe(successor).unwrap();
+        let predecessor = prepared_marker(0xa1, 1);
+        assert_eq!(
+            chain.observe(predecessor),
+            Err(OperationError::RecoveryRequired)
+        );
+
+        // The same operation reused after its terminal predecessor.
+        let mut chain = Chain::new(13);
+        chain.observe(prepared_marker(0xa1, 3)).unwrap();
+        let reused = marker(Phase::Aborted, 0xa1, 0xb2, 2);
+        assert_eq!(chain.observe(reused), Err(OperationError::RecoveryRequired));
+    }
+
+    #[test]
+    fn retained_order_chain_admits_installed_predecessor_only_in_catalog20() {
+        // The same valid replacement history: prepare, install, then prepare
+        // a distinct operation. Only catalog 20 admits the installed
+        // predecessor.
+        let replacement = prepared_marker(0xa2, 3);
+        let installed = marker(Phase::Installed, 0xa1, 0xb2, 2);
+        let prepared = prepared_marker(0xa1, 1);
+        for catalog in [13, 19] {
+            let mut chain = Chain::new(catalog);
+            chain.observe(replacement).unwrap();
+            assert_eq!(
+                chain.observe(installed),
+                Err(OperationError::RecoveryRequired)
+            );
+        }
+        let mut chain = Chain::new(20);
+        chain.observe(replacement).unwrap();
+        chain.observe(installed).unwrap();
+        chain.observe(prepared).unwrap();
+        chain.complete().unwrap();
+        assert_eq!(chain.latest, Some(replacement));
+
+        // An aborted predecessor of a distinct operation stays supported
+        // before catalog 20.
+        let aborted = marker(Phase::Aborted, 0xa1, 0xb2, 2);
+        let mut chain = Chain::new(13);
+        chain.observe(replacement).unwrap();
+        chain.observe(aborted).unwrap();
+        chain.observe(prepared).unwrap();
+        chain.complete().unwrap();
+        assert_eq!(chain.latest, Some(replacement));
+    }
+}
