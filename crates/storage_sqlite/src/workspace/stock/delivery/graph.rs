@@ -183,16 +183,19 @@ impl Graph {
             found_observation: None,
             last_at: None,
         };
-        let rows = sqlx::query("SELECT CASE WHEN length(d.entry_id)=32 THEN d.entry_id END FROM stock_delivery_attempts d JOIN stock_operations o ON o.actor=d.actor AND o.operation_id=d.entry_id WHERE d.actor=? AND d.operation_id=? ORDER BY o.revision LIMIT 385")
-            .bind(turn.selected.participant().as_bytes().as_slice()).bind(request.operation_id().as_bytes().as_slice())
-            .fetch_all(&mut *turn.connection).await.map_err(|_|OperationError::RecoveryRequired)?;
-        if rows.len() > ATTEMPT_COUNT_MAX {
-            return Err(OperationError::RecoveryRequired);
-        }
         // Exact natural-key constraints and each body-derived projection prove
         // uniqueness; retaining another history-sized identity set is unnecessary.
-        for row in rows {
-            let entry = entry(&row)?;
+        let actor = turn.selected.participant();
+        let operation = request.operation_id();
+        for descriptor in projection_entries(
+            turn.connection,
+            actor,
+            operation,
+            DeliveryProjection::Attempts,
+        )
+        .await?
+        {
+            let entry = entry(descriptor)?;
             let value = Box::pin(attempt::read_entry(
                 turn.connection,
                 turn.selected,
@@ -222,20 +225,21 @@ impl Graph {
                 result.found_attempt = Some(value);
             }
         }
-        let rows = sqlx::query("SELECT CASE WHEN length(d.entry_id)=32 THEN d.entry_id END FROM stock_delivery_observations d JOIN stock_operations o ON o.actor=d.actor AND o.operation_id=d.entry_id WHERE d.actor=? AND d.operation_id=? ORDER BY o.revision LIMIT 2305")
-            .bind(turn.selected.participant().as_bytes().as_slice()).bind(request.operation_id().as_bytes().as_slice())
-            .fetch_all(&mut *turn.connection).await.map_err(|_|OperationError::RecoveryRequired)?;
-        if rows.len() > OBSERVATION_COUNT_MAX {
-            return Err(OperationError::RecoveryRequired);
-        }
-        for row in rows {
+        for descriptor in projection_entries(
+            turn.connection,
+            actor,
+            operation,
+            DeliveryProjection::Observations,
+        )
+        .await?
+        {
             let value = Box::pin(observation::read_entry(
                 turn.connection,
                 turn.selected,
                 turn.crypto,
                 request.binding(),
                 authority.input.grant_id(),
-                entry(&row)?,
+                entry(descriptor)?,
             ))
             .await?
             .ok_or(OperationError::RecoveryRequired)?;
@@ -343,13 +347,151 @@ impl Graph {
         )
     }
 }
-fn entry(row: &sqlx::sqlite::SqliteRow) -> Result<OperationId, OperationError> {
-    let bytes: Vec<u8> = row
-        .try_get(0)
+#[derive(Clone, Copy)]
+enum DeliveryProjection {
+    Attempts,
+    Observations,
+}
+
+async fn projection_entries(
+    connection: &mut SqliteConnection,
+    actor: PublicKey,
+    operation: OperationId,
+    projection: DeliveryProjection,
+) -> Result<Vec<Option<Vec<u8>>>, OperationError> {
+    let (limit, query) = match projection {
+        DeliveryProjection::Attempts => (
+            ATTEMPT_COUNT_MAX,
+            "SELECT CASE WHEN length(d.entry_id)=32 THEN d.entry_id END
+             FROM stock_delivery_attempts d JOIN stock_operations o
+               ON o.actor=d.actor AND o.operation_id=d.entry_id
+             WHERE d.actor=? AND d.operation_id=? ORDER BY o.revision LIMIT ?",
+        ),
+        DeliveryProjection::Observations => (
+            OBSERVATION_COUNT_MAX,
+            "SELECT CASE WHEN length(d.entry_id)=32 THEN d.entry_id END
+             FROM stock_delivery_observations d JOIN stock_operations o
+               ON o.actor=d.actor AND o.operation_id=d.entry_id
+             WHERE d.actor=? AND d.operation_id=? ORDER BY o.revision LIMIT ?",
+        ),
+    };
+    let entries = sqlx::query_scalar(query)
+        .bind(actor.as_bytes().as_slice())
+        .bind(operation.as_bytes().as_slice())
+        .bind(limit as i64 + 1)
+        .fetch_all(connection)
+        .await
         .map_err(|_| OperationError::RecoveryRequired)?;
+    if entries.len() > limit {
+        return Err(OperationError::RecoveryRequired);
+    }
+    Ok(entries)
+}
+
+fn entry(descriptor: Option<Vec<u8>>) -> Result<OperationId, OperationError> {
     Ok(OperationId::from_bytes(
-        bytes
+        descriptor
+            .ok_or(OperationError::RecoveryRequired)?
             .try_into()
             .map_err(|_| OperationError::RecoveryRequired)?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::Connection;
+
+    #[tokio::test]
+    async fn delivery_projections_enforce_exact_materialization_bounds_and_revision_order() {
+        let actor =
+            PublicKey::from_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+                .unwrap();
+        let operation = OperationId::from_bytes([0x41; 32]);
+        let other = OperationId::from_bytes([0x42; 32]);
+        let mut db = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE stock_operations(actor BLOB, operation_id BLOB, revision INTEGER);
+             CREATE TABLE stock_delivery_attempts(actor BLOB, operation_id BLOB, entry_id BLOB);
+             CREATE TABLE stock_delivery_observations(actor BLOB, operation_id BLOB, entry_id BLOB);",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "WITH RECURSIVE revisions(value) AS (
+                 SELECT 1 UNION ALL SELECT value+1 FROM revisions WHERE value<?
+             )
+             INSERT INTO stock_operations
+             SELECT ?, CAST(printf('%032d', value) AS BLOB), value FROM revisions
+             UNION ALL SELECT ?, X'01', 0",
+        )
+        .bind(OBSERVATION_COUNT_MAX as i64 + 1)
+        .bind(actor.as_bytes().as_slice())
+        .bind(actor.as_bytes().as_slice())
+        .execute(&mut db)
+        .await
+        .unwrap();
+
+        for (projection, limit, project) in [
+            (
+                DeliveryProjection::Attempts,
+                ATTEMPT_COUNT_MAX,
+                "INSERT INTO stock_delivery_attempts
+                 SELECT actor, ?, operation_id FROM stock_operations WHERE revision BETWEEN ? AND ?",
+            ),
+            (
+                DeliveryProjection::Observations,
+                OBSERVATION_COUNT_MAX,
+                "INSERT INTO stock_delivery_observations
+                 SELECT actor, ?, operation_id FROM stock_operations WHERE revision BETWEEN ? AND ?",
+            ),
+        ] {
+            sqlx::query(project)
+                .bind(operation.as_bytes().as_slice())
+                .bind(1_i64)
+                .bind(limit as i64)
+                .execute(&mut db)
+                .await
+                .unwrap();
+            let entries = projection_entries(&mut db, actor, operation, projection)
+                .await
+                .unwrap();
+            assert_eq!(entries.len(), limit);
+            for (position, descriptor) in entries.into_iter().enumerate() {
+                let expected = format!("{:032}", position + 1);
+                assert_eq!(entry(descriptor).unwrap().as_bytes().as_slice(), expected.as_bytes());
+            }
+            assert!(
+                projection_entries(&mut db, actor, other, projection)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            sqlx::query(project)
+                .bind(other.as_bytes().as_slice())
+                .bind(0_i64)
+                .bind(0_i64)
+                .execute(&mut db)
+                .await
+                .unwrap();
+            let mut malformed = projection_entries(&mut db, actor, other, projection)
+                .await
+                .unwrap();
+            assert_eq!(malformed.len(), 1);
+            assert_eq!(entry(malformed.pop().unwrap()), Err(OperationError::RecoveryRequired));
+            sqlx::query(project)
+                .bind(operation.as_bytes().as_slice())
+                .bind(limit as i64 + 1)
+                .bind(limit as i64 + 1)
+                .execute(&mut db)
+                .await
+                .unwrap();
+            assert_eq!(
+                projection_entries(&mut db, actor, operation, projection).await,
+                Err(OperationError::RecoveryRequired)
+            );
+        }
+        db.close().await.unwrap();
+    }
 }
