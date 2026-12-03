@@ -166,6 +166,44 @@ async fn signing_codec_preserves_the_original_issuance_window() {
 }
 
 #[tokio::test]
+async fn retained_signing_frames_require_original_preparation_and_exact_issuance_wire() {
+    use crate::workspace::stock::signing_plan::codec;
+
+    let r = Rig::new().await;
+    let (_, receipt) = prepared(&r).await;
+    let original = bound(bind(&r, &receipt, 42).await.unwrap());
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(r.path.join("stock_execution_v1.sqlite"))
+        .foreign_keys(true);
+    let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
+    let entry: Vec<u8> = sqlx::query_scalar(
+        "SELECT operation_id FROM stock_operations WHERE actor=? AND family=3 AND related_operation=?",
+    )
+    .bind(r.enrollment.input().participant().as_bytes().as_slice())
+    .bind(receipt.attempt().operation_id().as_bytes().as_slice())
+    .fetch_one(&mut connection)
+    .await
+    .unwrap();
+    codec::verify_retained_wire(
+        &mut connection,
+        r.enrollment.input(),
+        &r.fixture.crypto(),
+        OperationId::from_bytes(entry.try_into().unwrap()),
+    )
+    .await;
+    connection.close().await.unwrap();
+    let recovered = retained(&r, &receipt).await.unwrap().unwrap();
+    assert_eq!(recovered.attempt(), original.attempt());
+    assert_eq!(recovered.checkpoint(), original.checkpoint());
+    assert_eq!(recovered.intent_digests(), original.intent_digests());
+    assert_eq!(
+        recovered.plan().protected_wire(),
+        original.plan().protected_wire()
+    );
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn fresh_t1_refuses_damaged_current_pool_backing() {
     let r = Rig::new().await;
     let (_, receipt) = prepared(&r).await;
@@ -292,12 +330,17 @@ async fn each_actual_t1_write_failure_rolls_back_plan_and_keeps_original_stock_c
     for statement in [
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operations WHEN NEW.family=3 BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts BEGIN SELECT RAISE(ABORT,'fixture'); END",
+        "CREATE TRIGGER fault BEFORE INSERT ON stock_operations WHEN NEW.family=3 BEGIN SELECT RAISE(IGNORE); END",
+        "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts BEGIN SELECT RAISE(IGNORE); END",
         "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(ABORT,'fixture'); END",
     ] {
         let r = Rig::new().await;
         let (_, receipt) = prepared(&r).await;
         let before = inventory_minimum(&r).await;
         let mut raw = database(&r).await;
+        let count = "SELECT (SELECT count(*) FROM stock_operations), \
+                            (SELECT count(*) FROM stock_operation_parts)";
+        let ledger_before: (i64, i64) = sqlx::query_as(count).fetch_one(&mut raw).await.unwrap();
         sqlx::raw_sql(statement).execute(&mut raw).await.unwrap();
         assert_eq!(
             bind(&r, &receipt, 42).await.unwrap_err().code(),
@@ -305,13 +348,28 @@ async fn each_actual_t1_write_failure_rolls_back_plan_and_keeps_original_stock_c
         );
         assert_eq!(inventory_minimum(&r).await, before);
         assert!(retained(&r, &receipt).await.unwrap().is_none());
+        assert_eq!(
+            sqlx::query_as::<_, (i64, i64)>(count)
+                .fetch_one(&mut raw)
+                .await
+                .unwrap(),
+            ledger_before
+        );
         assert_pool(&r, 80, 9, 1, 2).await;
         assert_pool(&r, 81, 8, 2, 2).await;
         sqlx::raw_sql("DROP TRIGGER fault")
             .execute(&mut raw)
             .await
             .unwrap();
-        bound(bind(&r, &receipt, 42).await.unwrap());
+        let retry = bound(bind(&r, &receipt, 42).await.unwrap());
+        let original = retained(&r, &receipt).await.unwrap().unwrap();
+        assert_eq!(original.attempt(), retry.attempt());
+        assert_eq!(original.checkpoint(), retry.checkpoint());
+        assert_eq!(original.intent_digests(), retry.intent_digests());
+        assert_eq!(
+            original.plan().protected_wire(),
+            retry.plan().protected_wire()
+        );
         raw.close().await.unwrap();
         r.store.close().await.unwrap();
     }

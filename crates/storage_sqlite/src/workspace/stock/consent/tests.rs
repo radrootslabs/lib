@@ -749,6 +749,8 @@ async fn every_issuance_write_window_rolls_back_without_advancing_the_root() {
     for trigger in [
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operations BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts BEGIN SELECT RAISE(ABORT,'fixture'); END",
+        "CREATE TRIGGER fault BEFORE INSERT ON stock_operations WHEN NEW.family=1 BEGIN SELECT RAISE(IGNORE); END",
+        "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts BEGIN SELECT RAISE(IGNORE); END",
         "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(ABORT,'fixture'); END",
     ] {
         let r = Rig::new().await;

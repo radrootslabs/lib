@@ -169,6 +169,130 @@ pub(super) async fn decode_entry(
     retained.confirm(connection).await?;
     Ok(retained)
 }
+
+#[cfg(test)]
+pub(in crate::workspace::stock) async fn verify_retained_rewrap_frame(
+    connection: &mut SqliteConnection,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+    binding: &WorkspaceBinding,
+    event: EnvelopeEventId,
+) {
+    let entry: Vec<u8> =
+        sqlx::query_scalar("SELECT entry_id FROM stock_rewraps WHERE actor=? AND event_id=?")
+            .bind(input.participant().as_bytes().as_slice())
+            .bind(event.as_bytes().as_slice())
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+    let entry = OperationId::from_bytes(entry.try_into().unwrap());
+    let frame = ledger::read(connection, input, crypto, entry)
+        .await
+        .unwrap()
+        .unwrap();
+    let header = serde_json::to_vec(&frame.header).unwrap();
+    let original_frame = || ledger::Retained {
+        header: serde_json::from_slice(&header).unwrap(),
+        body: frame.body.clone(),
+        protected: frame.protected.clone(),
+        parts_witness: frame.parts_witness,
+    };
+    let exact = decode_entry(connection, input, crypto, binding, original_frame())
+        .await
+        .unwrap();
+    assert_eq!(exact.source.receipt().event_id(), event);
+
+    let mut unsupported = connection.begin().await.unwrap();
+    sqlx::raw_sql("PRAGMA user_version=17")
+        .execute(&mut *unsupported)
+        .await
+        .unwrap();
+    assert_eq!(
+        decode_entry(&mut unsupported, input, crypto, binding, original_frame())
+            .await
+            .err(),
+        Some(OperationError::RecoveryRequired)
+    );
+    unsupported.rollback().await.unwrap();
+
+    type FrameChange = fn(&mut ledger::Retained);
+    let changes: &[(&str, FrameChange)] = &[
+        ("envelope family", |frame| {
+            frame.header.family = ledger::Family::Envelope
+        }),
+        ("truncated prefix", |frame| frame.body.truncate(PREFIX - 1)),
+        ("excess body", |frame| {
+            frame.body.resize(PREFIX + codec::MAX_RAW + 1, 0)
+        }),
+        ("magic", |frame| frame.body[0] = 0),
+        ("original transaction", |frame| frame.body[40] ^= 1),
+        ("original head", |frame| frame.body[72] ^= 1),
+        ("actor grant", |frame| {
+            let actor = frame.header.actor;
+            frame.header.actor = radroots_domain::ActorRef::new(
+                actor.participant(),
+                actor.role(),
+                actor.organization(),
+                Some(GrantId::from_bytes([248; 32])),
+            );
+        }),
+        ("order history", |frame| {
+            frame.header.related_operation = Some(OperationId::from_bytes([249; 32]));
+        }),
+        ("chain head", |frame| {
+            frame.header.head = CheckpointDigest::from_bytes([250; 32]);
+        }),
+    ];
+    for (field, change) in changes {
+        let mut crossed = original_frame();
+        change(&mut crossed);
+        assert_eq!(
+            decode_entry(connection, input, crypto, binding, crossed)
+                .await
+                .err(),
+            Some(OperationError::RecoveryRequired),
+            "{field}"
+        );
+    }
+
+    let approval = rewrap_admission::read_entry(
+        connection,
+        input,
+        crypto,
+        binding,
+        OperationId::from_bytes(reference_word(&frame.body, 8).unwrap()),
+    )
+    .await
+    .unwrap();
+    let first =
+        codec::read_original_entry(connection, input, crypto, binding, approval.original_entry)
+            .await
+            .unwrap();
+    let (observed, _) = codec::retained_wire(&frame.body[REFERENCES_END..]).unwrap();
+    let mut duplicate = original_frame();
+    duplicate.body.truncate(REFERENCES_END);
+    first
+        .source
+        .with_json(|raw| codec::append_wire(&mut duplicate.body, observed, raw));
+    duplicate.header.head = head(&duplicate.header, &duplicate.body);
+    assert_eq!(
+        decode_entry(connection, input, crypto, binding, duplicate)
+            .await
+            .err(),
+        Some(OperationError::RecoveryRequired)
+    );
+
+    let confirmed = decode_entry(connection, input, crypto, binding, original_frame())
+        .await
+        .unwrap();
+    assert_eq!(confirmed.source.receipt(), exact.source.receipt());
+    exact.source.with_json(|expected| {
+        confirmed
+            .source
+            .with_json(|actual| assert_eq!(actual, expected))
+    });
+}
+
 pub(in crate::workspace) async fn page(
     turn: &mut Turn<'_>,
     request: StockEnvelopeRequest,

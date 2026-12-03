@@ -183,13 +183,62 @@ async fn current_grant_set_reopens_with_original_namespace_after_one_grant_chang
         StockGrantScope::full_inventory(),
     )
     .unwrap();
-    assert!(matches!(
-        store
-            .enroll_stock_grant(binding, minimum, enrollment.proof(), &grant)
+    let mut raw = SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(path.join("stock_execution_v1.sqlite")),
+    )
+    .await
+    .unwrap();
+    for (trigger, expected) in [
+        (
+            "CREATE TRIGGER fault BEFORE INSERT ON stock_grants BEGIN SELECT RAISE(IGNORE); END",
+            WorkspaceError::StorageFailure,
+        ),
+        (
+            "CREATE TRIGGER fault BEFORE INSERT ON stock_grant_changes BEGIN SELECT RAISE(IGNORE); END",
+            WorkspaceError::StorageFailure,
+        ),
+        (
+            "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(IGNORE); END",
+            WorkspaceError::RecoveryRequired,
+        ),
+    ] {
+        sqlx::raw_sql(trigger).execute(&mut raw).await.unwrap();
+        assert_eq!(
+            store
+                .enroll_stock_grant(binding.clone(), minimum, enrollment.proof(), &grant)
+                .await,
+            Err(expected),
+            "{trigger}"
+        );
+        let current = store
+            .stock_authority(enrollment.input().clone(), enrollment.proof())
+            .await
+            .unwrap();
+        assert_eq!(current.inventory_checkpoint(), Some(minimum));
+        assert_eq!(
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT (SELECT count(*) FROM stock_grants),(SELECT count(*) FROM stock_grant_changes)",
+            )
+            .fetch_one(&mut raw)
             .await
             .unwrap(),
-        StockGrantOutcome::Committed(_)
-    ));
+            (1, 0)
+        );
+        sqlx::raw_sql("DROP TRIGGER fault")
+            .execute(&mut raw)
+            .await
+            .unwrap();
+    }
+    raw.close().await.unwrap();
+    let StockGrantOutcome::Committed(receipt) = store
+        .enroll_stock_grant(binding, minimum, enrollment.proof(), &grant)
+        .await
+        .unwrap()
+    else {
+        panic!("the original grant must commit on retry");
+    };
+    assert_eq!(receipt.transaction_id(), grant.transaction_id());
+    assert_eq!(receipt.grant_id(), grant.input().grant_id());
     store.close().await.unwrap();
     std::fs::copy(
         path.join("stock_execution_v1.sqlite"),
@@ -257,6 +306,11 @@ async fn current_grant_set_reopens_with_original_namespace_after_one_grant_chang
     )
     .await
     .unwrap();
+    let authorized = reopened
+        .authenticate(grant.input().clone(), grant.proof())
+        .await
+        .unwrap();
+    assert_eq!(authorized.input().grant_id(), receipt.grant_id());
     reopened.close().await.unwrap();
 }
 

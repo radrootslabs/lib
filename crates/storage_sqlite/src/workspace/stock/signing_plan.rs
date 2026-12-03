@@ -380,19 +380,47 @@ pub(in crate::workspace) async fn bind(
         .map_err(|_| OperationError::StorageFailure)?;
     // Do not borrow the connection again while the transaction is live.
     let changed: Result<(), OperationError> = async {
-        auth.original_proof.confirm(&mut tx).await?; auth.consent_proof.confirm(&mut tx).await?; auth.plan_proof.confirm(&mut tx).await?; auth.original.confirm(&mut tx).await?;
-        let current = auth.access.confirm(&mut tx, turn.namespace, turn.clock, &proof).await?;
-        for pool in &backing { pool.confirm(&mut tx).await?; }
-        if let Some(current_order) = &current_order {current_order.confirm(&mut tx).await?;}
-        acceptance::check_consent(&auth.access, &auth.consent, &auth.command, true, current.observed_at())?;
-        if current.observed_at() < bound_at || current.observed_at() >= auth.original.receipt.first_issue_deadline() { return Err(OperationError::DeadlineExceeded); }
-        sqlx::query("INSERT INTO stock_operations(actor,grant_id,operation_id,command_digest,transaction_id,pool_id,revision,chain_head,protected,family,order_id,related_operation,subject_grant) VALUES(?,?,?,?,?,NULL,?,?,?,3,?,?,NULL)")
-            .bind(auth.access.current.actor().participant().as_bytes().as_slice()).bind(auth.access.current.input().grant_id().as_bytes().as_slice()).bind(entry.as_bytes().as_slice()).bind(plan.command_digest().as_bytes().as_slice()).bind(transaction.as_bytes().as_slice()).bind(revision.get() as i64).bind(head.as_bytes().as_slice()).bind(&framed.protected).bind(auth.original.receipt.order_id().as_bytes().as_slice()).bind(plan.operation_id().as_bytes().as_slice()).execute(&mut *tx).await.map_err(|_| OperationError::StorageFailure)?;
-        framed.insert_parts(&mut tx, auth.access.current.actor(), entry).await?;
-        let updated = sqlx::query("UPDATE stock_authority SET protected=? WHERE singleton=1 AND protected=?").bind(root).bind(&auth.access.root).execute(&mut *tx).await.map_err(|_| OperationError::StorageFailure)?;
-        if updated.rows_affected() != 1 { return Err(OperationError::RecoveryRequired); }
-        turn.namespace.validate()?; Ok(())
-    }.await;
+        auth.original_proof.confirm(&mut tx).await?;
+        auth.consent_proof.confirm(&mut tx).await?;
+        auth.plan_proof.confirm(&mut tx).await?;
+        auth.original.confirm(&mut tx).await?;
+        let current = auth
+            .access
+            .confirm(&mut tx, turn.namespace, turn.clock, &proof)
+            .await?;
+        for pool in &backing {
+            pool.confirm(&mut tx).await?;
+        }
+        if let Some(current_order) = &current_order {
+            current_order.confirm(&mut tx).await?;
+        }
+        acceptance::check_consent(
+            &auth.access,
+            &auth.consent,
+            &auth.command,
+            true,
+            current.observed_at(),
+        )?;
+        if current.observed_at() < bound_at
+            || current.observed_at() >= auth.original.receipt.first_issue_deadline()
+        {
+            return Err(OperationError::DeadlineExceeded);
+        }
+        framed.insert_record(&mut tx).await?;
+        let updated =
+            sqlx::query("UPDATE stock_authority SET protected=? WHERE singleton=1 AND protected=?")
+                .bind(root)
+                .bind(&auth.access.root)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| OperationError::StorageFailure)?;
+        if updated.rows_affected() != 1 {
+            return Err(OperationError::RecoveryRequired);
+        }
+        turn.namespace.validate()?;
+        Ok(())
+    }
+    .await;
     if let Err(error) = changed {
         if tx.rollback().await.is_err() {
             *turn.uncertain = true;

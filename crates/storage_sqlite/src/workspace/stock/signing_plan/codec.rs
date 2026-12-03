@@ -241,3 +241,167 @@ pub(in crate::workspace::stock) fn verify_issuance_bounds(
         Err(OperationError::RecoveryRequired)
     ));
 }
+
+#[cfg(test)]
+pub(in crate::workspace::stock) async fn verify_retained_wire(
+    connection: &mut SqliteConnection,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+    entry: OperationId,
+) {
+    const PREPARATION_TRANSACTION: usize = MAGIC.len() + 32;
+    const PREPARATION_HEAD: usize = MAGIC.len() + 64;
+    const FIRST_DEADLINE: usize = MAGIC.len() + 96;
+    const BOUND_AT: usize = FIRST_DEADLINE + 8;
+    const FIRST_INTENT: usize = BOUND_AT + 8;
+
+    assert!(
+        read_entry(connection, input, crypto, OperationId::from_bytes([0; 32]))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let expected = read_entry(connection, input, crypto, entry)
+        .await
+        .unwrap()
+        .unwrap();
+    let actor = input.participant();
+    type Mutation = fn(&mut ledger::Retained, &StockBoundSigningPlan);
+    let cases: &[(&str, Option<Mutation>)] = &[
+        ("unchanged frame", None),
+        (
+            "family",
+            Some(|frame, _| {
+                frame.header.family = ledger::Family::Acceptance;
+                frame.header.related_operation = None;
+            }),
+        ),
+        (
+            "no plan after prefix",
+            Some(|frame, _| frame.body.truncate(PREFIX_BYTES)),
+        ),
+        ("format", Some(|frame, _| frame.body[0] ^= 1)),
+        (
+            "absent preparation",
+            Some(|frame, _| frame.body[MAGIC.len()..PREPARATION_TRANSACTION].fill(0)),
+        ),
+        (
+            "related command",
+            Some(|frame, _| {
+                frame.header.related_operation = Some(OperationId::from_bytes([0; 32]))
+            }),
+        ),
+        (
+            "command digest",
+            Some(|frame, _| frame.header.digest = CommandDigest::from_bytes([0; 32])),
+        ),
+        (
+            "order",
+            Some(|frame, _| {
+                frame.header.order = Some(radroots_domain::OrderId::from_bytes([0; 32]))
+            }),
+        ),
+        (
+            "preparation transaction",
+            Some(|frame, _| frame.body[PREPARATION_TRANSACTION] ^= 1),
+        ),
+        (
+            "preparation head",
+            Some(|frame, _| frame.body[PREPARATION_HEAD] ^= 1),
+        ),
+        (
+            "preparation deadline",
+            Some(|frame, _| frame.body[FIRST_DEADLINE] ^= 1),
+        ),
+        (
+            "before preparation",
+            Some(|frame, bound| {
+                let earlier = bound.preparation().prepared_at().get() - 1;
+                frame.body[BOUND_AT..FIRST_INTENT].copy_from_slice(&earlier.to_be_bytes());
+            }),
+        ),
+        (
+            "at first-issue deadline",
+            Some(|frame, bound| {
+                let deadline = bound.preparation().first_issue_deadline().get();
+                frame.body[BOUND_AT..FIRST_INTENT].copy_from_slice(&deadline.to_be_bytes());
+            }),
+        ),
+        (
+            "chain head",
+            Some(|frame, _| {
+                let mut bytes = *frame.header.head.as_bytes();
+                bytes[0] ^= 1;
+                frame.header.head = CheckpointDigest::from_bytes(bytes);
+            }),
+        ),
+        (
+            "intent commitment",
+            Some(|frame, _| frame.body[FIRST_INTENT] ^= 1),
+        ),
+    ];
+
+    for (name, change) in cases {
+        let mut frame = ledger::read(connection, input, crypto, entry)
+            .await
+            .unwrap()
+            .unwrap();
+        if let Some(change) = change {
+            change(&mut frame, &expected.bound);
+        }
+        if frame.header.head == expected.frame.header.head {
+            frame.header.head = head(&frame.header, &frame.body);
+        }
+        let prepared = ledger::prepare(crypto, input, frame.header, &frame.body)
+            .await
+            .unwrap();
+        let mut tx = connection.begin().await.unwrap();
+        let removed_parts =
+            sqlx::query("DELETE FROM stock_operation_parts WHERE actor=? AND operation_id=?")
+                .bind(actor.as_bytes().as_slice())
+                .bind(entry.as_bytes().as_slice())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(
+            removed_parts.rows_affected(),
+            u64::from(expected.frame.header.parts)
+        );
+        let removed_entry =
+            sqlx::query("DELETE FROM stock_operations WHERE actor=? AND operation_id=?")
+                .bind(actor.as_bytes().as_slice())
+                .bind(entry.as_bytes().as_slice())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(removed_entry.rows_affected(), 1);
+        prepared.insert_record(&mut tx).await.unwrap();
+        let written = ledger::read(&mut tx, input, crypto, entry)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(written.body.as_slice(), frame.body.as_slice(), "{name}");
+        assert_eq!(written.header.head, prepared.header.head, "{name}");
+        let actual = read_entry(&mut tx, input, crypto, entry).await;
+        if change.is_some() {
+            assert!(
+                matches!(actual, Err(OperationError::RecoveryRequired)),
+                "{name}"
+            );
+        } else {
+            let actual = actual.unwrap().unwrap();
+            assert_eq!(actual.bound.attempt(), expected.bound.attempt());
+            assert_eq!(actual.bound.checkpoint(), expected.bound.checkpoint());
+            assert_eq!(actual.bound.bound_at(), expected.bound.bound_at());
+            assert_eq!(
+                actual.bound.intent_digests(),
+                expected.bound.intent_digests()
+            );
+            assert_eq!(
+                actual.bound.plan().protected_wire(),
+                expected.bound.plan().protected_wire()
+            );
+        }
+        tx.rollback().await.unwrap();
+    }
+}

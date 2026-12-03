@@ -106,10 +106,11 @@ pub(super) async fn insert(
 ) -> Result<(), OperationError> {
     digest(changes)?;
     for change in changes {
-        sqlx::query("INSERT INTO stock_obligation_changes(actor,operation_id,acceptance_id,installation_id,line_id,pool_id) VALUES(?,?,?,?,?,?)")
+        let inserted = sqlx::query("INSERT INTO stock_obligation_changes(actor,operation_id,acceptance_id,installation_id,line_id,pool_id) VALUES(?,?,?,?,?,?)")
             .bind(actor.as_bytes().as_slice()).bind(entry.as_bytes().as_slice()).bind(change.acceptance.as_bytes().as_slice())
             .bind(change.installation.as_bytes().as_slice()).bind(change.line.as_bytes().as_slice()).bind(change.pool.as_bytes().as_slice())
-            .execute(&mut *connection).await.map_err(|_|OperationError::StorageFailure)?;
+            .execute(&mut *connection).await;
+        ledger::require_single_insert(inserted)?;
     }
     Ok(())
 }

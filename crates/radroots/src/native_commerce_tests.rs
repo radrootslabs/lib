@@ -939,13 +939,31 @@ async fn acknowledge_loopback_subscription(
     subscription
 }
 
+fn stock_loopback_config(uris: &[String]) -> radroots_transport_nostr::Config {
+    use radroots_transport_nostr::{
+        Config, RelayAccess, RelayEndpoint, RelayProfile, RelayProfileKind, RelayUrlPolicy,
+    };
+
+    Config::from_profile(
+        RelayProfile::explicit(
+            RelayProfileKind::Simulator,
+            uris.iter().map(|uri| {
+                RelayEndpoint::new(uri, RelayUrlPolicy::Local, RelayAccess::ReadWrite).unwrap()
+            }),
+        )
+        .unwrap(),
+    )
+    .with_timeouts(5_000, 5_000, 500)
+    .unwrap()
+}
+
 async fn connect_stock_loopback_relays(
     config: radroots_transport_nostr::Config,
 ) -> Arc<radroots_transport_nostr::NostrTransport> {
     use radroots_transport::{
         EventSource, FetchRequest, outcome::FetchTargetState, source::FetchBounds,
     };
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     let targets = TargetSet::new(
         config
@@ -954,12 +972,14 @@ async fn connect_stock_loopback_relays(
             .collect(),
     )
     .unwrap();
+    let readiness_timeout_ms = config.request_timeout_ms();
+    let transport = Arc::new(radroots_transport_nostr_native::create_transport(config));
+    let setup_started = Instant::now();
     let ready_until = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64
-        + config.request_timeout_ms();
-    let transport = Arc::new(radroots_transport_nostr_native::create_transport(config));
+        + readiness_timeout_ms;
     let ready = transport
         .fetch(
             FetchRequest::new(
@@ -973,12 +993,15 @@ async fn connect_stock_loopback_relays(
         .unwrap();
     assert!(ready.events().is_empty());
     assert_eq!(ready.target_outcomes().len(), 2);
-    assert!(
-        ready
-            .target_outcomes()
-            .iter()
-            .all(|outcome| outcome.state() == FetchTargetState::Complete)
-    );
+    for (index, outcome) in ready.target_outcomes().iter().enumerate() {
+        assert_eq!(
+            outcome.state(),
+            FetchTargetState::Complete,
+            "relay {index} readiness after {:?}: {:?}",
+            setup_started.elapsed(),
+            outcome.message()
+        );
+    }
     transport
 }
 

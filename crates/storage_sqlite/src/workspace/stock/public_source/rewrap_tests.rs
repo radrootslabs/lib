@@ -360,6 +360,16 @@ async fn rewrapping_preserves_original_bytes_and_independent_transactions_across
         .unwrap();
     assert_eq!(loaded.receipt(), saved);
     loaded.with_json(|raw| assert_eq!(raw, new.raw_json()));
+    let mut connection = database(&r).await;
+    crate::workspace::stock::envelope::verify_retained_rewrap_frame(
+        &mut connection,
+        r.enrollment.input(),
+        &r.fixture.crypto(),
+        &r.binding,
+        saved.event_id(),
+    )
+    .await;
+    connection.close().await.unwrap();
     let page = r
         .store
         .stock_rewraps(

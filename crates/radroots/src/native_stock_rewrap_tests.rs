@@ -343,11 +343,10 @@ async fn obtained_rewrap_delivery_survives_lost_waiter_commit_failure_and_clock_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rewrap_loopback_scopes_partial_acknowledgement_and_retries_exact_bytes_without_signing() {
-    use super::{acknowledge_loopback_subscription, connect_stock_loopback_relays};
-    use futures::{SinkExt, StreamExt};
-    use radroots_transport_nostr::{
-        Config, RelayAccess, RelayEndpoint, RelayProfile, RelayProfileKind, RelayUrlPolicy,
+    use super::{
+        acknowledge_loopback_subscription, connect_stock_loopback_relays, stock_loopback_config,
     };
+    use futures::{SinkExt, StreamExt};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use tokio::sync::oneshot;
     use tokio_tungstenite::{accept_async, tungstenite::Message};
@@ -439,17 +438,7 @@ async fn rewrap_loopback_scopes_partial_acknowledgement_and_retries_exact_bytes_
     let (finish_partial, observe_partial) = oneshot::channel();
     let accepted = tokio::spawn(relay(first, false, observe_accepted));
     let partial = tokio::spawn(relay(second, true, observe_partial));
-    let config = Config::from_profile(
-        RelayProfile::explicit(
-            RelayProfileKind::Simulator,
-            uris.iter().map(|uri| {
-                RelayEndpoint::new(uri, RelayUrlPolicy::Local, RelayAccess::ReadWrite).unwrap()
-            }),
-        )
-        .unwrap(),
-    )
-    .with_timeouts(1000, 1000, 500)
-    .unwrap();
+    let config = stock_loopback_config(&uris);
     r.clock.enable_realtime();
     let (_, _, minimum) = r.minima().await;
     let grant = StockGrantEnrollment::prepare(

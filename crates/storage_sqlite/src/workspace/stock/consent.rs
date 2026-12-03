@@ -656,29 +656,65 @@ pub(in crate::workspace) async fn issue(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|_| OperationError::StorageFailure)?;
-    let changed:Result<(),OperationError>=async {
-        let current=access.confirm(&mut tx,turn.namespace,turn.clock,&proof).await?;
+    let changed: Result<(), OperationError> = async {
+        let current = access
+            .confirm(&mut tx, turn.namespace, turn.clock, &proof)
+            .await?;
         identity.confirm(&mut tx).await?;
-        if !access.record.administrator() {return Err(OperationError::Unauthorized);}
-        if current.observed_at()>=capture.expires {return Err(OperationError::DeadlineExceeded);}
-        let target_matches:i64=sqlx::query_scalar("SELECT count(*) FROM stock_grants WHERE grant_id=? AND protected=?")
-            .bind(capture.subject.as_bytes().as_slice()).bind(&target).fetch_one(&mut *tx).await.map_err(|_|OperationError::RecoveryRequired)?;
-        if target_matches!=1 {return Err(OperationError::RecoveryRequired);}
-        if natural(&mut tx,turn.selected.participant(),command_operation,capture.subject).await?.is_some() {return Err(OperationError::StaleState);}
-        let absent:i64=sqlx::query_scalar("SELECT count(*) FROM stock_operations WHERE actor=? AND operation_id=?")
-            .bind(current.actor().participant().as_bytes().as_slice()).bind(capture.operation.as_bytes().as_slice()).fetch_one(&mut *tx).await.map_err(|_|OperationError::RecoveryRequired)?;
-        if absent!=0 {return Err(OperationError::IdempotencyConflict);}
-        sqlx::query("INSERT INTO stock_operations(actor,grant_id,operation_id,command_digest,transaction_id,pool_id,revision,chain_head,protected,family,order_id,related_operation,subject_grant) VALUES(?,?,?,?,?,NULL,?,?,?,1,?,?,?)")
-            .bind(current.actor().participant().as_bytes().as_slice()).bind(current.input().grant_id().as_bytes().as_slice())
-            .bind(capture.operation.as_bytes().as_slice()).bind(capture.digest.as_bytes().as_slice()).bind(capture.transaction.as_bytes().as_slice())
-            .bind(revision.get() as i64).bind(head.as_bytes().as_slice()).bind(&prepared.protected)
-            .bind(receipt.order.as_bytes().as_slice()).bind(command_operation.as_bytes().as_slice()).bind(capture.subject.as_bytes().as_slice())
-            .execute(&mut *tx).await.map_err(|_|OperationError::StorageFailure)?;
-        prepared.insert_parts(&mut tx,current.actor(),capture.operation).await?;
-        let updated=sqlx::query("UPDATE stock_authority SET protected=? WHERE singleton=1 AND protected=?")
-            .bind(root).bind(&access.root).execute(&mut *tx).await.map_err(|_|OperationError::StorageFailure)?;
-        if updated.rows_affected()!=1 {return Err(OperationError::RecoveryRequired);}turn.namespace.validate()?;Ok(())
-    }.await;
+        if !access.record.administrator() {
+            return Err(OperationError::Unauthorized);
+        }
+        if current.observed_at() >= capture.expires {
+            return Err(OperationError::DeadlineExceeded);
+        }
+        let target_matches: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM stock_grants WHERE grant_id=? AND protected=?",
+        )
+        .bind(capture.subject.as_bytes().as_slice())
+        .bind(&target)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| OperationError::RecoveryRequired)?;
+        if target_matches != 1 {
+            return Err(OperationError::RecoveryRequired);
+        }
+        if natural(
+            &mut tx,
+            turn.selected.participant(),
+            command_operation,
+            capture.subject,
+        )
+        .await?
+        .is_some()
+        {
+            return Err(OperationError::StaleState);
+        }
+        let absent: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM stock_operations WHERE actor=? AND operation_id=?",
+        )
+        .bind(current.actor().participant().as_bytes().as_slice())
+        .bind(capture.operation.as_bytes().as_slice())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| OperationError::RecoveryRequired)?;
+        if absent != 0 {
+            return Err(OperationError::IdempotencyConflict);
+        }
+        prepared.insert_record(&mut tx).await?;
+        let updated =
+            sqlx::query("UPDATE stock_authority SET protected=? WHERE singleton=1 AND protected=?")
+                .bind(root)
+                .bind(&access.root)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| OperationError::StorageFailure)?;
+        if updated.rows_affected() != 1 {
+            return Err(OperationError::RecoveryRequired);
+        }
+        turn.namespace.validate()?;
+        Ok(())
+    }
+    .await;
     let unknown = || StockConsentOutcome::Unknown {
         control_operation: capture.operation,
         transaction: capture.transaction,
