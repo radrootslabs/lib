@@ -1,5 +1,6 @@
 use super::*;
 use radroots_domain::CheckpointDigest;
+use serde_json::{Value, json};
 
 #[tokio::test]
 async fn empty_stock_projections_require_matching_inventory_and_source_checkpoints() {
@@ -110,6 +111,165 @@ async fn empty_stock_projections_require_matching_inventory_and_source_checkpoin
         .await
         .unwrap();
     check_source_counts(&mut connection, sources).await.unwrap();
+    connection.close().await.unwrap();
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_inventory_reconstructs_its_index_and_original_movement() {
+    use radroots_storage::inventory::InventoryOutcome;
+
+    let catalog = 5;
+    let fixture = CryptoFixture::new();
+    let path = fixture.root().join("legacy-inventory-projection");
+    let (input, proof) = literal_catalog(&fixture, &path, catalog).await;
+    let crypto = fixture.crypto();
+    let store =
+        NativeWorkspace::open_seller_stock(&path, input.clone(), fixture.crypto(), Arc::new(Clock))
+            .await
+            .unwrap();
+    let binding = store.authenticate(input.clone(), &proof).await.unwrap();
+    let minimum = store
+        .stock_authority(input.clone(), &proof)
+        .await
+        .unwrap()
+        .inventory_checkpoint()
+        .unwrap();
+    let operation = OperationId::from_bytes([7; 32]);
+    let context = CommandContextData::new(
+        operation,
+        binding.actor(),
+        input.workspace_id(),
+        input.authority(),
+        input.route_digest(),
+        None,
+        None,
+        UnixSeconds::new(150).unwrap(),
+        None,
+    )
+    .unwrap();
+    let wire = json!({
+        "type": "stock.create_pool", "context": context,
+        "input": {
+            "id": PoolId::from_bytes([8; 32]), "label": "retained movement",
+            "unit": "each", "tick_scale": "0", "initial_quantity": "2"
+        }
+    });
+    let request = InventoryRequest::from_protected_wire(
+        binding.clone(),
+        minimum,
+        &serde_json::to_vec(&wire).unwrap(),
+    )
+    .unwrap();
+    let copied = proof
+        .with_secret(|value| AttachmentProof::from_protected_input(value))
+        .unwrap();
+    let InventoryOutcome::Committed(receipt) =
+        store.execute_inventory(request, copied).await.unwrap()
+    else {
+        panic!("the original pool and movement must commit");
+    };
+    let mut connection = SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(path.join("stock_execution_v1.sqlite"))
+            .foreign_keys(false),
+    )
+    .await
+    .unwrap();
+    let original = inventory::read_operation(&mut connection, &input, &crypto, &binding, operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.receipt, *receipt);
+
+    for statement in [
+        "UPDATE stock_operations SET grant_id=zeroblob(32)",
+        "UPDATE stock_operations SET command_digest=zeroblob(32)",
+        "UPDATE stock_operations SET transaction_id=zeroblob(32)",
+        "UPDATE stock_operations SET pool_id=zeroblob(32)",
+        "UPDATE stock_operations SET revision=revision+1",
+        "UPDATE stock_operations SET chain_head=zeroblob(32)",
+        "UPDATE stock_movements SET movement_id=zeroblob(32)",
+        "DELETE FROM stock_movements",
+    ] {
+        let mut transaction = connection.begin().await.unwrap();
+        assert_eq!(
+            sqlx::query(statement)
+                .execute(&mut *transaction)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        assert!(
+            matches!(
+                inventory::read_operation(&mut transaction, &input, &crypto, &binding, operation)
+                    .await,
+                Err(OperationError::RecoveryRequired)
+            ),
+            "{statement}"
+        );
+        transaction.rollback().await.unwrap();
+    }
+
+    let id = original.movement.unwrap();
+    let protected = original.movement_protected.as_deref().unwrap();
+    let clear = crypto
+        .open_stock_record_for_catalog(&input, "movement", &id, catalog, protected)
+        .await
+        .unwrap();
+    let movement: Value = clear
+        .expose_secret(|bytes| serde_json::from_slice(bytes))
+        .unwrap();
+    assert_eq!(movement["quantity"], "2");
+    assert_eq!(movement["kind"], "introduced");
+    let version = movement["version"].as_u64().unwrap();
+    for (field, substitute) in [
+        ("version", json!(version + 1)),
+        ("operation", json!(OperationId::from_bytes([9; 32]))),
+        ("digest", json!("00".repeat(32))),
+        ("pool", json!(PoolId::from_bytes([9; 32]))),
+        ("quantity", json!("1")),
+        ("kind", json!("removed")),
+    ] {
+        let mut changed = movement.clone();
+        changed[field] = substitute;
+        let protected = crypto
+            .seal_stock_record_for_catalog(
+                &input,
+                "movement",
+                &id,
+                catalog,
+                &serde_json::to_vec(&changed).unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        assert_eq!(
+            sqlx::query("UPDATE stock_movements SET protected=?")
+                .bind(protected)
+                .execute(&mut *transaction)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        assert!(
+            matches!(
+                inventory::read_operation(&mut transaction, &input, &crypto, &binding, operation)
+                    .await,
+                Err(OperationError::RecoveryRequired)
+            ),
+            "{field}"
+        );
+        transaction.rollback().await.unwrap();
+    }
+    let restored = inventory::read_operation(&mut connection, &input, &crypto, &binding, operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.receipt, original.receipt);
+    assert_eq!(restored.movement_protected, original.movement_protected);
     connection.close().await.unwrap();
     store.close().await.unwrap();
 }
