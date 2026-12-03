@@ -746,12 +746,31 @@ async fn changed_natural_index_cannot_turn_retained_consent_into_absence() {
 
 #[tokio::test]
 async fn every_issuance_write_window_rolls_back_without_advancing_the_root() {
-    for trigger in [
-        "CREATE TRIGGER fault BEFORE INSERT ON stock_operations BEGIN SELECT RAISE(ABORT,'fixture'); END",
-        "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts BEGIN SELECT RAISE(ABORT,'fixture'); END",
-        "CREATE TRIGGER fault BEFORE INSERT ON stock_operations WHEN NEW.family=1 BEGIN SELECT RAISE(IGNORE); END",
-        "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts BEGIN SELECT RAISE(IGNORE); END",
-        "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(ABORT,'fixture'); END",
+    for (trigger, expected) in [
+        (
+            "CREATE TRIGGER fault BEFORE INSERT ON stock_operations BEGIN SELECT RAISE(ABORT,'fixture'); END",
+            OperationError::StorageFailure,
+        ),
+        (
+            "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts BEGIN SELECT RAISE(ABORT,'fixture'); END",
+            OperationError::StorageFailure,
+        ),
+        (
+            "CREATE TRIGGER fault BEFORE INSERT ON stock_operations WHEN NEW.family=1 BEGIN SELECT RAISE(IGNORE); END",
+            OperationError::StorageFailure,
+        ),
+        (
+            "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts BEGIN SELECT RAISE(IGNORE); END",
+            OperationError::StorageFailure,
+        ),
+        (
+            "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(ABORT,'fixture'); END",
+            OperationError::StorageFailure,
+        ),
+        (
+            "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(IGNORE); END",
+            OperationError::RecoveryRequired,
+        ),
     ] {
         let r = Rig::new().await;
         let capture = r.capture(&r.binding, 0x31);
@@ -766,7 +785,7 @@ async fn every_issuance_write_window_rolls_back_without_advancing_the_root() {
             r.store
                 .issue_stock_consent(r.binding.clone(), r.minimum, &capture, &r.proof)
                 .await,
-            Err(OperationError::StorageFailure)
+            Err(expected)
         );
         assert_eq!(
             r.store
@@ -779,6 +798,18 @@ async fn every_issuance_write_window_rolls_back_without_advancing_the_root() {
         );
         let count:i64=sqlx::query_scalar("SELECT (SELECT count(*) FROM stock_operations)+(SELECT count(*) FROM stock_operation_parts)").fetch_one(&mut raw).await.unwrap();
         assert_eq!(count, 0);
+        assert!(
+            read(
+                &mut raw,
+                &r.input,
+                &r.fixture.crypto(),
+                r.input.grant_id(),
+                capture.control_operation_id(),
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
         sqlx::raw_sql("DROP TRIGGER fault")
             .execute(&mut raw)
             .await
@@ -796,6 +827,52 @@ async fn every_issuance_write_window_rolls_back_without_advancing_the_root() {
         raw.close().await.unwrap();
         r.store.close().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn retained_catalog6_refuses_consent_issuance_and_lookup_without_migration() {
+    let r = Rig::with_catalog(Some(6)).await;
+    let capture = r.capture(&r.binding, 0x31);
+    assert_eq!(
+        r.store
+            .issue_stock_consent(r.binding.clone(), r.minimum, &capture, &r.proof)
+            .await,
+        Err(OperationError::UnsupportedOperation)
+    );
+    assert_eq!(
+        r.store
+            .stock_consent(
+                r.binding.clone(),
+                r.minimum,
+                capture.command().context().operation_id(),
+                r.input.grant_id(),
+                &r.proof,
+            )
+            .await,
+        Err(OperationError::UnsupportedOperation)
+    );
+    let receipt = r
+        .store
+        .stock_authority(r.input.clone(), &r.proof)
+        .await
+        .unwrap();
+    assert_eq!(receipt.inventory_checkpoint(), Some(r.minimum));
+    let mut raw = SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(r.path.join("stock_execution_v1.sqlite")),
+    )
+    .await
+    .unwrap();
+    let (catalog, multipart): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT user_version FROM pragma_user_version),
+                (SELECT count(*) FROM sqlite_master WHERE name='stock_operation_parts')",
+    )
+    .fetch_one(&mut raw)
+    .await
+    .unwrap();
+    assert_eq!((catalog, multipart), (6, 0));
+    raw.close().await.unwrap();
+    r.store.close().await.unwrap();
 }
 
 #[tokio::test]
