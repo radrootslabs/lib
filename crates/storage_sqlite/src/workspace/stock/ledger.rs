@@ -280,7 +280,7 @@ impl Prepared {
     }
     /// Called only within the existing owner's SQL transaction. Protection and
     /// provider callbacks have already completed before entering this method.
-    pub async fn insert_parts(
+    async fn insert_parts(
         &self,
         connection: &mut SqliteConnection,
         actor: ActorRef,

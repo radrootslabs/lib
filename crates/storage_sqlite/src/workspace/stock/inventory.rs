@@ -541,8 +541,12 @@ impl Turn<'_> {
             mapping.as_ref().map(|value| value.effect),
             &losses,
         )?;
-        let framed = if matches!(catalog, 7..=20) {
-            Some(
+        enum PreparedOperation {
+            Multipart(Box<ledger::Prepared>),
+            Legacy(Vec<u8>),
+        }
+        let prepared_operation = if matches!(catalog, 7..=20) {
+            PreparedOperation::Multipart(Box::new(
                 super::ledger::prepare(
                     self.crypto,
                     self.selected,
@@ -568,22 +572,19 @@ impl Turn<'_> {
                     &operation_body,
                 )
                 .await?,
+            ))
+        } else {
+            PreparedOperation::Legacy(
+                self.crypto
+                    .seal_stock_record_for_catalog(
+                        self.selected,
+                        "operation",
+                        operation.as_bytes(),
+                        catalog,
+                        &operation_body,
+                    )
+                    .await?,
             )
-        } else {
-            None
-        };
-        let protected_operation = if let Some(framed) = &framed {
-            framed.protected.clone()
-        } else {
-            self.crypto
-                .seal_stock_record_for_catalog(
-                    self.selected,
-                    "operation",
-                    operation.as_bytes(),
-                    catalog,
-                    &operation_body,
-                )
-                .await?
         };
         let mut next = access.authority.clone();
         next.inventory = Some(InventoryCheckpoint {
@@ -658,10 +659,29 @@ impl Turn<'_> {
                     .bind(protected_pool).execute(&mut *tx).await;
                 ledger::require_single_insert(inserted)?;
             }
-            let inserted = sqlx::query("INSERT INTO stock_operations(actor,grant_id,operation_id,command_digest,transaction_id,pool_id,revision,chain_head,protected) VALUES(?,?,?,?,?,?,?,?,?)")
-                .bind(request.binding().actor().participant().as_bytes().as_slice()).bind(request.binding().input().grant_id().as_bytes().as_slice()).bind(operation.as_bytes().as_slice()).bind(digest.as_bytes().as_slice()).bind(transaction.as_bytes().as_slice()).bind(pool.id().as_bytes().as_slice()).bind(revision.get() as i64).bind(head.as_bytes().as_slice()).bind(protected_operation).execute(&mut *tx).await;
-            ledger::require_single_insert(inserted)?;
-            if let Some(framed)=&framed {framed.insert_parts(&mut tx,request.binding().actor(),operation).await?;}
+            match prepared_operation {
+                PreparedOperation::Multipart(framed) => framed.insert_record(&mut tx).await?,
+                PreparedOperation::Legacy(protected) => {
+                    let inserted = sqlx::query(
+                        "INSERT INTO stock_operations(
+                            actor,grant_id,operation_id,command_digest,transaction_id,pool_id,
+                            revision,chain_head,protected
+                         ) VALUES(?,?,?,?,?,?,?,?,?)",
+                    )
+                    .bind(request.binding().actor().participant().as_bytes().as_slice())
+                    .bind(request.binding().input().grant_id().as_bytes().as_slice())
+                    .bind(operation.as_bytes().as_slice())
+                    .bind(digest.as_bytes().as_slice())
+                    .bind(transaction.as_bytes().as_slice())
+                    .bind(pool.id().as_bytes().as_slice())
+                    .bind(revision.get() as i64)
+                    .bind(head.as_bytes().as_slice())
+                    .bind(protected)
+                    .execute(&mut *tx)
+                    .await;
+                    ledger::require_single_insert(inserted)?;
+                }
+            }
             if catalog >= 19 { deficit::insert(&mut tx, request.binding().actor().participant(), operation, pool.id(), &losses).await?; }
             if let (Some(id),Some(protected))=(movement,protected_movement) {
                 let inserted = sqlx::query("INSERT INTO stock_movements(movement_id,actor,grant_id,operation_id,pool_id,protected) VALUES(?,?,?,?,?,?)")
