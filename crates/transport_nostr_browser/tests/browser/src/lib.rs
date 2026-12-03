@@ -101,7 +101,10 @@ async fn connect(
 }
 
 #[wasm_bindgen]
-pub async fn verify_socket(base: String) -> Result<js_sys::Array, JsValue> {
+pub async fn verify_socket(
+    base: String,
+    include_byte_budget: bool,
+) -> Result<js_sys::Array, JsValue> {
     let passed = js_sys::Array::new();
     let connector = BrowserConnector::default();
     let grant = Grant::new();
@@ -241,13 +244,13 @@ pub async fn verify_socket(base: String) -> Result<js_sys::Array, JsValue> {
         ("unicode", 1024, Error::Protocol),
         ("binary-large", 1024, Error::Protocol),
         ("items", 1024, Error::Policy),
-        ("bytes", 512 * 1024, Error::Policy),
     ] {
-        let socket = connect(&base, route, limit, Grant::new()).await?;
-        wasm_bindgen_futures::JsFuture::from(wait_for_close(route)).await?;
-        check(socket.receive().await == Err(expected), route)?;
-        socket.close().await.map_err(error)?;
+        verify_budget_refusal(&base, route, limit, expected).await?;
         passed.push(&JsValue::from_str(route));
+    }
+    if include_byte_budget {
+        verify_byte_budget(base.clone()).await?;
+        passed.push(&"bytes".into());
     }
     let grant = Grant::new();
     grant.charge.store(false, Ordering::SeqCst);
@@ -323,6 +326,23 @@ pub async fn verify_socket(base: String) -> Result<js_sys::Array, JsValue> {
     passed.push(&"handshake deadline cleanup".into());
     pause().await;
     Ok(passed)
+}
+
+async fn verify_budget_refusal(
+    base: &str,
+    route: &str,
+    limit: usize,
+    expected: Error,
+) -> Result<(), JsValue> {
+    let socket = connect(base, route, limit, Grant::new()).await?;
+    wasm_bindgen_futures::JsFuture::from(wait_for_close(route)).await?;
+    check(socket.receive().await == Err(expected), route)?;
+    socket.close().await.map_err(error)
+}
+
+#[wasm_bindgen]
+pub async fn verify_byte_budget(base: String) -> Result<(), JsValue> {
+    verify_budget_refusal(&base, "bytes", 512 * 1024, Error::Policy).await
 }
 
 #[wasm_bindgen]

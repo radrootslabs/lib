@@ -53,19 +53,39 @@ async function verifyCleanup(checkTimers=true,expectedStalls=2){
   if(checkTimers && activeTimers.size)throw Error('retained browser socket timer: '+activeTimers.size);
   return observedSockets.length;
 }`;
-const execute = `
-const {default:init,verify_socket,verify_scope,verify_shared_session,fixture_event}=await import('./fixture.js');await init();
-const passed=Array.from(await verify_socket(base));const directDisposed=await verifyCleanup();
-const scope=Array.from(await verify_scope(base));const scopeDisposed=await verifyCleanup(true,3);
-const shared=Array.from(await verify_shared_session(base));const disposed=await verifyCleanup(false,3);
-return {passed,scope,shared,directDisposed,scopeDisposed,disposed,expectedRaw:fixture_event()};`;
-const worker = `${observer}
+const isolateByteBudget=engine==='chromium';
+const initialize = `
+const {default:init,verify_socket,verify_scope,verify_shared_session,verify_byte_budget,fixture_event}=await import('./fixture.js');await init();`;
+const socketCases = `
+const passed=Array.from(await verify_socket(base,${!isolateByteBudget}));const directDisposed=await verifyCleanup();
+const scope=Array.from(await verify_scope(base));const scopeDisposed=await verifyCleanup(true,3);`;
+const byteBudgetCase = `
+await verify_byte_budget(base);
+const byteBudgetDisposed=await verifyCleanup(true,0);
+if(byteBudgetDisposed!==1)throw Error('missing byte-budget socket disposal');
+return {byteBudget:'bytes',byteBudgetDisposed};`;
+const sharedCases = expectedStalls => `
+const shared=Array.from(await verify_shared_session(base));
+const disposed=await verifyCleanup(false,${expectedStalls});const expectedRaw=fixture_event();`;
+// Give Chromium and WebKit fresh network tasks for shared relay cases after
+// the socket cases deliberately abandon HTTP upgrades.
+const cohorts = new Map(engine!=='firefox' ? [
+  ['socket',`${initialize}${socketCases}return {passed,scope,directDisposed,scopeDisposed};`],
+  ['shared',`${initialize}${sharedCases(0)}return {shared,disposed,expectedRaw};`],
+  // Give Chromium's aggregate byte-budget case its own browser process.
+  ...(isolateByteBudget ? [['bytes',`${initialize}${byteBudgetCase}`]] : []),
+] : [
+  ['combined',`${initialize}${socketCases}${sharedCases(3)}return {passed,scope,shared,directDisposed,scopeDisposed,disposed,expectedRaw};`],
+]);
+const workerScript = execute => `${observer}
 self.onmessage=async event=>{try{const base=event.data;const run=async()=>{${execute}};self.postMessage(await run());}
 catch(error){self.postMessage({error:String(error)});}};`;
 const server = createServer(async (req, res) => {
   try {
     if(req.url==='/'){res.setHeader('content-type','text/html');res.end('<!doctype html><title>Browser socket fixture</title>');return;}
-    if(req.url==='/worker.js'){res.setHeader('content-type','text/javascript');res.end(worker);return;}
+    for(const [cohort,execute] of cohorts){
+      if(req.url===`/worker.js?cohort=${cohort}`){res.setHeader('content-type','text/javascript');res.end(workerScript(execute));return;}
+    }
     const name = new Map([['/fixture.js','fixture.js'],['/fixture_bg.wasm','fixture_bg.wasm']]).get(req.url);
     if(!name){res.statusCode=404;res.end();return;}
     res.setHeader('content-type',name.endsWith('.wasm')?'application/wasm':'text/javascript');
@@ -111,10 +131,10 @@ try {
   // The locked Juggler driver asserts when worker WebSocket-open events lack
   // its page request record. Use its supported BiDi channel with the exact same
   // cached Firefox executable; retain every real worker/product assertion.
-  const automation=engine==='firefox'?'webdriver_bidi':'playwright_default';
-  const options=engine==='firefox'?{headless:true,channel:'moz-firefox-nightly',executablePath:playwright.firefox.executablePath()}:{headless:true};
-  browser=await playwright[engine].launch(options);
-  let page=await browser.newPage();
+  const automation=engine==='firefox'?'webdriver_bidi':'playwright';
+  const options={headless:true};
+  if(engine==='firefox')Object.assign(options,{channel:'moz-firefox-nightly',executablePath:playwright.firefox.executablePath()});
+  if(engine==='chromium')options.channel='chromium';
   const errors=[],expectedUserAgentDiagnostics=[];
   const expectedDiagnostics=new Set([
     `Firefox can’t establish a connection to the server at ${base}/stall.`,
@@ -127,26 +147,48 @@ try {
     if(engine==='firefox' && automation==='webdriver_bidi' && expectedDiagnostics.has(error.message))expectedUserAgentDiagnostics.push(error.message);
     else errors.push(error.message);
   };
-  page.on('pageerror',onPageError);
-  await page.goto(`http://127.0.0.1:${server.address().port}/`);
-  await page.addScriptTag({content:observer});
-  const main=await page.evaluate(new Function('base',`return (async()=>{${execute}})();`),base);
-  console.error(JSON.stringify({phase:'main_completed',engine,result:main}));
-  // Each context first proves disposal on its original objects. WebKit can
-  // retain the network tasks for cancelled HTTP upgrades after DOM close; six
-  // such deliberately stalled tasks otherwise block the next connection.
-  // Isolate page and worker fixture resources without renewing any deadline or
-  // claiming that local disposal proves a remote/network-task close handshake.
-  await page.close();
-  page=await browser.newPage();
-  page.on('pageerror',onPageError);
-  await page.goto(`http://127.0.0.1:${server.address().port}/`);
-  const dedicated=await page.evaluate(base=>new Promise((resolve,reject)=>{
-    const worker=new Worker('./worker.js',{type:'module'});
-    worker.onerror=event=>{worker.terminate();reject(Error(event.message));};
-    worker.onmessage=event=>{worker.terminate();event.data.error?reject(Error(event.data.error)):resolve(event.data);};
-    worker.postMessage(base);
-  }),base);
+  const runCohort=async (cohort,execute)=>{
+    browser=await playwright[engine].launch(options);
+    const version=browser.version();
+    const newPage=async ()=>{
+      const page=await browser.newPage();
+      page.on('pageerror',onPageError);
+      await page.goto(`http://127.0.0.1:${server.address().port}/`);
+      return page;
+    };
+    const page=await newPage();
+    await page.addScriptTag({content:observer});
+    const main=await page.evaluate(new Function('base',`return (async()=>{${execute}})();`),base);
+    console.error(JSON.stringify({phase:'main_completed',cohort,engine,result:main}));
+    // Prove DOM disposal in each original context before releasing its page.
+    await page.close();
+    const workerPage=await newPage();
+    const dedicated=await workerPage.evaluate(({base,cohort})=>new Promise((resolve,reject)=>{
+      const worker=new Worker(`./worker.js?cohort=${cohort}`,{type:'module'});
+      worker.onerror=event=>{worker.terminate();reject(Error(event.message));};
+      worker.onmessage=event=>{worker.terminate();event.data.error?reject(Error(event.data.error)):resolve(event.data);};
+      worker.postMessage(base);
+    }),{base,cohort});
+    await browser.close();
+    browser=undefined;
+    return {main,dedicated,version};
+  };
+  const main={},dedicated={};
+  let version;
+  for(const [cohort,execute] of cohorts){
+    const run=await runCohort(cohort,execute);
+    version??=run.version;
+    assert.equal(run.version,version);
+    Object.assign(main,run.main);
+    Object.assign(dedicated,run.dedicated);
+  }
+  if(isolateByteBudget){
+    for(const result of [main,dedicated]){
+      const boundary=result.passed.indexOf('original budget refusal');
+      assert(boundary>=0);
+      result.passed.splice(boundary,0,result.byteBudget);
+    }
+  }
   assert.equal(main.passed.length,19);
   assert.equal(main.shared.length,7);
   assert.equal(main.scope.length,4);
@@ -154,12 +196,13 @@ try {
   assert.deepEqual(errors,[]);
   assert(!upgrades.includes('/unpolled'));
   const publications=observed.filter(item=>item.wire?.startsWith('["EVENT",'));
-  assert.equal(publications.length,8);
+  const publicationRoutes=['/shared-accept','/shared-negative','/shared-noack','/shared-badack'];
+  assert.deepEqual(publications.map(item=>item.route),[...publicationRoutes,...publicationRoutes]);
   for(const publication of publications)assert.equal(publication.wire,`["EVENT",${main.expectedRaw}]`);
   // A deadline may expire before the user agent transmits an HTTP upgrade.
   assert(upgrades.filter(path=>path==='/stall').length<=6);
   assert(expectedUserAgentDiagnostics.length<=12);
-  console.log(JSON.stringify({engine,automation,version:browser.version(),main,dedicated,pageErrors:errors,expectedUserAgentDiagnostics,upgrades,observed}));
+  console.log(JSON.stringify({engine,automation,version,main,dedicated,pageErrors:errors,expectedUserAgentDiagnostics,upgrades,observed}));
 } finally {
   clearTimeout(deadline);
   await browser?.close();
