@@ -1376,3 +1376,78 @@ async fn acceptance_requires_each_current_preparation_basis_before_holding_stock
     assert_pool(&r, 81, 10, 0, 1).await;
     r.store.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn acceptance_consent_requires_the_exact_command_and_pool_scope() {
+    let r = Rig::new().await;
+    seed(&r, "10").await;
+    let original = command(&r, 90, false).await;
+    let changed = command(&r, 90, true).await;
+    assert_eq!(
+        original.context().operation_id(),
+        changed.context().operation_id()
+    );
+    assert_ne!(original.digest(), changed.digest());
+    consent(&r, &original).await;
+    let before = minima(&r).await;
+    assert_eq!(
+        prepare(&r, &changed).await.unwrap_err(),
+        OperationError::IdempotencyConflict
+    );
+    assert_eq!(minima(&r).await, before);
+    assert_pool(&r, 80, 10, 0, 1).await;
+    assert_pool(&r, 81, 10, 0, 1).await;
+    let receipt = prepare(&r, &original).await.unwrap();
+    assert_eq!(
+        receipt.attempt().operation_id(),
+        original.context().operation_id()
+    );
+    assert_pool(&r, 80, 7, 3, 2).await;
+    assert_pool(&r, 81, 10, 0, 1).await;
+    r.store.close().await.unwrap();
+
+    let r = Rig::new().await;
+    seed(&r, "10").await;
+    for (operation, allowed_pool) in [(91, 81), (92, 80)] {
+        let captured = command(&r, operation, false).await;
+        let scope = StockConsentCapture::prepare(
+            SellerAuthoritySelection::from_attachment(r.enrollment.input()),
+            r.enrollment.input().grant_id(),
+            StockConsentMode::ExecuteAndRecover,
+            StockResources::pools(vec![pool(allowed_pool)]).unwrap(),
+            UnixSeconds::new(230).unwrap(),
+            CapturedOrderAcceptance::parse(captured.protected_wire()).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            r.store
+                .issue_stock_consent(
+                    r.binding.clone(),
+                    inventory_minimum(&r).await,
+                    &scope,
+                    r.enrollment.proof()
+                )
+                .await
+                .unwrap(),
+            StockConsentOutcome::Committed(_)
+        ));
+        let before = minima(&r).await;
+        if allowed_pool == 81 {
+            assert_eq!(
+                prepare(&r, &captured).await.unwrap_err(),
+                OperationError::Unauthorized
+            );
+            assert_eq!(minima(&r).await, before);
+            assert_pool(&r, 80, 10, 0, 1).await;
+        } else {
+            let receipt = prepare(&r, &captured).await.unwrap();
+            assert_eq!(
+                receipt.attempt().operation_id(),
+                captured.context().operation_id()
+            );
+            assert_pool(&r, 80, 7, 3, 2).await;
+        }
+        assert_pool(&r, 81, 10, 0, 1).await;
+    }
+    r.store.close().await.unwrap();
+}
