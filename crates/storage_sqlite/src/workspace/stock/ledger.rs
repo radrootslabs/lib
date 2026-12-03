@@ -123,6 +123,61 @@ pub(super) struct Retained {
     pub protected: Vec<u8>,
     pub parts_witness: [u8; 32],
 }
+impl Retained {
+    pub(super) async fn confirm_frame(
+        &self,
+        connection: &mut SqliteConnection,
+    ) -> Result<(), OperationError> {
+        confirm_header(connection, &self.header, &self.protected).await?;
+        confirm_parts(
+            connection,
+            self.header.actor,
+            self.header.operation,
+            self.parts_witness,
+            self.header.parts,
+        )
+        .await
+    }
+
+    pub(super) async fn confirm_movements(
+        &self,
+        connection: &mut SqliteConnection,
+        expected: &[MovementWitness],
+    ) -> Result<(), OperationError> {
+        let actor = self.header.actor.participant();
+        let operation = self.header.operation;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM stock_movements WHERE actor=? AND operation_id=?",
+        )
+        .bind(actor.as_bytes().as_slice())
+        .bind(operation.as_bytes().as_slice())
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(|_| OperationError::RecoveryRequired)?;
+        if count != expected.len() as i64 {
+            return Err(OperationError::RecoveryRequired);
+        }
+        for movement in expected {
+            let matched: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM stock_movements WHERE movement_id=? AND actor=? AND grant_id=? AND operation_id=? AND pool_id=? AND protected=?",
+            )
+            .bind(movement.id.as_slice())
+            .bind(actor.as_bytes().as_slice())
+            .bind(movement.grant.as_bytes().as_slice())
+            .bind(operation.as_bytes().as_slice())
+            .bind(movement.pool.as_bytes().as_slice())
+            .bind(&movement.protected)
+            .fetch_one(&mut *connection)
+            .await
+            .map_err(|_| OperationError::RecoveryRequired)?;
+            if matched != 1 {
+                return Err(OperationError::RecoveryRequired);
+            }
+        }
+        Ok(())
+    }
+}
+
 fn part_id(actor: ActorRef, operation: OperationId, part: u8) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"radroots.seller_stock.operation_part_key.v1\0");

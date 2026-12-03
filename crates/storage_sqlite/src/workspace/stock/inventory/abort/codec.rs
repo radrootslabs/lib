@@ -257,15 +257,7 @@ impl Retained {
         }
     }
     pub async fn confirm(&self, connection: &mut SqliteConnection) -> Result<(), OperationError> {
-        ledger::confirm_header(connection, &self.frame.header, &self.frame.protected).await?;
-        ledger::confirm_parts(
-            connection,
-            self.frame.header.actor,
-            self.frame.header.operation,
-            self.frame.parts_witness,
-            self.frame.header.parts,
-        )
-        .await?;
+        self.frame.confirm_frame(connection).await?;
         self.projection
             .confirm(
                 connection,
@@ -281,26 +273,9 @@ impl Retained {
             self.plan.as_ref(),
         )
         .await?;
-        let count: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM stock_movements WHERE actor=? AND operation_id=?",
-        )
-        .bind(self.frame.header.actor.participant().as_bytes().as_slice())
-        .bind(self.frame.header.operation.as_bytes().as_slice())
-        .fetch_one(&mut *connection)
-        .await
-        .map_err(|_| OperationError::RecoveryRequired)?;
-        if count != self.movements.len() as i64 {
-            return Err(OperationError::RecoveryRequired);
-        }
-        for movement in &self.movements {
-            let count:i64=sqlx::query_scalar("SELECT count(*) FROM stock_movements WHERE movement_id=? AND actor=? AND grant_id=? AND operation_id=? AND pool_id=? AND protected=?")
-                .bind(movement.id.as_slice()).bind(self.frame.header.actor.participant().as_bytes().as_slice())
-                .bind(movement.grant.as_bytes().as_slice()).bind(self.frame.header.operation.as_bytes().as_slice())
-                .bind(movement.pool.as_bytes().as_slice()).bind(&movement.protected).fetch_one(&mut *connection).await.map_err(|_|OperationError::RecoveryRequired)?;
-            if count != 1 {
-                return Err(OperationError::RecoveryRequired);
-            }
-        }
+        self.frame
+            .confirm_movements(connection, &self.movements)
+            .await?;
         Ok(())
     }
     pub fn into_history(self) -> ledger::HistoryEntry {

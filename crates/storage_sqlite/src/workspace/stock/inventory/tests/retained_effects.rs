@@ -187,4 +187,25 @@ pub(in crate::workspace::stock) async fn verify_retained_effects(
         ..original()
     };
     assert_eq!(zero.validate(&zero), invalid);
+
+    frame.confirm_frame(connection).await.unwrap();
+    assert_eq!(frame.confirm_movements(connection, &[]).await, invalid);
+    let witness = super::super::ledger::MovementWitness {
+        id,
+        pool: planned.id(),
+        grant: frame.header.actor.grant_id().unwrap(),
+        protected: movement,
+    };
+    frame
+        .confirm_movements(connection, std::slice::from_ref(&witness))
+        .await
+        .unwrap();
+    let crossed_pool = super::super::ledger::MovementWitness {
+        pool: other_pool,
+        ..witness
+    };
+    assert_eq!(
+        frame.confirm_movements(connection, &[crossed_pool]).await,
+        invalid
+    );
 }
