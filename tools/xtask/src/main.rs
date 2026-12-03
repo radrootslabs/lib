@@ -447,7 +447,7 @@ fn usage() {
     );
     eprintln!("  cargo xtask dto-roots --check|--write");
     eprintln!("  cargo xtask generate protocol --check|--write");
-    eprintln!("  cargo xtask release preflight");
+    eprintln!("  cargo xtask release preflight [--coverage-summary <file>]");
     eprintln!("  cargo xtask release qualify-features");
     eprintln!("  cargo xtask release qualify-graph");
     eprintln!("  cargo xtask release qualify-api");
@@ -546,12 +546,22 @@ fn validate_contract() -> Result<(), String> {
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
-fn release_preflight() -> Result<(), String> {
-    let root = workspace_root();
-    release_preflight_at(&root)
+fn release_preflight(args: &[String]) -> Result<(), String> {
+    let coverage_summary = match args {
+        [] => None,
+        [flag, file] if flag == "--coverage-summary" && !file.trim().is_empty() => {
+            Some(Path::new(file))
+        }
+        _ => {
+            return Err(
+                "usage: cargo xtask release preflight [--coverage-summary <file>]".to_string(),
+            );
+        }
+    };
+    release_preflight_at(&workspace_root(), coverage_summary)
 }
 
-fn release_preflight_at(root: &Path) -> Result<(), String> {
+fn release_preflight_at(root: &Path, coverage_summary: Option<&Path>) -> Result<(), String> {
     use release_preflight::{LaneId, LaneState};
 
     release_preflight::execute_all(|lane| {
@@ -585,7 +595,7 @@ fn release_preflight_at(root: &Path) -> Result<(), String> {
             LaneId::ProtocolFreshness => generate::protocol::check(root),
             LaneId::ArtifactContracts => contract::validate_artifact_contracts(root),
             LaneId::ReleaseContracts => advisory_snapshot::validate_decision(root)
-                .and_then(|_| contract::validate_release_preflight(root)),
+                .and_then(|_| contract::validate_release_preflight(root, coverage_summary)),
         };
         match result {
             Ok(()) => LaneState::Pass,
@@ -602,7 +612,7 @@ fn release_preflight_at(root: &Path) -> Result<(), String> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn run_release(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
-        Some("preflight") => release_preflight(),
+        Some("preflight") => release_preflight(&args[1..]),
         Some("qualify-features") => release_qualification::run_feature_matrix(&workspace_root()),
         Some("qualify-graph") => release_graph::run(&workspace_root()),
         Some("qualify-api") => api_qualification::run(&workspace_root()),
@@ -1182,9 +1192,12 @@ mod tests {
     #[test]
     fn release_preflight_exhausts_the_closed_lane_inventory() {
         let workspace = tempfile::TempDir::new().expect("create empty workspace");
-        let error = release_preflight_at(workspace.path())
+        let error = release_preflight_at(workspace.path(), None)
             .expect_err("missing required inputs must fail closed");
         assert_eq!(error, "release preflight required lanes did not all pass");
+        let invalid_args = run_release(&["preflight".into(), "--coverage-summary".into()])
+            .expect_err("coverage summary path is required when the option is present");
+        assert!(invalid_args.contains("--coverage-summary <file>"));
     }
 
     #[test]

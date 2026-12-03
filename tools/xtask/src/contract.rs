@@ -8350,12 +8350,18 @@ fn coverage_refresh_report_path(
     }
 }
 
-fn load_coverage_refresh_rows(workspace_root: &Path) -> Result<CoverageRefreshRows, String> {
-    let report_path = workspace_root
+fn default_coverage_refresh_path(workspace_root: &Path) -> PathBuf {
+    workspace_root
         .join("target")
         .join("coverage")
-        .join("coverage-refresh.tsv");
-    let raw = match fs::read_to_string(&report_path) {
+        .join("coverage-refresh.tsv")
+}
+
+fn load_coverage_refresh_rows_at(
+    workspace_root: &Path,
+    report_path: &Path,
+) -> Result<CoverageRefreshRows, String> {
+    let raw = match fs::read_to_string(report_path) {
         Ok(raw) => raw,
         Err(e) => return Err(format!("read {}: {e}", report_path.display())),
     };
@@ -8380,7 +8386,7 @@ fn load_coverage_refresh_rows(workspace_root: &Path) -> Result<CoverageRefreshRo
         let branch = parse_branch_coverage_percent(parts[4], &crate_name)?;
         let region = parse_coverage_percent(parts[5], "region", &crate_name)?;
         let row_report_path =
-            coverage_refresh_report_path(workspace_root, &report_path, parts[6], &crate_name)?;
+            coverage_refresh_report_path(workspace_root, report_path, parts[6], &crate_name)?;
         if rows
             .insert(
                 crate_name.clone(),
@@ -8405,7 +8411,15 @@ fn load_coverage_refresh_rows(workspace_root: &Path) -> Result<CoverageRefreshRo
     Ok(rows)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
+fn load_coverage_refresh_rows(workspace_root: &Path) -> Result<CoverageRefreshRows, String> {
+    load_coverage_refresh_rows_at(
+        workspace_root,
+        &default_coverage_refresh_path(workspace_root),
+    )
+}
+
+#[cfg(test)]
 fn validate_required_coverage_summary(
     workspace_root: &Path,
     required_crates: &BTreeSet<String>,
@@ -8546,8 +8560,12 @@ fn validate_required_coverage_summary_with_policy(
     workspace_root: &Path,
     required_crates: &BTreeSet<String>,
     policy: &CoveragePolicyFile,
+    coverage_summary: Option<&Path>,
 ) -> Result<(), String> {
-    let rows = load_coverage_refresh_rows(workspace_root)?;
+    let summary = coverage_summary
+        .map(|path| workspace_root.join(path))
+        .unwrap_or_else(|| default_coverage_refresh_path(workspace_root));
+    let rows = load_coverage_refresh_rows_at(workspace_root, &summary)?;
     for crate_name in required_crates {
         let row = rows.get(crate_name).ok_or_else(|| {
             format!(
@@ -9227,36 +9245,32 @@ enum OperationAuthorityProfile {
     Generic,
 }
 
-pub fn validate_release_preflight(workspace_root: &Path) -> Result<(), String> {
-    validate_release_preflight_with_override(workspace_root, None)
-}
-
-pub fn validate_release_preflight_with_override(
+pub fn validate_release_preflight(
     workspace_root: &Path,
-    release_policy_override: Option<PathBuf>,
+    coverage_summary: Option<&Path>,
 ) -> Result<(), String> {
-    validate_release_preflight_with_override_and_profile(
+    validate_release_preflight_with_profile(
         workspace_root,
-        release_policy_override,
+        coverage_summary,
         OperationAuthorityProfile::CapsuleCanonical,
     )
 }
 
-fn validate_release_preflight_with_override_and_profile(
+fn validate_release_preflight_with_profile(
     workspace_root: &Path,
-    release_policy_override: Option<PathBuf>,
+    coverage_summary: Option<&Path>,
     authority_profile: OperationAuthorityProfile,
 ) -> Result<(), String> {
     let bundle = load_contract_bundle(workspace_root)?;
     validate_contract_bundle_with_release_policy_override_and_profile(
         &bundle,
-        release_policy_override.clone(),
+        None,
         authority_profile,
     )?;
     let release = load_release_contract_with_override(
         workspace_root,
         bundle.version.contract.version.as_str(),
-        release_policy_override,
+        None,
     )?;
     let policy =
         load_coverage_policy(&bundle.root).expect("validated contract includes coverage policy");
@@ -9276,7 +9290,12 @@ fn validate_release_preflight_with_override_and_profile(
         .expect("validated contract enforces unique required.crates");
     validate_publishable_dto_tooling_sources(workspace_root, &publish_crates)?;
     validate_publish_package_metadata(workspace_root, &publish_crates)?;
-    validate_required_coverage_summary_with_policy(workspace_root, &required_crates, &policy)?;
+    validate_required_coverage_summary_with_policy(
+        workspace_root,
+        &required_crates,
+        &policy,
+        coverage_summary,
+    )?;
     Ok(())
 }
 
@@ -9673,7 +9692,7 @@ sqlx = { version = "1" }
     }
 
     fn validate_generic_release_preflight(workspace_root: &Path) -> Result<(), String> {
-        validate_release_preflight_with_override_and_profile(
+        validate_release_preflight_with_profile(
             workspace_root,
             None,
             OperationAuthorityProfile::Generic,
@@ -12180,8 +12199,30 @@ edition = "2024"
         .collect::<BTreeSet<_>>();
         let policy = read_coverage_policy(&policy_dir.join("coverage.toml"))
             .expect("parse override coverage policy");
-        validate_required_coverage_summary_with_policy(&root, &required, &policy)
+        validate_required_coverage_summary_with_policy(&root, &required, &policy, None)
             .expect("coverage summary should honor override");
+        let routed_output = temp_root("coverage_summary_routed_output");
+        fs::create_dir_all(&routed_output).expect("create routed coverage output");
+        let routed_summary = routed_output.join("coverage-refresh.tsv");
+        fs::rename(default_coverage_refresh_path(&root), &routed_summary)
+            .expect("move fixture summary to routed output");
+        validate_required_coverage_summary_with_policy(
+            &root,
+            &required,
+            &policy,
+            Some(&routed_summary),
+        )
+        .expect("routed coverage summary should honor the same override");
+        let absent = routed_output.join("absent.tsv");
+        let error = validate_required_coverage_summary_with_policy(
+            &root,
+            &required,
+            &policy,
+            Some(&absent),
+        )
+        .expect_err("a missing routed summary must fail");
+        assert!(error.contains(absent.to_str().expect("UTF-8 fixture path")));
+        let _ = fs::remove_dir_all(&routed_output);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -12205,7 +12246,7 @@ edition = "2024"
         );
         let policy =
             read_coverage_policy(&policy_dir.join("coverage.toml")).expect("parse coverage policy");
-        let err = validate_required_coverage_summary_with_policy(&root, &required, &policy)
+        let err = validate_required_coverage_summary_with_policy(&root, &required, &policy, None)
             .expect_err("synthetic report path should fail");
         assert!(err.contains("coverage gate report"));
         let _ = fs::remove_dir_all(&root);
@@ -12235,7 +12276,7 @@ edition = "2024"
         );
         let policy =
             read_coverage_policy(&policy_dir.join("coverage.toml")).expect("parse coverage policy");
-        let err = validate_required_coverage_summary_with_policy(&root, &required, &policy)
+        let err = validate_required_coverage_summary_with_policy(&root, &required, &policy, None)
             .expect_err("stale threshold report should fail");
         assert!(err.contains("thresholds do not match policy"));
         let _ = fs::remove_dir_all(&root);
@@ -12274,7 +12315,7 @@ edition = "2024"
         );
         let policy =
             read_coverage_policy(&policy_dir.join("coverage.toml")).expect("parse coverage policy");
-        let err = validate_required_coverage_summary_with_policy(&root, &required, &policy)
+        let err = validate_required_coverage_summary_with_policy(&root, &required, &policy, None)
             .expect_err("row and report mismatch should fail");
         assert!(err.contains("does not match coverage gate report"));
         let _ = fs::remove_dir_all(&root);
