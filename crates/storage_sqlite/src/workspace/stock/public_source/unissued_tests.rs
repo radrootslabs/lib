@@ -118,7 +118,13 @@ async fn retained_v14_original_refusals_are_durable_idempotent_and_keep_holds_wi
 #[cfg(test)]
 #[tokio::test]
 async fn every_original_negative_write_failure_preserves_owned_proof_and_all_holds() {
+    const COUNTS: &str = "SELECT
+        (SELECT count(*) FROM stock_operations),
+        (SELECT count(*) FROM stock_operation_parts),
+        (SELECT count(*) FROM stock_original_unissued)";
     for statement in [
+        "CREATE TRIGGER fault BEFORE INSERT ON stock_operations WHEN NEW.family=8 BEGIN SELECT RAISE(IGNORE); END",
+        "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts WHEN NEW.part=0 BEGIN SELECT RAISE(IGNORE); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operations WHEN NEW.family=8 BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_original_unissued BEGIN SELECT RAISE(ABORT,'fixture'); END",
@@ -130,23 +136,33 @@ async fn every_original_negative_write_failure_preserves_owned_proof_and_all_hol
         let original = value.attempt().attempt_id();
         let before = inventory_minimum(&r).await;
         let mut raw = database(&r).await;
+        let counts: (i64, i64, i64) = sqlx::query_as(COUNTS).fetch_one(&mut raw).await.unwrap();
         sqlx::raw_sql(statement).execute(&mut raw).await.unwrap();
-        assert_eq!(
-            capture(&r, &value).await.unwrap_err().code(),
-            "storage_failure"
+        assert!(
+            matches!(
+                capture(&r, &value).await,
+                Err(OperationError::StorageFailure)
+            ),
+            "{statement}"
         );
         assert_eq!(value.attempt().attempt_id(), original);
         assert_eq!(inventory_minimum(&r).await, before);
         assert!(read_fact(&r, &receipt).await.unwrap().is_none());
+        assert_eq!(
+            sqlx::query_as::<_, (i64, i64, i64)>(COUNTS)
+                .fetch_one(&mut raw)
+                .await
+                .unwrap(),
+            counts
+        );
         sqlx::raw_sql("DROP TRIGGER fault")
             .execute(&mut raw)
             .await
             .unwrap();
         raw.close().await.unwrap();
-        assert_eq!(
-            committed(capture(&r, &value).await.unwrap()).signing_attempt_id(),
-            original
-        );
+        let captured = committed(capture(&r, &value).await.unwrap());
+        assert_eq!(captured.signing_attempt_id(), original);
+        assert_eq!(read_fact(&r, &receipt).await.unwrap(), Some(captured));
         assert_eq!(CLOCK_CALLS.load(Ordering::SeqCst), 1);
         assert_pool(&r, 80, 9, 1, 2).await;
         assert_pool(&r, 81, 8, 2, 2).await;

@@ -244,8 +244,32 @@ impl Prepared {
         connection: &mut SqliteConnection,
     ) -> Result<(), OperationError> {
         let h = &self.header;
-        sqlx::query("INSERT INTO stock_operations(actor,grant_id,operation_id,command_digest,transaction_id,pool_id,revision,chain_head,protected,family,order_id,related_operation,subject_grant) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")
-            .bind(h.actor.participant().as_bytes().as_slice()).bind(h.actor.grant_id().ok_or(OperationError::RecoveryRequired)?.as_bytes().as_slice()).bind(h.operation.as_bytes().as_slice()).bind(h.digest.as_bytes().as_slice()).bind(h.transaction.as_bytes().as_slice()).bind(h.pool.map(|v|v.as_bytes().to_vec())).bind(h.revision.get() as i64).bind(h.head.as_bytes().as_slice()).bind(&self.protected).bind(h.family.code()).bind(h.order.map(|v|v.as_bytes().to_vec())).bind(h.related_operation.map(|v|v.as_bytes().to_vec())).bind(h.subject_grant.map(|v|v.as_bytes().to_vec())).execute(&mut *connection).await.map_err(|_|OperationError::StorageFailure)?;
+        let grant = h.actor.grant_id().ok_or(OperationError::RecoveryRequired)?;
+        let inserted = sqlx::query(
+            "INSERT INTO stock_operations(
+                actor,grant_id,operation_id,command_digest,transaction_id,pool_id,revision,
+                chain_head,protected,family,order_id,related_operation,subject_grant
+             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        )
+        .bind(h.actor.participant().as_bytes().as_slice())
+        .bind(grant.as_bytes().as_slice())
+        .bind(h.operation.as_bytes().as_slice())
+        .bind(h.digest.as_bytes().as_slice())
+        .bind(h.transaction.as_bytes().as_slice())
+        .bind(h.pool.map(|value| value.as_bytes().to_vec()))
+        .bind(h.revision.get() as i64)
+        .bind(h.head.as_bytes().as_slice())
+        .bind(&self.protected)
+        .bind(h.family.code())
+        .bind(h.order.map(|value| value.as_bytes().to_vec()))
+        .bind(h.related_operation.map(|value| value.as_bytes().to_vec()))
+        .bind(h.subject_grant.map(|value| value.as_bytes().to_vec()))
+        .execute(&mut *connection)
+        .await
+        .map_err(|_| OperationError::StorageFailure)?;
+        if inserted.rows_affected() != 1 {
+            return Err(OperationError::StorageFailure);
+        }
         self.insert_parts(connection, h.actor, h.operation).await
     }
     /// Called only within the existing owner's SQL transaction. Protection and
@@ -258,7 +282,7 @@ impl Prepared {
     ) -> Result<(), OperationError> {
         let grant = actor.grant_id().ok_or(OperationError::RecoveryRequired)?;
         for (index, protected) in self.parts.iter().enumerate() {
-            sqlx::query("INSERT INTO stock_operation_parts(actor,grant_id,operation_id,part,protected) VALUES(?,?,?,?,?)")
+            let inserted = sqlx::query("INSERT INTO stock_operation_parts(actor,grant_id,operation_id,part,protected) VALUES(?,?,?,?,?)")
                 .bind(actor.participant().as_bytes().as_slice())
                 .bind(grant.as_bytes().as_slice())
                 .bind(operation.as_bytes().as_slice())
@@ -266,7 +290,10 @@ impl Prepared {
                 .bind(protected)
                 .execute(&mut *connection)
                 .await
-                .map_err(|_|OperationError::StorageFailure)?;
+                .map_err(|_| OperationError::StorageFailure)?;
+            if inserted.rows_affected() != 1 {
+                return Err(OperationError::StorageFailure);
+            }
         }
         Ok(())
     }
