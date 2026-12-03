@@ -303,9 +303,16 @@ impl Pending {
             AdmissionWork::Fresh { frame, root } => (frame, root),
         };
         frame.insert_record(connection).await?;
-        sqlx::query("INSERT INTO stock_replay_admissions(actor,operation_id,recipient,entry_id) VALUES(?,?,?,?)")
-                .bind(input.participant().as_bytes().as_slice()).bind(self.value.attempt.operation_id().as_bytes().as_slice()).bind(self.value.recipient.as_bytes().as_slice()).bind(frame.header.operation.as_bytes().as_slice())
-                .execute(&mut *connection).await.map_err(|_|OperationError::StorageFailure)?;
+        let inserted = sqlx::query(
+            "INSERT INTO stock_replay_admissions(actor,operation_id,recipient,entry_id) VALUES(?,?,?,?)",
+        )
+        .bind(input.participant().as_bytes().as_slice())
+        .bind(self.value.attempt.operation_id().as_bytes().as_slice())
+        .bind(self.value.recipient.as_bytes().as_slice())
+        .bind(frame.header.operation.as_bytes().as_slice())
+        .execute(&mut *connection)
+        .await;
+        ledger::require_single_insert(inserted)?;
         let changed =
             sqlx::query("UPDATE stock_authority SET protected=? WHERE singleton=1 AND protected=?")
                 .bind(root)

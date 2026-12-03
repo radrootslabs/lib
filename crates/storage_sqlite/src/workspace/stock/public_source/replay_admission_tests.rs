@@ -124,16 +124,26 @@ async fn retained_replay_marker_requires_exact_original_claim_and_issue_window()
 
 #[tokio::test]
 async fn every_replay_admission_write_failure_returns_no_permit_and_rolls_back_original_state() {
+    const COUNTS: &str = "SELECT
+        (SELECT count(*) FROM stock_operations),
+        (SELECT count(*) FROM stock_operation_parts),
+        (SELECT count(*) FROM stock_replay_admissions)";
     let errors = [
         "CREATE TRIGGER replay_fault BEFORE INSERT ON stock_operations WHEN NEW.family=9 BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER replay_fault BEFORE INSERT ON stock_operation_parts BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER replay_fault BEFORE INSERT ON stock_replay_admissions BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER replay_fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(ABORT,'fixture'); END",
     ];
-    let unchanged_rows = [(
-        "CREATE TRIGGER replay_fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(IGNORE); END",
-        OperationError::RecoveryRequired,
-    )];
+    let unchanged_rows = [
+        (
+            "CREATE TRIGGER replay_fault BEFORE INSERT ON stock_replay_admissions BEGIN SELECT RAISE(IGNORE); END",
+            OperationError::StorageFailure,
+        ),
+        (
+            "CREATE TRIGGER replay_fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(IGNORE); END",
+            OperationError::RecoveryRequired,
+        ),
+    ];
     for (fault, expected) in errors
         .into_iter()
         .map(|sql| (sql, OperationError::StorageFailure))
@@ -145,14 +155,26 @@ async fn every_replay_admission_write_failure_returns_no_permit_and_rolls_back_o
         let before = inventory_minimum(&r).await;
         let stock = pools(&r).await;
         let mut connection = database(&r).await;
+        let counts: (i64, i64, i64) = sqlx::query_as(COUNTS)
+            .fetch_one(&mut connection)
+            .await
+            .unwrap();
         sqlx::query(fault).execute(&mut connection).await.unwrap();
         assert_eq!(
             authorize(&r, &original, recipient).await.unwrap_err(),
-            expected
+            expected,
+            "{fault}"
         );
         assert_eq!(inventory_minimum(&r).await, before);
         assert!(marker(&r, &original).await.unwrap().is_none());
         assert_eq!(pools(&r).await, stock);
+        assert_eq!(
+            sqlx::query_as::<_, (i64, i64, i64)>(COUNTS)
+                .fetch_one(&mut connection)
+                .await
+                .unwrap(),
+            counts
+        );
         sqlx::query("DROP TRIGGER replay_fault")
             .execute(&mut connection)
             .await

@@ -125,6 +125,7 @@ async fn every_original_negative_write_failure_preserves_owned_proof_and_all_hol
     for statement in [
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operations WHEN NEW.family=8 BEGIN SELECT RAISE(IGNORE); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts WHEN NEW.part=0 BEGIN SELECT RAISE(IGNORE); END",
+        "CREATE TRIGGER fault BEFORE INSERT ON stock_original_unissued BEGIN SELECT RAISE(IGNORE); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operations WHEN NEW.family=8 BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_original_unissued BEGIN SELECT RAISE(ABORT,'fixture'); END",
