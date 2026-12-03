@@ -17,6 +17,21 @@ pub(super) struct Movement {
     pub(super) quantity: radroots_domain::stock::StockTicks,
     pub(super) kind: MovementKind,
 }
+impl Movement {
+    pub(super) fn validate(&self, expected: &Self) -> Result<(), OperationError> {
+        if self.version != expected.version
+            || self.operation != expected.operation
+            || self.digest != expected.digest
+            || self.pool != expected.pool
+            || self.quantity != expected.quantity
+            || self.kind != expected.kind
+            || self.quantity == radroots_domain::stock::StockTicks::ZERO
+        {
+            return Err(OperationError::RecoveryRequired);
+        }
+        Ok(())
+    }
+}
 #[derive(Serialize)]
 pub(super) struct OperationWire<'a> {
     pub(super) version: u8,
@@ -170,6 +185,30 @@ pub(super) struct OperationData {
     pub(super) head: CheckpointDigest,
     pub(super) pool: PoolSnapshot,
     pub(super) movement: Option<[u8; 32]>,
+}
+impl OperationData {
+    pub(super) fn validate_effect(
+        &self,
+        catalog: i64,
+        request: &InventoryRequest,
+        operation: OperationId,
+        planned: PoolSnapshot,
+        expected_mapping: Option<super::mapping::MappingEffect>,
+    ) -> Result<(), OperationError> {
+        if expected_mapping != self.mapping || (catalog < 5 && self.mapping.is_some()) {
+            return Err(OperationError::RecoveryRequired);
+        }
+        if self.version != record_version(catalog)?
+            || request.command().context().operation_id() != operation
+            || self.revision.get() == 0
+            || (self.revision.get() == 1) != self.previous_head.is_none()
+            || self.pool != planned
+            || (catalog == 2 && self.before.is_some())
+        {
+            return Err(OperationError::RecoveryRequired);
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn decode_operation(

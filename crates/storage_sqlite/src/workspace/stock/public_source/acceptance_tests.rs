@@ -64,6 +64,23 @@ async fn seed(r: &Rig, amount: &str) {
     let line = &inspected.terms().lines()[0];
     physical(r, serde_json::json!({"type":"stock.map_option","context":context(r,82),"input":{"listing":line.source().coordinate(),"option_id":line.option_id(),"pool_id":pool(80),"expected_mapping_version":"0","per_sale_unit":{"amount":"1","unit":"each"}}})).await;
 }
+#[tokio::test]
+async fn retained_inventory_preserves_the_pool_effect_and_original_movement() {
+    let r = Rig::new().await;
+    seed(&r, "10").await;
+    let mut db = database(&r).await;
+    crate::workspace::stock::inventory::verify_retained_effects(
+        &mut db,
+        r.enrollment.input(),
+        &r.fixture.crypto(),
+        &r.binding,
+        OperationId::from_bytes([80; 32]),
+        pool(81),
+    )
+    .await;
+    db.close().await.unwrap();
+    r.store.close().await.unwrap();
+}
 async fn inspect(r: &Rig) -> StockRequestSnapshot {
     let (private, public, _inventory) = minima(r).await;
     r.store

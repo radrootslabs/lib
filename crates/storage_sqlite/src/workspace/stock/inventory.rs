@@ -848,6 +848,24 @@ struct PoolDecode {
     label: String,
     pool: PoolSnapshot,
 }
+impl PoolDecode {
+    fn view(
+        &self,
+        id: PoolId,
+        revision: i64,
+    ) -> Result<radroots_domain::stock::PoolView, OperationError> {
+        if self.version != 1
+            || self.pool.id() != id
+            || revision <= 0
+            || self.pool.version().get() != revision as u64
+        {
+            return Err(OperationError::RecoveryRequired);
+        }
+        radroots_domain::stock::PoolView::new(&self.label, self.pool)
+            .map_err(|_| OperationError::RecoveryRequired)
+    }
+}
+
 async fn read_pool(
     connection: &mut SqliteConnection,
     input: &AttachmentInput,
@@ -869,17 +887,7 @@ async fn read_pool(
     let decoded: PoolDecode = clear
         .expose_secret(|bytes| super::closed_record(bytes))
         .map_err(|_| OperationError::RecoveryRequired)?;
-    if decoded.version != 1
-        || decoded.label.len() > 160
-        || decoded.label.chars().any(char::is_control)
-        || decoded.pool.id() != id
-        || revision <= 0
-        || decoded.pool.version().get() != revision as u64
-    {
-        return Err(OperationError::RecoveryRequired);
-    }
-    let view = radroots_domain::stock::PoolView::new(&decoded.label, decoded.pool)
-        .map_err(|_| OperationError::RecoveryRequired)?;
+    let view = decoded.view(id, revision)?;
     Ok(Some(RetainedPool {
         view,
         pool: decoded.pool,
@@ -1017,18 +1025,7 @@ pub(super) async fn read_operation(
         decoded.mapping.and_then(|value| value.before),
     )
     .map_err(|_| OperationError::RecoveryRequired)?;
-    if expected_mapping != decoded.mapping || (catalog < 5 && decoded.mapping.is_some()) {
-        return Err(OperationError::RecoveryRequired);
-    }
-    if decoded.version != record_version(catalog)?
-        || request.command().context().operation_id() != operation
-        || decoded.revision.get() == 0
-        || (decoded.revision.get() == 1) != decoded.previous_head.is_none()
-        || decoded.pool != planned
-        || (catalog == 2 && decoded.before.is_some())
-    {
-        return Err(OperationError::RecoveryRequired);
-    }
+    decoded.validate_effect(catalog, &request, operation, planned, expected_mapping)?;
     let head = chain_head(ChainInput {
         previous: decoded.previous_head,
         revision: decoded.revision,
@@ -1077,16 +1074,14 @@ pub(super) async fn read_operation(
         let movement: Movement = clear
             .expose_secret(|bytes| super::closed_record(bytes))
             .map_err(|_| OperationError::RecoveryRequired)?;
-        if movement.version != record_version(catalog)?
-            || movement.operation != operation
-            || movement.digest != digest
-            || movement.pool != decoded.pool.id()
-            || movement.quantity != quantity
-            || movement.kind != movement_kind
-            || movement.quantity == radroots_domain::stock::StockTicks::ZERO
-        {
-            return Err(OperationError::RecoveryRequired);
-        }
+        movement.validate(&Movement {
+            version: record_version(catalog)?,
+            operation,
+            digest,
+            pool: decoded.pool.id(),
+            quantity,
+            kind: movement_kind,
+        })?;
         Some(protected)
     } else {
         if quantity != radroots_domain::stock::StockTicks::ZERO {
@@ -1182,3 +1177,9 @@ fn chain_head(value: ChainInput<'_>) -> Result<CheckpointDigest, OperationError>
     h.update(movement.unwrap_or([0; 32]));
     Ok(CheckpointDigest::from_bytes(h.finalize().into()))
 }
+
+#[cfg(test)]
+#[path = "inventory/tests/retained_effects.rs"]
+mod retained_effects;
+#[cfg(test)]
+pub(in crate::workspace::stock) use retained_effects::verify_retained_effects;
