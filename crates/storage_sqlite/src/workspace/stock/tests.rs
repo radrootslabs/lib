@@ -586,19 +586,51 @@ async fn retained_inventory_catalog(catalog: i64) {
             .with_secret(|bytes| AttachmentProof::from_protected_input(bytes))
             .unwrap()
     };
-    let created = match store
-        .execute_inventory(
-            InventoryRequest::from_protected_wire(
-                binding.clone(),
-                minimum,
-                &serde_json::to_vec(&wire).unwrap(),
-            )
-            .unwrap(),
-            copy(),
+    let create = || {
+        InventoryRequest::from_protected_wire(
+            binding.clone(),
+            minimum,
+            &serde_json::to_vec(&wire).unwrap(),
+        )
+        .unwrap()
+    };
+    if matches!(catalog, 2 | 7) {
+        let mut raw = SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(path.join("stock_execution_v1.sqlite")),
         )
         .await
-        .unwrap()
-    {
+        .unwrap();
+        for trigger in [
+            "CREATE TRIGGER fault BEFORE INSERT ON stock_movements BEGIN SELECT RAISE(IGNORE); END",
+            "CREATE TRIGGER fault BEFORE INSERT ON stock_pools BEGIN SELECT RAISE(IGNORE); END",
+            "CREATE TRIGGER fault BEFORE INSERT ON stock_operations BEGIN SELECT RAISE(IGNORE); END",
+        ] {
+            sqlx::raw_sql(trigger).execute(&mut raw).await.unwrap();
+            assert_eq!(
+                store.execute_inventory(create(), copy()).await,
+                Err(OperationError::StorageFailure),
+                "catalog {catalog}, {trigger}"
+            );
+            let authority = store.stock_authority(input.clone(), &proof).await.unwrap();
+            assert_eq!(authority.inventory_checkpoint(), Some(minimum));
+            let count: i64 = sqlx::query_scalar(
+                "SELECT (SELECT count(*) FROM stock_pools)
+                        +(SELECT count(*) FROM stock_operations)
+                        +(SELECT count(*) FROM stock_movements)",
+            )
+            .fetch_one(&mut raw)
+            .await
+            .unwrap();
+            assert_eq!(count, 0);
+            sqlx::raw_sql("DROP TRIGGER fault")
+                .execute(&mut raw)
+                .await
+                .unwrap();
+        }
+        raw.close().await.unwrap();
+    }
+    let created = match store.execute_inventory(create(), copy()).await.unwrap() {
         InventoryOutcome::Committed(receipt) => *receipt,
         InventoryOutcome::Unknown(_) => panic!("retained creation must confirm"),
     };
@@ -624,17 +656,47 @@ async fn retained_inventory_catalog(catalog: i64) {
     );
     let mut mapping = serde_json::json!({"type":"stock.map_option","context":context,"input":{"listing":{"kind":30402,"author":participant(),"d":"0a".repeat(16)},"option_id":"0b".repeat(32),"pool_id":PoolId::from_bytes([8;32]),"expected_mapping_version":"0","per_sale_unit":{"amount":"1","unit":"each"}}});
     mapping["context"]["operation_id"] = serde_json::json!(OperationId::from_bytes([11; 32]));
-    let mapped = store
-        .execute_inventory(
-            InventoryRequest::from_protected_wire(
-                binding.clone(),
-                created.checkpoint(),
-                &serde_json::to_vec(&mapping).unwrap(),
-            )
-            .unwrap(),
-            copy(),
+    let map = || {
+        InventoryRequest::from_protected_wire(
+            binding.clone(),
+            created.checkpoint(),
+            &serde_json::to_vec(&mapping).unwrap(),
         )
-        .await;
+        .unwrap()
+    };
+    if catalog == 5 {
+        let mut raw = SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(path.join("stock_execution_v1.sqlite")),
+        )
+        .await
+        .unwrap();
+        sqlx::raw_sql(
+            "CREATE TRIGGER fault BEFORE INSERT ON stock_mappings BEGIN SELECT RAISE(IGNORE); END",
+        )
+        .execute(&mut raw)
+        .await
+        .unwrap();
+        assert_eq!(
+            store.execute_inventory(map(), copy()).await,
+            Err(OperationError::StorageFailure)
+        );
+        let authority = store.stock_authority(input.clone(), &proof).await.unwrap();
+        assert_eq!(authority.inventory_checkpoint(), Some(created.checkpoint()));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM stock_mappings")
+                .fetch_one(&mut raw)
+                .await
+                .unwrap(),
+            0
+        );
+        sqlx::raw_sql("DROP TRIGGER fault")
+            .execute(&mut raw)
+            .await
+            .unwrap();
+        raw.close().await.unwrap();
+    }
+    let mapped = store.execute_inventory(map(), copy()).await;
     if catalog < 5 {
         assert_eq!(mapped, Err(OperationError::UnsupportedOperation));
     } else {

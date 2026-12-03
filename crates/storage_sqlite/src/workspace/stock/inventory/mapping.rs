@@ -221,8 +221,18 @@ impl MappingPlan {
             if count != 0 {
                 return Err(OperationError::RecoveryRequired);
             }
-            sqlx::query("INSERT INTO stock_mappings(listing_author,listing_d,option_id,pool_id,revision,protected) VALUES(?,?,?,?,?,?)")
-                .bind(key.listing().author().as_bytes().as_slice()).bind(key.listing().d().as_bytes().as_slice()).bind(key.option_id().as_bytes().as_slice()).bind(self.effect.after.pool_id().as_bytes().as_slice()).bind(self.effect.after.version().get() as i64).bind(&self.protected).execute(connection).await.map_err(|_|OperationError::StorageFailure)?;
+            let inserted = sqlx::query(
+                "INSERT INTO stock_mappings(listing_author,listing_d,option_id,pool_id,revision,protected) VALUES(?,?,?,?,?,?)",
+            )
+            .bind(key.listing().author().as_bytes().as_slice())
+            .bind(key.listing().d().as_bytes().as_slice())
+            .bind(key.option_id().as_bytes().as_slice())
+            .bind(self.effect.after.pool_id().as_bytes().as_slice())
+            .bind(self.effect.after.version().get() as i64)
+            .bind(&self.protected)
+            .execute(connection)
+            .await;
+            ledger::require_single_insert(inserted)?;
         }
         Ok(())
     }
