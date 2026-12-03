@@ -1309,3 +1309,70 @@ async fn retained_catalog_eight_keeps_consent_without_admitting_preparation() {
     raw.close().await.unwrap();
     r.store.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn acceptance_requires_each_current_preparation_basis_before_holding_stock() {
+    use radroots_domain::{CheckpointDigest, CheckpointRef, OrderId, TermsDigest};
+    use serde_json::{Value, json};
+
+    let r = Rig::new().await;
+    seed(&r, "10").await;
+    let original = command(&r, 95, false).await;
+    let expected = original.context().expected().unwrap();
+    let coverage = expected.checkpoint();
+    let different_coverage = CheckpointRef::new(
+        CheckpointDigest::from_bytes([0x97; 32]),
+        coverage.sequence(),
+        coverage.coverage(),
+        coverage.missing().to_vec(),
+    )
+    .unwrap();
+    let wire: Value = serde_json::from_slice(original.protected_wire()).unwrap();
+    let cases = [
+        (
+            "/context/expected/order_id",
+            json!(OrderId::from_bytes([0x98; 32])),
+        ),
+        ("/context/expected/seller_sequence", json!("1")),
+        (
+            "/context/expected/buyer_head",
+            json!(RecordId::from_bytes([0x99; 32])),
+        ),
+        ("/context/expected/checkpoint", json!(different_coverage)),
+        (
+            "/input/terms_digest",
+            json!(TermsDigest::from_bytes([0x9a; 32])),
+        ),
+    ];
+    for (index, (field, value)) in cases.into_iter().enumerate() {
+        let mut candidate = wire.clone();
+        candidate["context"] = json!(context(&r, 90 + index as u8));
+        candidate["context"]["expected"] = json!(expected);
+        *candidate.pointer_mut(field).unwrap() = value;
+        let pending =
+            CapturedOrderAcceptance::parse(&serde_json::to_vec(&candidate).unwrap()).unwrap();
+        candidate["context"]["approval"] = json!({
+            "intent_digest": pending.approval_intent_digest(),
+            "scope": "orders.accept",
+            "expires_at": "230",
+        });
+        let stale =
+            CapturedOrderAcceptance::parse(&serde_json::to_vec(&candidate).unwrap()).unwrap();
+        consent(&r, &stale).await;
+        let before = minima(&r).await;
+        assert_eq!(
+            prepare(&r, &stale).await.unwrap_err(),
+            OperationError::StaleState,
+            "{field}"
+        );
+        assert_eq!(minima(&r).await, before);
+        assert_pool(&r, 80, 10, 0, 1).await;
+        assert_pool(&r, 81, 10, 0, 1).await;
+    }
+    consent(&r, &original).await;
+    let accepted = prepare(&r, &original).await.unwrap();
+    assert_eq!(accepted.order_id(), expected.order_id());
+    assert_pool(&r, 80, 7, 3, 2).await;
+    assert_pool(&r, 81, 10, 0, 1).await;
+    r.store.close().await.unwrap();
+}
