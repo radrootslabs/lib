@@ -161,6 +161,52 @@ impl Retained {
         }
     }
 }
+
+fn retained_wire(family: ledger::Family, raw: &[u8]) -> Result<&[u8; BYTES], OperationError> {
+    if family != ledger::Family::ReplayAdmission {
+        return Err(OperationError::RecoveryRequired);
+    }
+    let raw: &[u8; BYTES] = raw
+        .try_into()
+        .map_err(|_| OperationError::RecoveryRequired)?;
+    if !raw.starts_with(MAGIC) {
+        return Err(OperationError::RecoveryRequired);
+    }
+    Ok(raw)
+}
+
+fn word<const N: usize>(raw: &[u8; BYTES], start: usize) -> Result<[u8; N], OperationError> {
+    raw.get(start..start.saturating_add(N))
+        .ok_or(OperationError::RecoveryRequired)?
+        .try_into()
+        .map_err(|_| OperationError::RecoveryRequired)
+}
+
+fn require_original(
+    header: &ledger::Header,
+    raw: &[u8; BYTES],
+    original: &claim::codec::Retained,
+    at: UnixSeconds,
+) -> Result<(), OperationError> {
+    use radroots_protocol::intent::SigningReplay;
+
+    let plan = original.report.bound_plan();
+    // Reading the original claim proves its time is within the bound plan.
+    if original.frame.header.transaction != TransactionId::from_bytes(word(raw, 40)?)
+        || original.frame.header.head != CheckpointDigest::from_bytes(word(raw, 72)?)
+        || original.report.binding().digest() != &word(raw, 104)?
+        || header.actor.participant() != original.frame.header.actor.participant()
+        || !header.continues_order(&original.frame.header)
+        || plan.plan().replay() != SigningReplay::LocalReplaySafe
+        || at < original.report.claimed_at()
+        || at >= plan.preparation().first_issue_deadline()
+        || head(header, raw) != header.head
+    {
+        return Err(OperationError::RecoveryRequired);
+    }
+    Ok(())
+}
+
 pub(in crate::workspace::stock) async fn read_entry(
     connection: &mut SqliteConnection,
     input: &AttachmentInput,
@@ -170,60 +216,23 @@ pub(in crate::workspace::stock) async fn read_entry(
     let Some(frame) = ledger::read(connection, input, crypto, entry).await? else {
         return Ok(None);
     };
-    let raw = frame.body.as_slice();
-    if frame.header.family != ledger::Family::ReplayAdmission
-        || raw.len() != BYTES
-        || &raw[..8] != MAGIC
-    {
-        return Err(OperationError::RecoveryRequired);
-    }
-    let array = |start, end| {
-        raw[start..end]
-            .try_into()
-            .map_err(|_| OperationError::RecoveryRequired)
-    };
+    let raw = retained_wire(frame.header.family, &frame.body)?;
     let original = Box::pin(claim::read_entry(
         connection,
         input,
         crypto,
-        OperationId::from_bytes(array(8, 40)?),
+        OperationId::from_bytes(word(raw, 8)?),
     ))
     .await?
     .ok_or(OperationError::RecoveryRequired)?;
-    let at = UnixSeconds::new(u64::from_be_bytes(
-        raw[136..144]
-            .try_into()
-            .map_err(|_| OperationError::RecoveryRequired)?,
-    ))
-    .map_err(|_| OperationError::RecoveryRequired)?;
+    let at = UnixSeconds::new(u64::from_be_bytes(word(raw, 136)?))
+        .map_err(|_| OperationError::RecoveryRequired)?;
     let authorization = StockAuthorizationRef::from_host_metadata(
-        Sequence::new(u64::from_be_bytes(
-            raw[144..152]
-                .try_into()
-                .map_err(|_| OperationError::RecoveryRequired)?,
-        ))
-        .map_err(|_| OperationError::RecoveryRequired)?,
-        CheckpointDigest::from_bytes(array(152, 184)?),
+        Sequence::new(u64::from_be_bytes(word(raw, 144)?))
+            .map_err(|_| OperationError::RecoveryRequired)?,
+        CheckpointDigest::from_bytes(word(raw, 152)?),
     )?;
-    if original.frame.header.transaction != TransactionId::from_bytes(array(40, 72)?)
-        || original.frame.header.head != CheckpointDigest::from_bytes(array(72, 104)?)
-        || original.report.binding().digest() != &array(104, 136)?
-        || frame.header.actor.participant() != original.frame.header.actor.participant()
-        || !frame.header.continues_order(&original.frame.header)
-        || original.report.bound_plan().plan().replay()
-            != radroots_protocol::intent::SigningReplay::LocalReplaySafe
-        || at < original.report.claimed_at()
-        || at < original.report.bound_plan().bound_at()
-        || at
-            >= original
-                .report
-                .bound_plan()
-                .preparation()
-                .first_issue_deadline()
-        || head(&frame.header, raw) != frame.header.head
-    {
-        return Err(OperationError::RecoveryRequired);
-    }
+    require_original(&frame.header, raw, &original, at)?;
     let projection = Projection {
         operation: original.report.attempt().operation_id(),
         recipient: original.report.recipient(),
@@ -266,10 +275,16 @@ pub(in crate::workspace::stock) async fn lookup(
     Ok(Some(retained))
 }
 pub(super) struct Pending {
-    old: Option<Retained>,
-    frame: Option<ledger::Prepared>,
-    root: Option<Vec<u8>>,
+    work: AdmissionWork,
     value: StockReplayAdmissionReceipt,
+}
+
+enum AdmissionWork {
+    Retained(Box<Retained>),
+    Fresh {
+        frame: Box<ledger::Prepared>,
+        root: Vec<u8>,
+    },
 }
 impl Pending {
     pub(super) fn receipt(&self) -> StockReplayAdmissionReceipt {
@@ -283,30 +298,28 @@ impl Pending {
         input: &AttachmentInput,
         auth: &signing_plan::Authorized,
     ) -> Result<(), OperationError> {
-        if let Some(old) = &self.old {
-            old.confirm(connection).await?;
-        }
-        if let Some(frame) = &self.frame {
-            frame.insert_record(connection).await?;
-            sqlx::query("INSERT INTO stock_replay_admissions(actor,operation_id,recipient,entry_id) VALUES(?,?,?,?)")
+        let (frame, root) = match &self.work {
+            AdmissionWork::Retained(old) => return old.confirm(connection).await,
+            AdmissionWork::Fresh { frame, root } => (frame, root),
+        };
+        frame.insert_record(connection).await?;
+        sqlx::query("INSERT INTO stock_replay_admissions(actor,operation_id,recipient,entry_id) VALUES(?,?,?,?)")
                 .bind(input.participant().as_bytes().as_slice()).bind(self.value.attempt.operation_id().as_bytes().as_slice()).bind(self.value.recipient.as_bytes().as_slice()).bind(frame.header.operation.as_bytes().as_slice())
                 .execute(&mut *connection).await.map_err(|_|OperationError::StorageFailure)?;
-            let changed = sqlx::query(
-                "UPDATE stock_authority SET protected=? WHERE singleton=1 AND protected=?",
-            )
-            .bind(self.root.as_ref().ok_or(OperationError::RecoveryRequired)?)
-            .bind(&auth.access.root)
-            .execute(connection)
-            .await
-            .map_err(|_| OperationError::StorageFailure)?;
-            if changed.rows_affected() != 1 {
-                return Err(OperationError::RecoveryRequired);
-            }
+        let changed =
+            sqlx::query("UPDATE stock_authority SET protected=? WHERE singleton=1 AND protected=?")
+                .bind(root)
+                .bind(&auth.access.root)
+                .execute(connection)
+                .await
+                .map_err(|_| OperationError::StorageFailure)?;
+        if changed.rows_affected() != 1 {
+            return Err(OperationError::RecoveryRequired);
         }
         Ok(())
     }
     pub(super) fn writes(&self) -> bool {
-        self.frame.is_some()
+        matches!(self.work, AdmissionWork::Fresh { .. })
     }
 }
 pub(super) async fn prepare(
@@ -332,9 +345,7 @@ pub(super) async fn prepare(
         }
         let value = old.value;
         return Ok(Pending {
-            old: Some(old),
-            frame: None,
-            root: None,
+            work: AdmissionWork::Retained(Box::new(old)),
             value,
         });
     }
@@ -390,9 +401,91 @@ pub(super) async fn prepare(
         .seal_stock_root(turn.selected, next.catalog, &next.encode()?)
         .await?;
     Ok(Pending {
-        old: None,
-        frame: Some(frame),
-        root: Some(root),
+        work: AdmissionWork::Fresh {
+            frame: Box::new(frame),
+            root,
+        },
         value,
     })
+}
+
+#[cfg(test)]
+pub(in crate::workspace::stock) async fn verify_retained_replay(
+    connection: &mut SqliteConnection,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+    receipt: StockReplayAdmissionReceipt,
+) {
+    let retained = lookup(
+        connection,
+        input,
+        crypto,
+        receipt.attempt().operation_id(),
+        receipt.recipient(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(retained.value, receipt);
+    let mut frame = retained.frame;
+    let raw = retained_wire(frame.header.family, &frame.body).unwrap();
+    assert_eq!(
+        retained_wire(ledger::Family::SigningClaim, raw).unwrap_err(),
+        OperationError::RecoveryRequired
+    );
+    assert_eq!(
+        retained_wire(frame.header.family, &raw[..BYTES - 1]).unwrap_err(),
+        OperationError::RecoveryRequired
+    );
+    let mut wrong_magic = *raw;
+    wrong_magic[0] ^= 1;
+    assert_eq!(
+        retained_wire(frame.header.family, &wrong_magic).unwrap_err(),
+        OperationError::RecoveryRequired
+    );
+    let claim_entry = OperationId::from_bytes(word(raw, 8).unwrap());
+    let original = claim::read_entry(connection, input, crypto, claim_entry)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.report.claimed_at(), receipt.observed_at());
+    assert_eq!(original.report.attempt_id(), receipt.signing_attempt_id());
+    assert!(
+        read_entry(
+            connection,
+            input,
+            crypto,
+            OperationId::from_bytes([0xa9; 32])
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    let at = receipt.observed_at();
+    let invalid = Err(OperationError::RecoveryRequired);
+    require_original(&frame.header, raw, &original, at).unwrap();
+    for start in [40, 72, 104] {
+        let mut crossed = *raw;
+        crossed[start] ^= 1;
+        assert_eq!(
+            require_original(&frame.header, &crossed, &original, at),
+            invalid
+        );
+    }
+    for time in [
+        UnixSeconds::new(at.get() - 1).unwrap(),
+        original
+            .report
+            .bound_plan()
+            .preparation()
+            .first_issue_deadline(),
+    ] {
+        assert_eq!(
+            require_original(&frame.header, raw, &original, time),
+            invalid
+        );
+    }
+    frame.header.head = CheckpointDigest::from_bytes([0xaa; 32]);
+    assert_eq!(require_original(&frame.header, raw, &original, at), invalid);
 }

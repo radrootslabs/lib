@@ -103,6 +103,26 @@ async fn current_permit_follows_one_durable_admission_and_reauthorization_preser
     r.store.close().await.unwrap();
 }
 #[tokio::test]
+async fn retained_replay_marker_requires_exact_original_claim_and_issue_window() {
+    let r = Rig::new().await;
+    let (original, _) = prepared_claim(&r).await;
+    let recipient = original.rumor().recipients()[0];
+    let permit = authorize(&r, &original, recipient).await.unwrap();
+    let admission = permit.admission().unwrap();
+    drop(permit);
+    let mut db = database(&r).await;
+    crate::workspace::stock::issuance::replay_admission::verify_retained_replay(
+        &mut db,
+        r.enrollment.input(),
+        &r.fixture.crypto(),
+        admission,
+    )
+    .await;
+    db.close().await.unwrap();
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn every_replay_admission_write_failure_returns_no_permit_and_rolls_back_original_state() {
     for fault in [
         "CREATE TRIGGER replay_fault BEFORE INSERT ON stock_operations WHEN NEW.family=9 BEGIN SELECT RAISE(ABORT,'fixture'); END",
