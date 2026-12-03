@@ -10,15 +10,19 @@ use radroots_storage::{
     event::BoxFuture,
     inventory::{
         InventoryOutcome, InventoryReceipt, InventoryRequest, StockRewrapAdmission,
-        StockRewrapOutcome, StockRewrapRequest,
+        StockRewrapOutcome, StockRewrapRequest, StockRewrapState,
     },
     workspace::{WorkspaceError, WorkspaceStore},
 };
 use std::sync::Mutex;
 
+#[derive(Default)]
 struct RewrapStore {
     reply: Mutex<Option<StockRewrapOutcome>>,
     repaired: Mutex<Vec<OperationId>>,
+    state: Option<StockRewrapState>,
+    delivery: Option<StockDeliverySummary>,
+    observed_envelopes: Mutex<Vec<EnvelopeEventId>>,
 }
 
 impl WorkspaceStore for RewrapStore {
@@ -88,6 +92,28 @@ impl InventoryStore for RewrapStore {
         self.repaired.lock().unwrap().push(request.rewrap_id());
         Box::pin(async { Ok(()) })
     }
+    fn stock_rewrap_attempt(
+        &self,
+        _: StockRewrapRequest,
+        proof: AttachmentProof,
+    ) -> BoxFuture<'_, Result<Option<StockRewrapState>, OperationError>> {
+        assert_eq!(proof.with_secret(|bytes| *bytes), [23; 32]);
+        let state = self.state;
+        Box::pin(async move { Ok(state) })
+    }
+    fn stock_delivery_summary(
+        &self,
+        request: StockEnvelopeRequest,
+        proof: AttachmentProof,
+    ) -> BoxFuture<'_, Result<StockDeliverySummary, OperationError>> {
+        assert_eq!(proof.with_secret(|bytes| *bytes), [23; 32]);
+        self.observed_envelopes
+            .lock()
+            .unwrap()
+            .push(request.envelope_event_id().unwrap());
+        let summary = self.delivery.clone().unwrap();
+        Box::pin(async move { Ok(summary) })
+    }
 }
 
 fn source(selection: &AcceptanceSelection, recipient: PublicKey) -> StockEnvelopeRequest {
@@ -105,6 +131,15 @@ fn source(selection: &AcceptanceSelection, recipient: PublicKey) -> StockEnvelop
 fn original() -> (AcceptanceSelection, StockEnvelopeReceipt) {
     let (selection, _, _, envelope) = installed_delivery_fixture();
     (selection, envelope)
+}
+
+fn next_checkpoint(selection: &AcceptanceSelection, revision: u64) -> InventoryCheckpointRef {
+    InventoryCheckpointRef::from_host_metadata(
+        selection.minimum.authority(),
+        Sequence::new(revision).unwrap(),
+        Some(CheckpointDigest::from_bytes([28; 32])),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -146,7 +181,7 @@ fn rewrap_custody_retains_unknown_and_crossed_reports_until_original_reconciliat
         let owner = Owner::default();
         let store = Shared::new(RewrapStore {
             reply: Mutex::new(Some(StockRewrapOutcome::Unknown(report))),
-            repaired: Mutex::new(Vec::new()),
+            ..RewrapStore::default()
         });
         let lease = Shared::new(());
         let retained = Shared::downgrade(&lease);
@@ -181,12 +216,7 @@ fn rewrap_custody_retains_unknown_and_crossed_reports_until_original_reconciliat
 fn rewrap_custody_requires_a_fresh_revision_and_keeps_known_admission_identity() {
     let (mut selection, original) = original();
     let id = OperationId::from_bytes([27; 32]);
-    let checkpoint = InventoryCheckpointRef::from_host_metadata(
-        selection.minimum.authority(),
-        Sequence::new(2).unwrap(),
-        Some(CheckpointDigest::from_bytes([28; 32])),
-    )
-    .unwrap();
+    let checkpoint = next_checkpoint(&selection, 2);
     selection.minimum = checkpoint;
     let request = StockRewrapRequest::new(source(&selection, original.recipient()), id);
     let admitted = StockRewrapAdmission::from_store_report(
@@ -205,7 +235,7 @@ fn rewrap_custody_requires_a_fresh_revision_and_keeps_known_admission_identity()
         let owner = Owner::default();
         let store = Shared::new(RewrapStore {
             reply: Mutex::new(Some(reply)),
-            repaired: Mutex::new(Vec::new()),
+            ..RewrapStore::default()
         });
         let pending = owner.retain_rewrap_admission(
             DeliveryContext {
@@ -229,6 +259,97 @@ fn rewrap_custody_requires_a_fresh_revision_and_keeps_known_admission_identity()
             assert_eq!(observed.unwrap_err().code(), crate::Code::RecoveryRequired);
             assert_eq!(owner.ensure_ready(), Err(OperationError::RecoveryRequired));
             block_on(owner.drain()).unwrap();
+        }
+    }
+}
+
+#[test]
+fn stock_rewrap_status_observes_only_requested_admission_and_selected_envelope() {
+    let (selection, original) = original();
+    let id = OperationId::from_bytes([27; 32]);
+    let peer = original.recipient();
+    let request = source(&selection, peer);
+    let admitted = StockRewrapAdmission::from_store_report(
+        &StockRewrapRequest::new(source(&selection, peer), id),
+        original,
+        TransactionId::from_bytes([29; 32]),
+        UnixSeconds::new(150).unwrap(),
+        UnixSeconds::new(180).unwrap(),
+        next_checkpoint(&selection, 2),
+    )
+    .unwrap();
+    let checkpoint = next_checkpoint(&selection, 3);
+    let event = EnvelopeEventId::from_bytes([30; 32]);
+    let outer = StockEnvelopeReceipt::from_committed_store(
+        &request,
+        CommitAttempt::new(
+            selection.binding.input().workspace_id(),
+            selection.operation,
+            selection.digest,
+            Some(TransactionId::from_bytes([31; 32])),
+        ),
+        original.evidence(),
+        original.installation_transaction_id(),
+        event,
+        [32; 32],
+        checkpoint,
+    )
+    .unwrap()
+    .with_rewrap_admission(&admitted)
+    .unwrap();
+    let proof = AttachmentProof::from_protected_input(&[23; 32]).unwrap();
+    for state in [
+        None,
+        Some(StockRewrapState::from_store_report(admitted, None).unwrap()),
+    ] {
+        let store: Shared<dyn InventoryStore> = Shared::new(RewrapStore {
+            state,
+            ..RewrapStore::default()
+        });
+        let observed = block_on(rewrap_status(&store, &selection, peer, id, &proof)).unwrap();
+        assert_eq!(observed.state(), state);
+        assert!(observed.delivery().is_none());
+    }
+
+    let state = StockRewrapState::from_store_report(admitted, Some(outer)).unwrap();
+    for selected_outer in [original, outer] {
+        let store = Shared::new(RewrapStore {
+            state: Some(state),
+            delivery: Some(
+                StockDeliverySummary::from_store_report(
+                    &request,
+                    Some(selected_outer),
+                    None,
+                    0,
+                    vec![],
+                    checkpoint,
+                )
+                .unwrap(),
+            ),
+            ..RewrapStore::default()
+        });
+        let port: Shared<dyn InventoryStore> = store.clone();
+        let mut different = selection.clone();
+        different.digest = CommandDigest::from_bytes([63; 32]);
+        for (selected, recipient, rewrap_id) in [
+            (&selection, peer, OperationId::from_bytes([64; 32])),
+            (&different, peer, id),
+            (&selection, selection.binding.input().participant(), id),
+        ] {
+            assert!(matches!(
+                block_on(rewrap_status(&port, selected, recipient, rewrap_id, &proof)),
+                Err(OperationError::RecoveryRequired)
+            ));
+        }
+        assert!(store.observed_envelopes.lock().unwrap().is_empty());
+        let observed = block_on(rewrap_status(&port, &selection, peer, id, &proof));
+        assert_eq!(*store.observed_envelopes.lock().unwrap(), [event]);
+        if selected_outer == outer {
+            let observed = observed.unwrap();
+            assert_eq!(observed.state(), Some(state));
+            assert_eq!(observed.delivery().unwrap().source(), Some(outer));
+        } else {
+            assert!(matches!(observed, Err(OperationError::RecoveryRequired)));
         }
     }
 }
