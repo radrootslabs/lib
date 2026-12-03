@@ -152,16 +152,6 @@ impl MinimumProof {
                         .await?,
                     );
                 }
-            }
-            if self.multipart {
-                let family: i64 = sqlx::query_scalar(
-                    "SELECT family FROM stock_operations WHERE actor=? AND operation_id=?",
-                )
-                .bind(actor.as_slice())
-                .bind(operation.as_slice())
-                .fetch_one(&mut *connection)
-                .await
-                .map_err(|_| OperationError::RecoveryRequired)?;
                 if family == 6 {
                     hash.update(
                         super::installation::raw_projection(connection, &actor, &operation).await?,
@@ -214,6 +204,46 @@ fn require_chain_position(
     Ok(())
 }
 
+async fn authenticate_order_history(
+    connection: &mut SqliteConnection,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+    binding: &WorkspaceBinding,
+    authority: &Authority,
+    current: InventoryCheckpoint,
+    mut observe: impl FnMut(&ledger::HistoryEntry) -> Result<(), OperationError>,
+) -> Result<MinimumProof, OperationError> {
+    let upper = current.revision.get();
+    let mut previous = current.head;
+    let mut hash = history_hash(true);
+    for revision in (1..=upper).rev() {
+        let operation = operation_at_revision(connection, revision).await?;
+        let entry = Box::pin(ledger::history(
+            connection, input, crypto, binding, authority, operation,
+        ))
+        .await?
+        .ok_or(OperationError::RecoveryRequired)?;
+        require_chain_position(
+            revision,
+            previous,
+            entry.header.revision,
+            Some(entry.header.head),
+        )?;
+        observe(&entry)?;
+        entry.hash(&mut hash)?;
+        previous = entry.header.previous;
+    }
+    if previous.is_some() {
+        return Err(OperationError::RecoveryRequired);
+    }
+    Ok(MinimumProof {
+        lower: 1,
+        upper,
+        digest: hash.finalize().into(),
+        multipart: true,
+    })
+}
+
 /// Authenticate current order cache data from the complete protected chain.
 /// The caller must retain this proof through the final SQL transaction.
 pub(in crate::workspace::stock) async fn authenticate_order_state(
@@ -230,49 +260,33 @@ pub(in crate::workspace::stock) async fn authenticate_order_state(
     let current = authority
         .inventory
         .ok_or(OperationError::RecoveryRequired)?;
-    let mut previous = current.head;
-    let mut hash = history_hash(true);
     let mut chain = super::super::order_state::Chain::new(authority.catalog);
-    for revision in (1..=current.revision.get()).rev() {
-        let operation = operation_at_revision(connection, revision).await?;
-        let entry = Box::pin(super::super::ledger::history(
-            connection, input, crypto, binding, authority, operation,
-        ))
-        .await?
-        .ok_or(OperationError::RecoveryRequired)?;
-        require_chain_position(
-            revision,
-            previous,
-            entry.header.revision,
-            Some(entry.header.head),
-        )?;
-        if entry.header.order == Some(order)
-            && let Some(marker) = super::super::order_state::Marker::from_history(&entry)?
-        {
-            chain.observe(marker)?;
-        }
-        entry.hash(&mut hash)?;
-        previous = entry.header.previous;
-    }
-    if previous.is_some() {
-        return Err(OperationError::RecoveryRequired);
-    }
+    let ancestry = authenticate_order_history(
+        connection,
+        input,
+        crypto,
+        binding,
+        authority,
+        current,
+        |entry| {
+            if entry.header.order == Some(order)
+                && let Some(marker) = super::super::order_state::Marker::from_history(entry)?
+            {
+                chain.observe(marker)?;
+            }
+            Ok(())
+        },
+    )
+    .await?;
     chain.complete()?;
     let witness = super::super::order_state::Witness {
         order,
         expected: chain.latest,
     };
     witness.confirm(connection).await?;
-    Ok(super::super::order_state::Checked {
-        witness,
-        ancestry: MinimumProof {
-            lower: 1,
-            upper: current.revision.get(),
-            digest: hash.finalize().into(),
-            multipart: true,
-        },
-    })
+    Ok(super::super::order_state::Checked { witness, ancestry })
 }
+
 /// Initial decisions must prove absence through authenticated effects, rather
 /// than trusting the mutable order index or its current row count alone.
 pub(super) async fn authenticate_order_absence(
@@ -289,39 +303,23 @@ pub(super) async fn authenticate_order_absence(
     if !matches!(authority.catalog, 9..=20) {
         return Err(OperationError::UnsupportedOperation);
     }
-    let upper = current.revision.get();
-    let mut previous = current.head;
-    let mut hash = history_hash(true);
-    for revision in (1..=upper).rev() {
-        let operation = operation_at_revision(connection, revision).await?;
-        let entry = Box::pin(super::super::ledger::history(
-            connection, input, crypto, binding, authority, operation,
-        ))
-        .await?
-        .ok_or(OperationError::RecoveryRequired)?;
-        require_chain_position(
-            revision,
-            previous,
-            entry.header.revision,
-            Some(entry.header.head),
-        )?;
-        if entry.header.family == super::super::ledger::Family::Acceptance
-            && entry.header.order == Some(order)
-        {
-            return Err(OperationError::StaleState);
-        }
-        entry.hash(&mut hash)?;
-        previous = entry.header.previous;
-    }
-    if previous.is_some() {
-        return Err(OperationError::RecoveryRequired);
-    }
-    Ok(MinimumProof {
-        lower: 1,
-        upper,
-        digest: hash.finalize().into(),
-        multipart: true,
-    })
+    authenticate_order_history(
+        connection,
+        input,
+        crypto,
+        binding,
+        authority,
+        current,
+        |entry| {
+            if entry.header.family == ledger::Family::Acceptance
+                && entry.header.order == Some(order)
+            {
+                return Err(OperationError::StaleState);
+            }
+            Ok(())
+        },
+    )
+    .await
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(in crate::workspace::stock) struct EntryIdentity {
@@ -875,4 +873,45 @@ async fn authenticate_projected(
         digest: hash.finalize().into(),
         multipart,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_chain_position_requires_the_exact_revision_and_head() {
+        let revision = Sequence::new(6).unwrap();
+        let head = Some(CheckpointDigest::from_bytes([0x61; 32]));
+        assert_eq!(require_chain_position(6, head, revision, head), Ok(()));
+        assert_eq!(
+            require_chain_position(5, head, revision, head),
+            Err(OperationError::RecoveryRequired)
+        );
+        for crossed in [None, Some(CheckpointDigest::from_bytes([0x62; 32]))] {
+            assert_eq!(
+                require_chain_position(6, head, revision, crossed),
+                Err(OperationError::RecoveryRequired)
+            );
+        }
+    }
+
+    #[test]
+    fn optional_history_digest_distinguishes_absence_and_requires_the_exact_width() {
+        let value = [0x63; 32];
+        let mut hash = Sha256::new();
+        hash_optional(&mut hash, None).unwrap();
+        hash_optional(&mut hash, Some(&value)).unwrap();
+        let mut expected = Sha256::new();
+        expected.update([0, 1]);
+        expected.update(value);
+        assert_eq!(hash.finalize(), expected.finalize());
+
+        for wrong in [&[0x63; 31][..], &[0x63; 33][..]] {
+            assert_eq!(
+                hash_optional(&mut Sha256::new(), Some(wrong)),
+                Err(OperationError::RecoveryRequired)
+            );
+        }
+    }
 }
