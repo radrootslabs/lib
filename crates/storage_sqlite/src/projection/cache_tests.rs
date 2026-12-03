@@ -1710,3 +1710,145 @@ async fn projection_cache_refuses_a_registration_delete_with_no_effect() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn projection_cache_readonly_distinguishes_owned_and_unregistered_snapshots() {
+    let temp = TempDir::new().unwrap();
+    let store = open(&temp).await;
+    let source = store.source_token().await.unwrap();
+    let created = now().unwrap();
+    let owned = snapshot(44, 1, created, 2);
+    let legacy_id = ProjectionId::parse("separate_legacy_cache").unwrap();
+    let legacy = ProjectionSnapshot::new(
+        legacy_id.clone(),
+        [45; 32],
+        generation(1),
+        created,
+        vec![3; 4],
+    )
+    .unwrap();
+    for value in [&owned, &legacy] {
+        store.put_projection_snapshot(value.clone()).await.unwrap();
+    }
+    let usage = store
+        .configure_projection_cache(id(), limits())
+        .await
+        .unwrap();
+    assert_eq!(usage.legacy_snapshots, 2);
+    let clock =
+        "SELECT owner_time_ms FROM radroots_runtime_projection_cache_budget WHERE singleton=1";
+    let before: i64 = sqlx::query_scalar(clock)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+
+    let paths = || Paths::from_directory(temp.path()).unwrap();
+    let reader = SqliteStorage::open(OpenOptions::new(paths(), OpenMode::ReadOnly))
+        .await
+        .unwrap();
+    assert_eq!(reader.source_token().await.unwrap(), source);
+    assert_eq!(
+        reader.projection_snapshot(id(), [44; 32]).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        reader
+            .projection_snapshot(legacy_id.clone(), [45; 32])
+            .await
+            .unwrap(),
+        Some(legacy.clone())
+    );
+    let after: i64 = sqlx::query_scalar(clock)
+        .fetch_one(reader.pool())
+        .await
+        .unwrap();
+    assert_eq!(after, before);
+    reader.close().await.unwrap();
+
+    let writer = SqliteStorage::open(OpenOptions::new(paths(), OpenMode::ReadWriteExisting))
+        .await
+        .unwrap();
+    assert_eq!(
+        writer.projection_snapshot(id(), [44; 32]).await.unwrap(),
+        Some(owned)
+    );
+    assert_eq!(
+        writer
+            .projection_snapshot(legacy_id, [45; 32])
+            .await
+            .unwrap(),
+        Some(legacy)
+    );
+    assert_eq!(
+        writer
+            .configure_projection_cache(id(), limits())
+            .await
+            .unwrap(),
+        usage
+    );
+    assert_eq!(writer.source_token().await.unwrap(), source);
+    writer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn projection_cache_caps_snapshot_work_in_active_and_retired_generations() {
+    for active in [Some(generation(1)), None] {
+        let temp = TempDir::new().unwrap();
+        let store = open(&temp).await;
+        let source = store.source_token().await.unwrap();
+        let created = now().unwrap();
+        for number in 1..=97 {
+            store
+                .put_projection_snapshot(snapshot(number, 1, 1, 1))
+                .await
+                .unwrap();
+        }
+        let fresh = snapshot(98, 1, created, 1);
+        let future = snapshot(99, 1, created + 3_600_000, 1);
+        store.put_projection_snapshot(fresh.clone()).await.unwrap();
+        store.put_projection_snapshot(future).await.unwrap();
+        if active.is_some() {
+            store.checkpoint(checkpoint(1, 0)).await.unwrap();
+        }
+        store
+            .configure_projection_cache(id(), limits())
+            .await
+            .unwrap();
+        if active.is_none() {
+            store
+                .retire_projection_generation(scope(source, None, 1))
+                .await
+                .unwrap();
+        }
+        let collect = || store.collect_projection_cache(scope(source, active, 1));
+        let first = collect().await.unwrap();
+        assert_eq!(first.removed_rows, 64);
+        assert_eq!(first.removed_value_bytes, 64);
+        assert_eq!(first.usage.legacy_snapshots, 35);
+        assert_eq!(first.usage.value_bytes, 35);
+        assert!(first.more);
+
+        let last = collect().await.unwrap();
+        assert!(!last.more);
+        let stored = store.projection_snapshot(id(), [98; 32]).await.unwrap();
+        if active.is_some() {
+            assert_eq!(last.removed_rows, 34);
+            assert_eq!(last.removed_value_bytes, 34);
+            assert_eq!(last.usage.legacy_snapshots, 1);
+            assert_eq!(last.usage.value_bytes, 1);
+            assert_eq!(stored, Some(fresh));
+        } else {
+            assert_eq!(last.removed_rows, 36);
+            assert_eq!(last.removed_value_bytes, 35);
+            assert_eq!(last.usage, ProjectionCacheUsage::default());
+            assert_eq!(stored, None);
+        }
+        assert_eq!(
+            store.projection_snapshot(id(), [99; 32]).await.unwrap(),
+            None
+        );
+        assert_eq!(store.source_token().await.unwrap(), source);
+        store.close().await.unwrap();
+    }
+}
