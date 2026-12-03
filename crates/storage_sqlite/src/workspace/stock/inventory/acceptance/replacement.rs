@@ -397,3 +397,7 @@ pub(super) async fn releases(
     }
     Ok(changes)
 }
+
+#[cfg(test)]
+#[path = "tests/replacement_draws.rs"]
+mod tests;
