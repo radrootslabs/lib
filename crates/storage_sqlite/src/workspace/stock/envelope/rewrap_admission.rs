@@ -38,6 +38,58 @@ fn encode(
     body.extend_from_slice(&expires.get().to_be_bytes());
     body
 }
+fn require_frame(catalog: i64, family: ledger::Family, body: &[u8]) -> Result<(), OperationError> {
+    if !schema::has_rewrap_tables(catalog)
+        || family != ledger::Family::RewrapAdmission
+        || body.len() != BYTES
+        || &body[..8] != MAGIC
+    {
+        return Err(OperationError::RecoveryRequired);
+    }
+    Ok(())
+}
+
+fn word(body: &[u8], start: usize) -> Result<[u8; 32], OperationError> {
+    body[start..start + 32]
+        .try_into()
+        .map_err(|_| OperationError::RecoveryRequired)
+}
+
+fn validate_scope(
+    h: &ledger::Header,
+    body: &[u8],
+    first: &ledger::Header,
+    consent: &super::super::consent::Retained,
+    at: UnixSeconds,
+    expires: UnixSeconds,
+) -> Result<(), OperationError> {
+    if first.transaction != TransactionId::from_bytes(word(body, 72)?)
+        || first.head != CheckpointDigest::from_bytes(word(body, 104)?)
+        || consent.frame.header.transaction != TransactionId::from_bytes(word(body, 168)?)
+        || consent.frame.header.head != CheckpointDigest::from_bytes(word(body, 200)?)
+        || h.actor.participant() != first.actor.participant()
+        || h.actor.grant_id() != Some(consent.subject)
+        || h.digest != first.digest
+        || h.related_operation != first.related_operation
+        || h.order != first.order
+        || h.revision <= first.revision
+        || h.revision <= consent.frame.header.revision
+        || consent.command.context().operation_id()
+            != first
+                .related_operation
+                .ok_or(OperationError::RecoveryRequired)?
+        || consent.command.digest() != h.digest
+        || at < consent.observed_at
+        || expires > consent.expires
+        || at >= expires
+        || expires.get() - at.get() > 30
+        || head(h, body) != h.head
+    {
+        return Err(OperationError::RecoveryRequired);
+    }
+    Ok(())
+}
+
 pub(super) async fn lookup(
     turn: &mut Turn<'_>,
     request: &StockRewrapRequest,
@@ -86,25 +138,14 @@ pub(super) async fn read_entry(
         .ok_or(OperationError::RecoveryRequired)?;
     let (authority, _, _, _) = super::super::read(connection, input, crypto).await?;
     let body = frame.body.as_slice();
-    if !schema::has_rewrap_tables(catalog)
-        || frame.header.family != ledger::Family::RewrapAdmission
-        || body.len() != BYTES
-        || &body[..8] != MAGIC
-    {
-        return Err(OperationError::RecoveryRequired);
-    }
-    let array = |start, end| -> Result<[u8; 32], OperationError> {
-        body[start..end]
-            .try_into()
-            .map_err(|_| OperationError::RecoveryRequired)
-    };
-    let id = OperationId::from_bytes(array(8, 40)?);
+    require_frame(catalog, frame.header.family, body)?;
+    let id = OperationId::from_bytes(word(body, 8)?);
     let original = Box::pin(codec::read_original_entry(
         connection,
         input,
         crypto,
         binding,
-        OperationId::from_bytes(array(40, 72)?),
+        OperationId::from_bytes(word(body, 40)?),
     ))
     .await?;
     let consent = Box::pin(super::super::consent::read(
@@ -112,7 +153,7 @@ pub(super) async fn read_entry(
         input,
         crypto,
         authority.input.grant_id(),
-        OperationId::from_bytes(array(136, 168)?),
+        OperationId::from_bytes(word(body, 136)?),
     ))
     .await?
     .ok_or(OperationError::RecoveryRequired)?;
@@ -130,30 +171,7 @@ pub(super) async fn read_entry(
     .map_err(|_| OperationError::RecoveryRequired)?;
     let h = &frame.header;
     let first = &original.frame.header;
-    if first.transaction != TransactionId::from_bytes(array(72, 104)?)
-        || first.head != CheckpointDigest::from_bytes(array(104, 136)?)
-        || consent.frame.header.transaction != TransactionId::from_bytes(array(168, 200)?)
-        || consent.frame.header.head != CheckpointDigest::from_bytes(array(200, 232)?)
-        || h.actor.participant() != first.actor.participant()
-        || h.actor.grant_id() != Some(consent.subject)
-        || h.digest != first.digest
-        || h.related_operation != first.related_operation
-        || h.order != first.order
-        || h.revision <= first.revision
-        || h.revision <= consent.frame.header.revision
-        || consent.command.context().operation_id()
-            != first
-                .related_operation
-                .ok_or(OperationError::RecoveryRequired)?
-        || consent.command.digest() != h.digest
-        || at < consent.observed_at
-        || expires > consent.expires
-        || at >= expires
-        || expires.get() - at.get() > 30
-        || head(h, body) != h.head
-    {
-        return Err(OperationError::RecoveryRequired);
-    }
+    validate_scope(h, body, first, &consent, at, expires)?;
     let source = original.source.receipt();
     let request = StockRewrapRequest::new(
         StockEnvelopeRequest::new(
@@ -497,3 +515,9 @@ pub(in crate::workspace) async fn reconcile(
     }
     checked
 }
+
+#[cfg(test)]
+#[path = "tests/rewrap_admission.rs"]
+mod tests;
+#[cfg(test)]
+pub(in crate::workspace::stock) use tests::verify_admission_scope_fixture;

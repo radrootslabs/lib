@@ -427,3 +427,6 @@ pub(in crate::workspace) async fn read(
     }
     Ok(retained.map(|value| value.source))
 }
+
+#[cfg(test)]
+pub(in crate::workspace::stock) use rewrap_admission::verify_admission_scope_fixture;

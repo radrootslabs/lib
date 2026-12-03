@@ -85,6 +85,24 @@ async fn capture_request(
     StockRewrapRequest::new(selected(r, original, new).await, new.id)
 }
 #[tokio::test]
+async fn retained_rewrap_admission_requires_exact_original_and_consent_relationships() {
+    let (r, original, _, outer) = setup(18).await;
+    let first = committed_envelope(capture(&r, &original, &outer, None).await.unwrap());
+    let admitted = additional(&r, &original, first).await.admission.unwrap();
+    let mut connection = database(&r).await;
+    crate::workspace::stock::envelope::verify_admission_scope_fixture(
+        &mut connection,
+        r.enrollment.input(),
+        &r.fixture.crypto(),
+        &r.binding,
+        admitted.transaction_id(),
+    )
+    .await;
+    connection.close().await.unwrap();
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn rewrapping_preserves_original_bytes_and_independent_transactions_across_reopen() {
     let (mut r, original, _, outer) = setup(18).await;
     let first = committed_envelope(capture(&r, &original, &outer, None).await.unwrap());
