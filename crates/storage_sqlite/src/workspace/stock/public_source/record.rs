@@ -54,30 +54,27 @@ impl<'de> Deserialize<'de> for Head {
             created_at: value.created_at,
             revision: value.revision,
         };
-        value.validate().map_err(serde::de::Error::custom)?;
+        value.validated_time().map_err(serde::de::Error::custom)?;
         Ok(value)
     }
 }
 impl Head {
-    fn validate(&self) -> Result<(), OperationError> {
+    fn validated_time(&self) -> Result<u64, OperationError> {
         if self.version != 1 || self.revision.get() == 0 {
             return Err(OperationError::RecoveryRequired);
         }
-        time(&self.created_at)?;
-        Ok(())
+        time(&self.created_at)
     }
 }
 pub(super) fn select(before: Option<&Head>, candidate: Head) -> Result<Head, OperationError> {
-    candidate.validate()?;
+    let new = candidate.validated_time()?;
     let Some(before) = before else {
         return Ok(candidate);
     };
-    before.validate()?;
+    let old = before.validated_time()?;
     if before.listing.coordinate() != candidate.listing.coordinate() {
         return Err(OperationError::RecoveryRequired);
     }
-    let old = time(&before.created_at)?;
-    let new = time(&candidate.created_at)?;
     if old > new
         || (old == new
             && before.listing.event_id().as_bytes() <= candidate.listing.event_id().as_bytes())
@@ -168,14 +165,11 @@ impl Header {
         {
             return Err(OperationError::RecoveryRequired);
         }
-        time(&manifest.created_at)?;
-        if let Some(before) = &self.before {
-            before.validate()?;
-            if before.revision >= self.revision
-                || before.listing.event_id() == manifest.listing.event_id()
-            {
-                return Err(OperationError::RecoveryRequired);
-            }
+        if let Some(before) = &self.before
+            && (before.revision >= self.revision
+                || before.listing.event_id() == manifest.listing.event_id())
+        {
+            return Err(OperationError::RecoveryRequired);
         }
         let candidate = Head {
             version: 1,
@@ -303,7 +297,6 @@ pub(super) async fn read_head(
         .open_stock_record(input, "public_head", &coordinate_id(coordinate), &protected)
         .await?;
     let head: Head = clear.expose_secret(|bytes| super::super::closed_record(bytes))?;
-    head.validate()?;
     let event: Vec<u8> = row
         .try_get(0)
         .map_err(|_| OperationError::RecoveryRequired)?;
@@ -330,6 +323,23 @@ fn hash_part(hash: &mut Sha256, part: u8, protected: &[u8]) {
     hash.update((protected.len() as u64).to_be_bytes());
     hash.update(protected);
 }
+async fn read_part(
+    connection: &mut SqliteConnection,
+    event: EnvelopeEventId,
+    part: u8,
+) -> Result<Vec<u8>, OperationError> {
+    sqlx::query_scalar(
+        "SELECT protected FROM stock_public_parts
+         WHERE event_id=? AND part=? AND length(protected) BETWEEN 1 AND 262144",
+    )
+    .bind(event.as_bytes().as_slice())
+    .bind(i64::from(part))
+    .fetch_optional(connection)
+    .await
+    .map_err(|_| OperationError::RecoveryRequired)?
+    .ok_or(OperationError::RecoveryRequired)
+}
+
 pub(super) async fn parts_witness(
     connection: &mut SqliteConnection,
     event: EnvelopeEventId,
@@ -343,10 +353,9 @@ pub(super) async fn parts_witness(
         return Err(OperationError::RecoveryRequired);
     }
     let mut hash = part_hash();
-    for part in 0..count {
-        let protected:Vec<u8>=sqlx::query_scalar("SELECT protected FROM stock_public_parts WHERE event_id=? AND part=? AND length(protected) BETWEEN 1 AND 262144")
-            .bind(event.as_bytes().as_slice()).bind(part).fetch_optional(&mut *connection).await.map_err(|_|OperationError::RecoveryRequired)?.ok_or(OperationError::RecoveryRequired)?;
-        hash_part(&mut hash, part as u8, &protected);
+    for part in 0..count as u8 {
+        let protected = read_part(connection, event, part).await?;
+        hash_part(&mut hash, part, &protected);
     }
     Ok((count as u8, hash.finalize().into()))
 }
@@ -360,8 +369,7 @@ pub(super) async fn read_parts(
     let mut raw = Zeroizing::new(Vec::with_capacity(header.manifest.bytes as usize));
     let mut hash = part_hash();
     for part in 0..header.manifest.parts {
-        let protected:Vec<u8>=sqlx::query_scalar("SELECT protected FROM stock_public_parts WHERE event_id=? AND part=? AND length(protected) BETWEEN 1 AND 262144")
-            .bind(event.as_bytes().as_slice()).bind(i64::from(part)).fetch_optional(&mut *connection).await.map_err(|_|OperationError::RecoveryRequired)?.ok_or(OperationError::RecoveryRequired)?;
+        let protected = read_part(connection, event, part).await?;
         hash_part(&mut hash, part, &protected);
         let clear = crypto
             .open_stock_record(input, "public_part", &part_id(event, part), &protected)
