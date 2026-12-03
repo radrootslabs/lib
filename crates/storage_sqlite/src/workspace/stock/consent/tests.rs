@@ -744,6 +744,14 @@ async fn failed_commit_keeps_the_original_anchor_and_fences_until_close_and_reop
             .await,
         Err(OperationError::RecoveryRequired)
     );
+    assert_eq!(
+        r.store.stock_authority(r.input.clone(), &r.proof).await,
+        Err(WorkspaceError::RecoveryRequired)
+    );
+    assert_eq!(
+        r.store.authenticate(r.input.clone(), &r.proof).await.err(),
+        Some(WorkspaceError::RecoveryRequired)
+    );
     r.store.close().await.unwrap();
     sqlx::raw_sql("DROP TRIGGER fault; DROP TABLE deferred_fault")
         .execute(&mut raw)
@@ -758,6 +766,13 @@ async fn failed_commit_keeps_the_original_anchor_and_fences_until_close_and_reop
     )
     .await
     .unwrap();
+    let reopened = store
+        .stock_authority(r.input.clone(), &r.proof)
+        .await
+        .unwrap();
+    assert_eq!(reopened.inventory_checkpoint(), Some(r.minimum));
+    let rebound = store.authenticate(r.input.clone(), &r.proof).await.unwrap();
+    assert_eq!(rebound.input(), r.binding.input());
     assert_eq!(
         store
             .stock_consent(
