@@ -168,3 +168,23 @@ fn acceptance_without_a_signer_stops_at_unbound_or_newly_aborted_history() {
         assert!(store.installed.lock().unwrap().is_empty());
     }
 }
+
+#[test]
+fn newly_observed_peer_does_not_advance_past_an_uncertain_installation() {
+    let (selection, initial) = fixture();
+    let (_, mut current, _) = installed_fixture();
+    let (_, mut captured, _) = installed_fixture();
+    let report = current.installation.take().unwrap().attempt;
+    captured.installation = None;
+    let store = Shared::new(RetainedStore {
+        views: Mutex::new(VecDeque::from([initial, current, captured])),
+        installation: Mutex::new(Some(AcceptanceInstallationOutcome::Unknown(report))),
+        installed: Mutex::new(vec![]),
+    });
+    let operation = selection.operation;
+    let error = run(selection, store.clone(), true).unwrap_err();
+    assert_eq!(error.code(), crate::Code::RecoveryRequired);
+    assert_eq!(error.context().operation_id(), Some(operation));
+    assert!(store.views.lock().unwrap().is_empty());
+    assert_eq!(*store.installed.lock().unwrap(), [operation]);
+}

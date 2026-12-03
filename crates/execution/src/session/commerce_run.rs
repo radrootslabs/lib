@@ -173,6 +173,22 @@ fn copy(proof: &AttachmentProof) -> Result<AttachmentProof, OperationError> {
         .with_secret(|bytes| AttachmentProof::from_protected_input(bytes))
         .map_err(Into::into)
 }
+
+async fn confirm_peer_installation(
+    store: &dyn AcceptanceStore,
+    selection: &AcceptanceSelection,
+    proof: &AttachmentProof,
+) -> Result<(), OperationError> {
+    match store.install(selection.clone(), proof).await? {
+        AcceptanceInstallationOutcome::Installed(value)
+            if same(value.attempt, selection) && value.attempt.transaction_id().is_some() =>
+        {
+            Ok(())
+        }
+        _ => Err(OperationError::RecoveryRequired),
+    }
+}
+
 impl CommandRuntime {
     pub(in crate::session) async fn run_acceptance(
         &self,
@@ -197,16 +213,9 @@ impl CommandRuntime {
             })
         {
             selection.minimum = snapshot.checkpoint();
-            match store
-                .install(selection.clone(), proof)
+            confirm_peer_installation(store.as_ref(), &selection, proof)
                 .await
-                .map_err(fail)?
-            {
-                AcceptanceInstallationOutcome::Installed(value)
-                    if same(value.attempt, &selection)
-                        && value.attempt.transaction_id().is_some() => {}
-                _ => return Err(fail(OperationError::RecoveryRequired)),
-            }
+                .map_err(fail)?;
             snapshot = store
                 .snapshot(selection.clone(), proof)
                 .await
@@ -454,16 +463,9 @@ impl CommandRuntime {
                     .any(|v| v.recipient == peer && v.evidence.is_some());
                 if peer_ready && captured.installation().is_none() {
                     selection.minimum = captured.checkpoint();
-                    match store
-                        .install(selection.clone(), proof)
+                    confirm_peer_installation(store.as_ref(), &selection, proof)
                         .await
-                        .map_err(fail)?
-                    {
-                        AcceptanceInstallationOutcome::Installed(value)
-                            if same(value.attempt, &selection)
-                                && value.attempt.transaction_id().is_some() => {}
-                        _ => return Err(fail(OperationError::RecoveryRequired)),
-                    }
+                        .map_err(fail)?;
                 }
             }
             self.deliver_acceptance(
