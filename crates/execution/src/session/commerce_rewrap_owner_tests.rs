@@ -103,30 +103,7 @@ fn source(selection: &AcceptanceSelection, recipient: PublicKey) -> StockEnvelop
 }
 
 fn original() -> (AcceptanceSelection, StockEnvelopeReceipt) {
-    let (selection, snapshot, peer) = installed_fixture();
-    let recipient = snapshot.recipients[peer].recipient;
-    let evidence = snapshot.recipients[peer].evidence.unwrap();
-    let attempt = CommitAttempt::new(
-        selection.binding.input().workspace_id(),
-        selection.operation,
-        selection.digest,
-        Some(TransactionId::from_bytes([24; 32])),
-    );
-    let envelope = StockEnvelopeReceipt::from_committed_store(
-        &source(&selection, recipient),
-        attempt,
-        evidence,
-        snapshot
-            .installation
-            .unwrap()
-            .attempt
-            .transaction_id()
-            .unwrap(),
-        EnvelopeEventId::from_bytes([25; 32]),
-        [26; 32],
-        selection.minimum,
-    )
-    .unwrap();
+    let (selection, _, _, envelope) = installed_delivery_fixture();
     (selection, envelope)
 }
 

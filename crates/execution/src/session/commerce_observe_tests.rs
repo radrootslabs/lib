@@ -220,6 +220,47 @@ fn installed_fixture() -> (AcceptanceSelection, Snapshot, usize) {
     (selection, snapshot, peer)
 }
 
+pub(super) fn installed_delivery_fixture() -> (
+    AcceptanceSelection,
+    CommerceSigningPlan,
+    StockEnvelopeRequest,
+    StockEnvelopeReceipt,
+) {
+    let (selection, snapshot, peer) = installed_fixture();
+    let recipient = snapshot.recipients[peer].recipient;
+    let evidence = snapshot.recipients[peer].evidence.unwrap();
+    let request = StockEnvelopeRequest::new(
+        selection.binding.clone(),
+        selection.minimum,
+        selection.operation,
+        selection.digest,
+        recipient,
+        None,
+    )
+    .unwrap();
+    let envelope = StockEnvelopeReceipt::from_committed_store(
+        &request,
+        CommitAttempt::new(
+            selection.binding.input().workspace_id(),
+            selection.operation,
+            selection.digest,
+            Some(TransactionId::from_bytes([24; 32])),
+        ),
+        evidence,
+        snapshot
+            .installation
+            .unwrap()
+            .attempt
+            .transaction_id()
+            .unwrap(),
+        EnvelopeEventId::from_bytes([25; 32]),
+        [26; 32],
+        selection.minimum,
+    )
+    .unwrap();
+    (selection, snapshot.plan.unwrap(), request, envelope)
+}
+
 #[test]
 fn retained_installation_requires_the_confirmed_original_and_peer_evidence() {
     let (selection, mut snapshot, peer) = installed_fixture();
