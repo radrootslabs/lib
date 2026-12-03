@@ -58,6 +58,15 @@ impl AcceptanceSnapshot for Snapshot {
 #[cfg(test)]
 fn binding(workspace: WorkspaceId, author: PublicKey) -> WorkspaceBinding {
     let authority = AuthorityRef::new(ExecutorId::from_bytes([2; 32]), Generation::new(1).unwrap());
+    binding_for_authority(workspace, author, authority)
+}
+
+#[cfg(test)]
+fn binding_for_authority(
+    workspace: WorkspaceId,
+    author: PublicKey,
+    authority: AuthorityRef,
+) -> WorkspaceBinding {
     let grant = GrantId::from_bytes([3; 32]);
     let input = AttachmentInput::new(
         workspace,

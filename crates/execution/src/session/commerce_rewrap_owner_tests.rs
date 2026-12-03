@@ -149,6 +149,63 @@ fn next_checkpoint(selection: &AcceptanceSelection, revision: u64) -> InventoryC
 }
 
 #[cfg(test)]
+fn report_for(
+    selected: &AcceptanceSelection,
+    original: StockEnvelopeReceipt,
+    recipient: PublicKey,
+    event: EnvelopeEventId,
+) -> StockEnvelopeReceipt {
+    let workspace = selected.binding.input().workspace_id();
+    let evidence = original.evidence();
+    let evidence = StockEvidenceReceipt::from_committed_store(
+        CommitAttempt::new(
+            workspace,
+            selected.operation,
+            selected.digest,
+            evidence.attempt().transaction_id(),
+        ),
+        evidence.signing_attempt_id(),
+        recipient,
+        *evidence.digest(),
+        evidence.observed_at_unix_ms(),
+    )
+    .unwrap();
+    StockEnvelopeReceipt::from_committed_store(
+        &source(selected, recipient),
+        CommitAttempt::new(
+            workspace,
+            selected.operation,
+            selected.digest,
+            original.attempt().transaction_id(),
+        ),
+        evidence,
+        original.installation_transaction_id(),
+        event,
+        *original.digest(),
+        selected.minimum,
+    )
+    .unwrap()
+}
+
+#[cfg(test)]
+fn alternate_authority(selection: &AcceptanceSelection) -> AcceptanceSelection {
+    let authority = AuthorityRef::new(
+        ExecutorId::from_bytes([72; 32]),
+        Generation::new(1).unwrap(),
+    );
+    let input = selection.binding.input();
+    let mut changed = selection.clone();
+    changed.binding = binding_for_authority(input.workspace_id(), input.participant(), authority);
+    changed.minimum = InventoryCheckpointRef::from_host_metadata(
+        authority,
+        selection.minimum.revision(),
+        selection.minimum.head(),
+    )
+    .unwrap();
+    changed
+}
+
+#[cfg(test)]
 #[test]
 fn rewrap_custody_retains_unknown_and_crossed_reports_until_original_reconciliation() {
     let (selection, original) = original();
@@ -382,34 +439,7 @@ fn obtained_envelope_confirmation_binds_original_coordinates_and_exact_carrier()
         context.require_envelope_receipt(&original, event, digest),
         Ok(())
     );
-    let make = |selected: &AcceptanceSelection, who| {
-        let original_attempt = original.attempt();
-        let attempt = CommitAttempt::new(
-            selected.binding.input().workspace_id(),
-            selected.operation,
-            selected.digest,
-            original_attempt.transaction_id(),
-        );
-        let evidence = original.evidence();
-        let evidence = StockEvidenceReceipt::from_committed_store(
-            attempt,
-            evidence.signing_attempt_id(),
-            who,
-            *evidence.digest(),
-            evidence.observed_at_unix_ms(),
-        )
-        .unwrap();
-        StockEnvelopeReceipt::from_committed_store(
-            &source(selected, who),
-            attempt,
-            evidence,
-            original.installation_transaction_id(),
-            event,
-            *digest,
-            selected.minimum,
-        )
-        .unwrap()
-    };
+    let make = |selected: &AcceptanceSelection, who| report_for(selected, original, who, event);
     for receipt in [
         make(
             &AcceptanceSelection {
@@ -436,6 +466,7 @@ fn obtained_envelope_confirmation_binds_original_coordinates_and_exact_carrier()
             recipient,
         ),
         make(&selection, selection.binding.input().participant()),
+        make(&alternate_authority(&selection), recipient),
     ] {
         assert_eq!(
             context.require_envelope_receipt(&receipt, event, digest),
@@ -469,4 +500,77 @@ fn obtained_envelope_confirmation_binds_original_coordinates_and_exact_carrier()
         rewrap.require_envelope_receipt(&original, event, digest),
         Err(OperationError::RecoveryRequired)
     );
+}
+
+#[cfg(test)]
+#[test]
+fn rewrap_custody_requires_matching_request_original_and_authority_before_releasing_the_lease() {
+    let (selection, original) = original();
+    let id = OperationId::from_bytes([27; 32]);
+    let recipient = original.recipient();
+    let alternate = alternate_authority(&selection);
+    let crossed_authority = report_for(&alternate, original, recipient, original.event_id());
+    let crossed_original = report_for(
+        &selection,
+        original,
+        recipient,
+        EnvelopeEventId::from_bytes([73; 32]),
+    );
+    for (source_selection, chosen, reported, reported_id, matches) in [
+        (&selection, original, original, id, true),
+        (
+            &selection,
+            original,
+            original,
+            OperationId::from_bytes([74; 32]),
+            false,
+        ),
+        (&selection, original, crossed_original, id, false),
+        (&alternate, crossed_authority, crossed_authority, id, false),
+    ] {
+        let reported = StockRewrapAdmission::from_store_report(
+            &StockRewrapRequest::new(source(source_selection, recipient), reported_id),
+            reported,
+            TransactionId::from_bytes([75; 32]),
+            UnixSeconds::new(150).unwrap(),
+            UnixSeconds::new(180).unwrap(),
+            next_checkpoint(source_selection, 2),
+        )
+        .unwrap();
+        let owner = Owner::default();
+        let store = Shared::new(RewrapStore {
+            reply: Mutex::new(Some(StockRewrapOutcome::Claimed(Box::new(reported)))),
+            ..RewrapStore::default()
+        });
+        let lease = Shared::new(());
+        let weak = Shared::downgrade(&lease);
+        let pending = owner.retain_rewrap_admission(
+            DeliveryContext {
+                selection: selection.clone(),
+                recipient,
+                store: store.clone(),
+                proof: AttachmentProof::from_protected_input(&[23; 32]).unwrap(),
+                _lease: lease,
+                rewrap: None,
+            },
+            chosen,
+            id,
+        );
+        let received = block_on(owner.prepare_rewrap(&pending));
+        drop(pending);
+        if matches {
+            assert!(
+                matches!(received.unwrap(), StockRewrapOutcome::Claimed(value) if *value == reported)
+            );
+            assert_eq!(owner.ensure_ready(), Ok(()));
+            assert!(weak.upgrade().is_none());
+        } else {
+            assert_eq!(received.unwrap_err().code(), crate::Code::RecoveryRequired);
+            assert_eq!(owner.ensure_ready(), Err(OperationError::RecoveryRequired));
+            assert!(weak.upgrade().is_some());
+            block_on(owner.drain()).unwrap();
+            assert_eq!(*store.repaired.lock().unwrap(), [id]);
+            assert!(weak.upgrade().is_none());
+        }
+    }
 }
