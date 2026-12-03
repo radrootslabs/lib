@@ -14,6 +14,7 @@ use radroots_transport::{
 #[cfg(test)]
 pub(in crate::session::commerce::run) struct FixedRoute {
     pub online: bool,
+    pub now: Option<UnixSeconds>,
     pub recipient: PublicKey,
     pub allowed: TargetSet,
 }
@@ -24,7 +25,7 @@ impl CommandIo for FixedRoute {
         self.online
     }
     fn now(&self) -> Result<UnixSeconds, OperationError> {
-        panic!("this test path cannot consult the clock")
+        Ok(self.now.expect("this test path cannot consult the clock"))
     }
     fn seal_time(&self, _: UnixSeconds) -> Result<UnixSeconds, OperationError> {
         panic!("this test path cannot seal a new record")

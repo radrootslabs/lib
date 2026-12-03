@@ -30,6 +30,7 @@ fn original_stock_delivery_plan_keeps_criterion_and_excludes_accepted_or_exhaust
     .unwrap();
     let runtime = CommandRuntime::new(Shared::new(FixedRoute {
         online: true,
+        now: None,
         recipient: source.recipient(),
         allowed: targets.clone(),
     }));
@@ -117,6 +118,7 @@ fn original_stock_delivery_plan_keeps_criterion_and_excludes_accepted_or_exhaust
 
     let narrowed = CommandRuntime::new(Shared::new(FixedRoute {
         online: true,
+        now: None,
         recipient: source.recipient(),
         allowed: TargetSet::new(targets.targets()[1..].to_vec()).unwrap(),
     }));
