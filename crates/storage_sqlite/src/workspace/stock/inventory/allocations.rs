@@ -23,17 +23,9 @@ impl InstalledAllocation {
         if catalog >= 20 {
             return super::changes::current(connection, input, crypto, self, before_revision).await;
         }
-        let prior = super::deficit::prior_quantity(
-            connection,
-            input,
-            crypto,
-            self.acceptance,
-            self.installation,
-            self.allocation.line_id(),
-            self.allocation.pool_id(),
-            before_revision,
-        )
-        .await?;
+        let prior =
+            super::deficit::prior_quantity(connection, input, crypto, self, before_revision)
+                .await?;
         let backed = self
             .allocation
             .ticks()

@@ -1,6 +1,7 @@
 //! Catalog19 owner-private losses against retained, installed original allocations.
 //! The SQL index is only a projection. Full protected ancestry authenticates its
 //! complete contents and is reread under the same final transaction fence.
+use super::allocations::InstalledAllocation;
 use super::*;
 use radroots_domain::{
     AgreementLineId, PublicKey,
@@ -140,27 +141,20 @@ pub(super) fn quantity(losses: &[Loss]) -> Result<StockTicks, OperationError> {
 
 /// Index rows contain only identities. Actual prior quantities remain inside
 /// bounded protected operation bodies; no plaintext numeric sum is authoritative.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "exact original allocation and revision boundary"
-)]
 pub(super) async fn prior_quantity(
     connection: &mut SqliteConnection,
     input: &AttachmentInput,
     crypto: &WorkspaceCrypto,
-    acceptance: OperationId,
-    installation: OperationId,
-    line: AgreementLineId,
-    pool: PoolId,
+    original: &InstalledAllocation,
     before_revision: u64,
 ) -> Result<StockTicks, OperationError> {
     let mut quantity = StockTicks::ZERO;
     let mut cursor = 0_u64;
     loop {
         let row = sqlx::query("SELECT o.revision,CASE WHEN length(o.operation_id)=32 THEN o.operation_id END FROM stock_deficits d JOIN stock_operations o ON o.actor=d.actor AND o.operation_id=d.operation_id WHERE d.actor=? AND d.acceptance_id=? AND d.installation_id=? AND d.line_id=? AND d.pool_id=? AND o.revision>? AND o.revision<? ORDER BY o.revision LIMIT 1")
-            .bind(input.participant().as_bytes().as_slice()).bind(acceptance.as_bytes().as_slice())
-            .bind(installation.as_bytes().as_slice()).bind(line.as_bytes().as_slice())
-            .bind(pool.as_bytes().as_slice()).bind(cursor as i64).bind(before_revision as i64)
+            .bind(input.participant().as_bytes().as_slice()).bind(original.acceptance.as_bytes().as_slice())
+            .bind(original.installation.as_bytes().as_slice()).bind(original.allocation.line_id().as_bytes().as_slice())
+            .bind(original.allocation.pool_id().as_bytes().as_slice()).bind(cursor as i64).bind(before_revision as i64)
             .fetch_optional(&mut *connection).await.map_err(|_| OperationError::RecoveryRequired)?;
         let Some(row) = row else {
             return Ok(quantity);
@@ -184,30 +178,48 @@ pub(super) async fn prior_quantity(
         let frame = super::super::ledger::read(connection, input, crypto, operation)
             .await?
             .ok_or(OperationError::RecoveryRequired)?;
-        let (request, data) = super::codec::decode_operation(&frame.body, 19)?;
-        if frame.header.family != super::super::ledger::Family::Inventory
-            || frame.header.actor.participant() != input.participant()
-            || frame.header.revision.get() != cursor
-            || frame.header.operation != operation
-            || request.command().context().operation_id() != operation
-            || request.command().digest() != frame.header.digest
-            || data.revision != frame.header.revision
-            || data.head != frame.header.head
-            || data.pool.id() != pool
-        {
-            return Err(OperationError::RecoveryRequired);
-        }
-        let mut matching = data.losses.iter().filter(|loss| {
-            loss.acceptance == acceptance && loss.installation == installation && loss.line == line
-        });
-        let loss = matching.next().ok_or(OperationError::RecoveryRequired)?;
-        if matching.next().is_some() {
+        let loss = retained_loss(&frame, original, 19)?;
+        if frame.header.revision.get() != cursor {
             return Err(OperationError::RecoveryRequired);
         }
         quantity = quantity
             .checked_add(loss.quantity()?)
             .map_err(|_| OperationError::RecoveryRequired)?;
     }
+}
+
+/// Decode the same loss body for both retained catalog 19 and current replay.
+/// The caller has already authenticated the selected ledger and row revision.
+pub(super) fn retained_loss(
+    frame: &super::super::ledger::Retained,
+    original: &InstalledAllocation,
+    catalog: i64,
+) -> Result<Loss, OperationError> {
+    let (request, data) = super::codec::decode_operation(&frame.body, catalog)?;
+    let header = &frame.header;
+    if header.family != super::super::ledger::Family::Inventory
+        || request.command().context().operation_id() != header.operation
+        || request.command().digest() != header.digest
+        || data.revision != header.revision
+        || data.head != header.head
+        || data.pool.id() != original.allocation.pool_id()
+    {
+        return Err(OperationError::RecoveryRequired);
+    }
+    select_loss(data.losses, original)
+}
+
+fn select_loss(losses: Vec<Loss>, original: &InstalledAllocation) -> Result<Loss, OperationError> {
+    let mut matching = losses.into_iter().filter(|loss| {
+        loss.acceptance == original.acceptance
+            && loss.installation == original.installation
+            && loss.line == original.allocation.line_id()
+    });
+    let loss = matching.next().ok_or(OperationError::RecoveryRequired)?;
+    if matching.next().is_some() {
+        return Err(OperationError::RecoveryRequired);
+    }
+    Ok(loss)
 }
 
 fn projection_hash() -> Sha256 {
@@ -317,6 +329,42 @@ mod tests {
                 Err(OperationError::RecoveryRequired)
             ));
         }
+    }
+
+    #[test]
+    fn retained_loss_selection_requires_one_exact_original_allocation() {
+        use radroots_domain::stock::StockAllocation;
+
+        let one = StockTicks::new(1).unwrap();
+        let matching = loss(1, one, one);
+        let original = InstalledAllocation {
+            acceptance: matching.acceptance,
+            installation: matching.installation,
+            allocation: StockAllocation::new(matching.line, PoolId::from_bytes([43; 32]), one)
+                .unwrap(),
+        };
+        let crossed = vec![
+            loss(2, one, one),
+            Loss {
+                installation: OperationId::from_bytes([44; 32]),
+                ..matching.clone()
+            },
+            Loss {
+                line: AgreementLineId::from_bytes([45; 32]),
+                ..matching.clone()
+            },
+        ];
+        assert!(matches!(
+            select_loss(crossed.clone(), &original),
+            Err(OperationError::RecoveryRequired)
+        ));
+        let mut mixed = crossed;
+        mixed.push(matching.clone());
+        assert!(select_loss(mixed, &original).unwrap() == matching);
+        assert!(matches!(
+            select_loss(vec![matching.clone(), matching], &original),
+            Err(OperationError::RecoveryRequired)
+        ));
     }
 
     #[test]

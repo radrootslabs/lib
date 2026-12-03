@@ -157,28 +157,12 @@ pub(super) async fn current(
         let frame = super::super::ledger::read(connection, input, crypto, operation)
             .await?
             .ok_or(OperationError::RecoveryRequired)?;
-        if frame.header.revision.get() != cursor
-            || frame.header.actor.participant() != input.participant()
-        {
+        if frame.header.revision.get() != cursor {
             return Err(OperationError::RecoveryRequired);
         }
         if kind == 0 {
-            let (request, data) = decode_operation(&frame.body, 20)?;
-            if frame.header.family != super::super::ledger::Family::Inventory
-                || request.command().digest() != frame.header.digest
-                || data.revision != frame.header.revision
-                || data.head != frame.header.head
-                || data.pool.id() != original.allocation.pool_id()
-            {
-                return Err(OperationError::RecoveryRequired);
-            }
-            let mut matches = data.losses.iter().filter(|loss| {
-                loss.acceptance == original.acceptance
-                    && loss.installation == original.installation
-                    && loss.line == original.allocation.line_id()
-            });
-            let change = matches.next().ok_or(OperationError::RecoveryRequired)?;
-            if matches.next().is_some() || change.before != state {
+            let change = super::deficit::retained_loss(&frame, original, 20)?;
+            if change.before != state {
                 return Err(OperationError::RecoveryRequired);
             }
             change.quantity()?;
