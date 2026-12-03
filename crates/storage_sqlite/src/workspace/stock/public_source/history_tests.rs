@@ -774,3 +774,48 @@ async fn private_source_ancestry_confirmation_requires_all_original_rows_and_fie
     raw.close().await.unwrap();
     r.store.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn retained_source_counts_require_exact_revisions_head_and_material() {
+    use crate::workspace::stock;
+
+    let r = Rig::new().await;
+    base(&r).await;
+    let mut raw = database(&r).await;
+    let crypto = r.fixture.crypto();
+    let (authority, _, _, _) = stock::read(&mut raw, r.enrollment.input(), &crypto)
+        .await
+        .unwrap();
+    let checkpoint = authority.sources.unwrap();
+    assert_eq!(checkpoint.revision.get(), 3);
+    stock::check_source_counts(&mut raw, checkpoint)
+        .await
+        .unwrap();
+
+    for statement in [
+        "UPDATE stock_source_evidence SET revision=4 WHERE revision=3",
+        "UPDATE stock_source_evidence SET chain_head=zeroblob(32) WHERE revision=3",
+        "DELETE FROM stock_source_records
+         WHERE record_id=(SELECT record_id FROM stock_source_evidence WHERE revision=1)",
+        "DELETE FROM stock_source_parts WHERE role=2 AND part=0
+         AND envelope_id=(SELECT envelope_id FROM stock_source_evidence WHERE revision=3)",
+    ] {
+        let mut tx = raw.begin().await.unwrap();
+        let changed = sqlx::query(statement).execute(&mut *tx).await.unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        assert_eq!(
+            stock::check_source_counts(&mut tx, checkpoint).await,
+            Err(WorkspaceError::RecoveryRequired)
+        );
+        tx.rollback().await.unwrap();
+        stock::check_source_counts(&mut raw, checkpoint)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        history(&r).await.analysis().readiness(),
+        CausalReadiness::Complete
+    );
+    raw.close().await.unwrap();
+    r.store.close().await.unwrap();
+}
