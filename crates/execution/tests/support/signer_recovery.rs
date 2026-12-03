@@ -73,6 +73,17 @@ fn recovery_refuses_unobserved_unsupported_changed_identity_and_changed_capabili
         ExactRecoveryKind::Indeterminate(ProviderError::IdentityChanged)
     ));
     assert!(session.identity_changed());
+    let probes = control.calls.load(Ordering::SeqCst);
+    *control.current.lock().unwrap() = supported(false);
+    let next = request(false, 1);
+    let original = next.binding();
+    let refused = block_on(session.recover_exact(next));
+    assert_eq!(refused.binding(), original);
+    assert!(matches!(
+        refused.kind(),
+        ExactRecoveryKind::Indeterminate(ProviderError::IdentityChanged)
+    ));
+    assert_eq!(control.calls.load(Ordering::SeqCst), probes);
     assert_eq!(control.recovery_calls.load(Ordering::SeqCst), 1);
     assert_eq!(control.sign_calls.load(Ordering::SeqCst), 0);
     assert_eq!(control.crypto_calls.load(Ordering::SeqCst), 0);

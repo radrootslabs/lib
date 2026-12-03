@@ -577,6 +577,14 @@ fn exact_issuance_requires_successful_observation_actual_support_and_the_frozen_
         OutcomeKind::Unknown(_)
     ));
     assert_eq!(control.sign_calls.load(Ordering::SeqCst), 1);
+    // The frozen key can remain available after exact issuance disappears.
+    // The cached observation cannot authorize a new callback.
+    *control.current.lock().unwrap() = state(false, false);
+    assert!(matches!(
+        block_on(session.sign_exact(exact_intent(false, 2))).kind(),
+        OutcomeKind::NotDispatched(ProviderError::CapabilityUnavailable)
+    ));
+    assert_eq!(control.sign_calls.load(Ordering::SeqCst), 1);
     *control.current.lock().unwrap() =
         state(true, false).with_exact_issuance(Some(ReplayCapability::NonReplayable));
     assert_eq!(
@@ -587,6 +595,15 @@ fn exact_issuance_requires_successful_observation_actual_support_and_the_frozen_
         block_on(session.sign_exact(exact_intent(false, 1))).kind(),
         OutcomeKind::NotDispatched(ProviderError::IdentityChanged)
     ));
+    assert_eq!(control.sign_calls.load(Ordering::SeqCst), 1);
+    let probes = control.calls.load(Ordering::SeqCst);
+    *control.current.lock().unwrap() =
+        state(false, false).with_exact_issuance(Some(ReplayCapability::NonReplayable));
+    assert!(matches!(
+        block_on(session.sign_exact(exact_intent(false, 2))).kind(),
+        OutcomeKind::NotDispatched(ProviderError::IdentityChanged)
+    ));
+    assert_eq!(control.calls.load(Ordering::SeqCst), probes);
     assert_eq!(control.sign_calls.load(Ordering::SeqCst), 1);
     block_on(session.close()).unwrap();
 
