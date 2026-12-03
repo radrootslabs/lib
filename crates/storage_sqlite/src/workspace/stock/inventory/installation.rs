@@ -207,6 +207,25 @@ struct Body {
     effects: Vec<Effect>,
     work: [Work; 2],
 }
+impl Body {
+    fn validate_shape(&self) -> Result<(), OperationError> {
+        if !matches!(self.version, 1 | 2)
+            || (self.version == 1
+                && (self.commit_sequence.is_some()
+                    || self.changes.is_some()
+                    || self.effects.iter().any(|effect| effect.released.is_some())))
+            || (self.version == 2 && (self.commit_sequence.is_none() || self.changes.is_none()))
+            || self.effects.len() > 64
+            || self
+                .effects
+                .windows(2)
+                .any(|p| p[0].before.id() >= p[1].before.id())
+        {
+            return Err(OperationError::RecoveryRequired);
+        }
+        Ok(())
+    }
+}
 pub(super) fn read_changes(
     frame: &ledger::Retained,
 ) -> Result<Vec<super::changes::Release>, OperationError> {

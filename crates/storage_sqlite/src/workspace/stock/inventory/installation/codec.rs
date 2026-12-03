@@ -106,19 +106,8 @@ async fn read_frame(
     }
     let body: Body = super::super::super::closed_record(&frame.body)
         .map_err(|_| OperationError::RecoveryRequired)?;
-    if !matches!(body.version, 1 | 2)
-        || (body.version == 1
-            && (body.commit_sequence.is_some()
-                || body.changes.is_some()
-                || body.effects.iter().any(|effect| effect.released.is_some())))
-        || (body.version == 2 && (body.commit_sequence.is_none() || body.changes.is_none()))
-        || body.effects.len() > 64
-        || body
-            .effects
-            .windows(2)
-            .any(|p| p[0].before.id() >= p[1].before.id())
-        || head(&frame.header, &frame.body) != frame.header.head
-    {
+    body.validate_shape()?;
+    if head(&frame.header, &frame.body) != frame.header.head {
         return Err(OperationError::RecoveryRequired);
     }
     let plan = Box::pin(signing_plan::read_entry(

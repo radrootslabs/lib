@@ -6,8 +6,7 @@ use radroots_domain::{
     stock::{PhysicalBalances, PoolBalances, PoolUnit},
 };
 
-#[test]
-fn initial_installation_wire_rejects_null_extensions_and_keeps_its_exact_shape() {
+fn initial_body() -> Body {
     let before = PoolSnapshot::new(
         PoolId::from_bytes([1; 32]),
         PoolUnit::new(MeasurementUnit::Each, 0).unwrap(),
@@ -27,7 +26,7 @@ fn initial_installation_wire_rejects_null_extensions_and_keeps_its_exact_shape()
         seal: [4; 32],
         evidence: None,
     };
-    let body = Body {
+    Body {
         version: 1,
         commit_sequence: None,
         changes: None,
@@ -49,7 +48,12 @@ fn initial_installation_wire_rejects_null_extensions_and_keeps_its_exact_shape()
             movement: [10; 32],
         }],
         work: [work; 2],
-    };
+    }
+}
+
+#[test]
+fn initial_installation_wire_rejects_null_extensions_and_keeps_its_exact_shape() {
+    let body = initial_body();
     let bytes = serde_json::to_vec(&body).unwrap();
     let retained: Body = crate::workspace::stock::closed_record(&bytes).unwrap();
     assert_eq!(serde_json::to_vec(&retained).unwrap(), bytes);
@@ -80,6 +84,74 @@ fn initial_installation_wire_rejects_null_extensions_and_keeps_its_exact_shape()
     let bytes = serde_json::to_vec(&replacement).unwrap();
     let retained: Body = crate::workspace::stock::closed_record(&bytes).unwrap();
     assert_eq!(serde_json::to_vec(&retained).unwrap(), bytes);
+}
+
+#[test]
+fn retained_installation_shapes_enforce_version_extensions_and_ordered_effects() {
+    let mut initial = initial_body();
+    initial.validate_shape().unwrap();
+    let mut replacement = Body {
+        version: 2,
+        commit_sequence: Some(Sequence::new(2).unwrap()),
+        changes: Some(Vec::new()),
+        ..initial_body()
+    };
+    replacement.validate_shape().unwrap();
+
+    type ShapeChange = fn(&mut Body);
+    let cases: &[(&str, ShapeChange)] = &[
+        ("unsupported version", |body| body.version = 3),
+        ("initial has replacement sequence", |body| {
+            body.commit_sequence = Some(Sequence::new(2).unwrap())
+        }),
+        ("initial has replacement changes", |body| {
+            body.changes = Some(Vec::new())
+        }),
+        ("initial has replacement release", |body| {
+            body.effects[0].released = Some(StockTicks::ZERO)
+        }),
+        ("installation repeats a pool", |body| {
+            body.effects.push(body.effects[0])
+        }),
+    ];
+    for (label, change) in cases {
+        let mut body = initial_body();
+        change(&mut body);
+        assert!(
+            matches!(body.validate_shape(), Err(OperationError::RecoveryRequired)),
+            "{label}"
+        );
+    }
+    let sequence = replacement.commit_sequence.take();
+    assert!(matches!(
+        replacement.validate_shape(),
+        Err(OperationError::RecoveryRequired)
+    ));
+    replacement.commit_sequence = sequence;
+    replacement.changes = None;
+    assert!(matches!(
+        replacement.validate_shape(),
+        Err(OperationError::RecoveryRequired)
+    ));
+
+    let first = initial.effects[0];
+    let second_before = PoolSnapshot::new(
+        PoolId::from_bytes([2; 32]),
+        first.before.unit(),
+        first.before.balances(),
+        first.before.version(),
+    );
+    initial.effects.push(Effect {
+        before: second_before,
+        after: after(second_before, first.quantity, StockTicks::ZERO).unwrap(),
+        ..first
+    });
+    initial.validate_shape().unwrap();
+    initial.effects.swap(0, 1);
+    assert!(matches!(
+        initial.validate_shape(),
+        Err(OperationError::RecoveryRequired)
+    ));
 }
 
 #[test]
