@@ -112,3 +112,7 @@ pub(super) fn head(header: &ledger::Header, body: &[u8]) -> CheckpointDigest {
     hash.update(Sha256::digest(body));
     CheckpointDigest::from_bytes(hash.finalize().into())
 }
+
+#[cfg(test)]
+#[path = "tests/wire.rs"]
+mod tests;
