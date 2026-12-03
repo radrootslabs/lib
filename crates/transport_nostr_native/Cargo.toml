@@ -13,6 +13,10 @@ readme = "README.md"
 documentation = "https://docs.rs/radroots_transport_nostr_native"
 keywords = ["radroots", "nostr", "transport", "websocket"]
 categories = ["asynchronous", "network-programming"]
+include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE-APACHE", "LICENSE-MIT"]
+
+[package.metadata.docs.rs]
+features = []
 
 [dependencies]
 radroots_transport = { workspace = true, features = ["std"] }
