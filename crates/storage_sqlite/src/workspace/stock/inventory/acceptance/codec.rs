@@ -201,25 +201,47 @@ pub(in crate::workspace::stock) async fn raw_preparation(
     actor: &[u8; 32],
     operation: &[u8; 32],
 ) -> Result<[u8; 32], OperationError> {
-    let row = sqlx::query("SELECT order_id,revision,CASE WHEN length(protected) BETWEEN 1 AND 262144 THEN protected END FROM stock_orders WHERE actor=? AND operation_id=?")
-        .bind(actor.as_slice()).bind(operation.as_slice()).fetch_optional(connection).await
-        .map_err(|_| OperationError::RecoveryRequired)?.ok_or(OperationError::RecoveryRequired)?;
-    let order: [u8; 32] = row
-        .try_get::<Vec<u8>, _>(0)
-        .map_err(|_| OperationError::RecoveryRequired)?
-        .try_into()
-        .map_err(|_| OperationError::RecoveryRequired)?;
-    let revision: i64 = row
-        .try_get(1)
-        .map_err(|_| OperationError::RecoveryRequired)?;
-    if revision != 1 {
-        return Err(OperationError::RecoveryRequired);
-    }
-    let protected: Vec<u8> = row
-        .try_get::<Option<Vec<u8>>, _>(2)
+    let (order, protected) =
+        read_preparation_projection(connection, PreparationKey::Operation { actor, operation })
+            .await?;
+    Ok(preparation_digest(actor, operation, &order, &protected))
+}
+
+enum PreparationKey<'a> {
+    Operation {
+        actor: &'a [u8; 32],
+        operation: &'a [u8; 32],
+    },
+    Order(&'a OrderId),
+}
+
+async fn read_preparation_projection(
+    connection: &mut SqliteConnection,
+    key: PreparationKey<'_>,
+) -> Result<([u8; 32], Vec<u8>), OperationError> {
+    let query = match key {
+        PreparationKey::Operation { actor, operation } => sqlx::query_as(
+            "SELECT order_id, protected FROM stock_orders
+             WHERE actor=? AND operation_id=? AND revision=1
+               AND length(protected) BETWEEN 1 AND 262144",
+        )
+        .bind(actor.as_slice())
+        .bind(operation.as_slice()),
+        PreparationKey::Order(order) => sqlx::query_as(
+            "SELECT order_id, protected FROM stock_orders
+             WHERE order_id=? AND revision=1 AND length(protected) BETWEEN 1 AND 262144",
+        )
+        .bind(order.as_bytes().as_slice()),
+    };
+    let (order, protected): (Vec<u8>, Vec<u8>) = query
+        .fetch_optional(connection)
+        .await
         .map_err(|_| OperationError::RecoveryRequired)?
         .ok_or(OperationError::RecoveryRequired)?;
-    Ok(preparation_digest(actor, operation, &order, &protected))
+    let order = order
+        .try_into()
+        .map_err(|_| OperationError::RecoveryRequired)?;
+    Ok((order, protected))
 }
 pub(super) fn receipt(
     input: &AttachmentInput,
@@ -359,6 +381,56 @@ fn validate_retained_metadata(
     Ok(())
 }
 
+fn validate_initial_history(
+    body: &Body<'_>,
+    command: &CapturedStockCommitment,
+    terms: &radroots_domain::Terms,
+) -> Result<(), OperationError> {
+    if body.replacement.is_some() || command.proposal().is_some() {
+        return Err(OperationError::RecoveryRequired);
+    }
+    let original = radroots_protocol::commerce::decode(
+        body.original_request
+            .ok_or(OperationError::RecoveryRequired)?
+            .get()
+            .as_bytes(),
+    )
+    .map_err(|_| OperationError::RecoveryRequired)?;
+    let radroots_domain::CommercePayload::Request(original_request) = original.content().payload()
+    else {
+        return Err(OperationError::RecoveryRequired);
+    };
+    if original.record_id() != command.authorization()
+        || original_request.terms() != terms
+        || original.content().header().order_id()
+            != command.context().expected().map(|value| value.order_id())
+        || original.content().header().author() != terms.buyer()
+        || original.content().header().created_at() > body.observed_at
+        || body.expires > original_request.expires_at()
+        || original_request.quote().is_some() != body.original_quote.is_some()
+    {
+        return Err(OperationError::RecoveryRequired);
+    }
+    if let Some(raw) = body.original_quote {
+        let quoted = radroots_protocol::commerce::decode(raw.get().as_bytes())
+            .map_err(|_| OperationError::RecoveryRequired)?;
+        let radroots_domain::CommercePayload::Quote(quote) = quoted.content().payload() else {
+            return Err(OperationError::RecoveryRequired);
+        };
+        if Some(quoted.record_id()) != original_request.quote()
+            || quote.terms() != terms
+            || body.expires > quote.expires_at()
+            || quoted.content().header().thread_id() != original.content().header().thread_id()
+            || quoted.content().header().buyer() != terms.buyer()
+            || quoted.content().header().seller() != terms.seller()
+            || quoted.content().header().created_at() > body.observed_at
+        {
+            return Err(OperationError::RecoveryRequired);
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::workspace::stock) async fn read(
     connection: &mut SqliteConnection,
     input: &AttachmentInput,
@@ -380,49 +452,7 @@ pub(in crate::workspace::stock) async fn read(
     let encoded = radroots_protocol::terms::EncodedTerms::capture(&terms)
         .map_err(|_| OperationError::RecoveryRequired)?;
     if body.version == 1 {
-        if body.replacement.is_some() || command.proposal().is_some() {
-            return Err(OperationError::RecoveryRequired);
-        }
-        let original = radroots_protocol::commerce::decode(
-            body.original_request
-                .ok_or(OperationError::RecoveryRequired)?
-                .get()
-                .as_bytes(),
-        )
-        .map_err(|_| OperationError::RecoveryRequired)?;
-        let radroots_domain::CommercePayload::Request(original_request) =
-            original.content().payload()
-        else {
-            return Err(OperationError::RecoveryRequired);
-        };
-        if original.record_id() != command.authorization()
-            || original_request.terms() != &terms
-            || original.content().header().order_id()
-                != command.context().expected().map(|value| value.order_id())
-            || original.content().header().author() != terms.buyer()
-            || original.content().header().created_at() > body.observed_at
-            || body.expires > original_request.expires_at()
-            || original_request.quote().is_some() != body.original_quote.is_some()
-        {
-            return Err(OperationError::RecoveryRequired);
-        }
-        if let Some(raw) = body.original_quote {
-            let quoted = radroots_protocol::commerce::decode(raw.get().as_bytes())
-                .map_err(|_| OperationError::RecoveryRequired)?;
-            let radroots_domain::CommercePayload::Quote(quote) = quoted.content().payload() else {
-                return Err(OperationError::RecoveryRequired);
-            };
-            if Some(quoted.record_id()) != original_request.quote()
-                || quote.terms() != &terms
-                || body.expires > quote.expires_at()
-                || quoted.content().header().thread_id() != original.content().header().thread_id()
-                || quoted.content().header().buyer() != terms.buyer()
-                || quoted.content().header().seller() != terms.seller()
-                || quoted.content().header().created_at() > body.observed_at
-            {
-                return Err(OperationError::RecoveryRequired);
-            }
-        }
+        validate_initial_history(&body, &command, &terms)?;
     } else {
         replacement::validate(&body, &command)?;
     }
@@ -452,26 +482,18 @@ pub(in crate::workspace::stock) async fn read(
         return Err(OperationError::RecoveryRequired);
     }
     let actor = header.actor.participant();
-    let query = if operation_keyed {
-        sqlx::query("SELECT revision,protected FROM stock_orders WHERE actor=? AND operation_id=? AND order_id=? AND length(protected) BETWEEN 1 AND 262144")
-            .bind(actor.as_bytes().as_slice())
-            .bind(header.operation.as_bytes().as_slice())
-            .bind(expected_fence.order.as_bytes().as_slice())
+    let key = if operation_keyed {
+        PreparationKey::Operation {
+            actor: actor.as_bytes(),
+            operation: header.operation.as_bytes(),
+        }
     } else {
-        sqlx::query("SELECT revision,protected FROM stock_orders WHERE order_id=? AND length(protected) BETWEEN 1 AND 262144")
-            .bind(expected_fence.order.as_bytes().as_slice())
+        PreparationKey::Order(&expected_fence.order)
     };
-    let row = query
-        .fetch_optional(&mut *connection)
-        .await
-        .map_err(|_| OperationError::RecoveryRequired)?
-        .ok_or(OperationError::RecoveryRequired)?;
-    let revision: i64 = row
-        .try_get(0)
-        .map_err(|_| OperationError::RecoveryRequired)?;
-    let order_cipher: Vec<u8> = row
-        .try_get(1)
-        .map_err(|_| OperationError::RecoveryRequired)?;
+    let (order_id, order_cipher) = read_preparation_projection(connection, key).await?;
+    if &order_id != expected_fence.order.as_bytes() {
+        return Err(OperationError::RecoveryRequired);
+    }
     let clear = crypto
         .open_stock_record(
             input,
@@ -483,7 +505,7 @@ pub(in crate::workspace::stock) async fn read(
     let order: Fence = clear
         .expose_secret(|bytes| super::super::super::closed_record(bytes))
         .map_err(|_| OperationError::RecoveryRequired)?;
-    if revision != 1 || order != expected_fence {
+    if order != expected_fence {
         return Err(OperationError::RecoveryRequired);
     }
     let mut movements = Vec::new();
@@ -540,6 +562,40 @@ pub(in crate::workspace::stock) fn verify_retained_metadata_regressions(
         validate_retained_metadata(body, &command, &terms, terms_digest, &frame.header, input)
     };
     validate(&original).unwrap();
+    validate_initial_history(&original, &command, &terms).unwrap();
+    let original_request = original.original_request.unwrap();
+    let original_quote = original.original_quote.unwrap();
+    let decoded_request =
+        radroots_protocol::commerce::decode(original_request.get().as_bytes()).unwrap();
+    let radroots_domain::CommercePayload::Request(request) = decoded_request.content().payload()
+    else {
+        panic!("the retained fixture must include its original request");
+    };
+    assert!(decoded_request.content().header().created_at().get() > 0);
+    let invalid = |body: &Body<'_>| {
+        assert_eq!(
+            validate_initial_history(body, &command, &terms),
+            Err(OperationError::RecoveryRequired)
+        );
+    };
+    let mut without_request = decode();
+    without_request.original_request = None;
+    invalid(&without_request);
+    let mut quoted_request = decode();
+    quoted_request.original_request = Some(original_quote);
+    invalid(&quoted_request);
+    let mut without_quote = decode();
+    without_quote.original_quote = None;
+    invalid(&without_quote);
+    let mut requested_quote = decode();
+    requested_quote.original_quote = Some(original_request);
+    invalid(&requested_quote);
+    let mut early = decode();
+    early.observed_at = UnixSeconds::new(0).unwrap();
+    invalid(&early);
+    let mut excessive_expiry = decode();
+    excessive_expiry.expires = UnixSeconds::new(request.expires_at().get() + 1).unwrap();
+    invalid(&excessive_expiry);
     assert!(!original.movements.is_empty());
     assert!(!original.allocations.is_empty());
     assert!(!original.mappings.is_empty());
@@ -813,6 +869,19 @@ pub(in crate::workspace::stock) fn verify_retained_replacement_basis(
     let command = CapturedStockCommitment::parse(original.command.get().as_bytes()).unwrap();
     let operation = command.context().operation_id();
     let basis = original.replacement.as_ref().unwrap();
+    let initial_command = CapturedStockCommitment::parse(initial.command.get().as_bytes()).unwrap();
+    let initial_terms = radroots_protocol::terms::decode(initial.terms.get().as_bytes()).unwrap();
+    assert_eq!(
+        validate_initial_history(&initial, &command, &initial_terms),
+        Err(OperationError::RecoveryRequired)
+    );
+    let mut initial_with_replacement =
+        super::super::super::closed_record::<Body<'_>>(&initial_frame.body).unwrap();
+    initial_with_replacement.replacement = decode().replacement;
+    assert_eq!(
+        validate_initial_history(&initial_with_replacement, &initial_command, &initial_terms),
+        Err(OperationError::RecoveryRequired)
+    );
     assert!(initial.original_request.is_some());
     assert!(!initial.allocations.is_empty());
     assert!(!initial.effects.is_empty());

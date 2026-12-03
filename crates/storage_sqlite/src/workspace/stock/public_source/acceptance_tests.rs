@@ -624,28 +624,61 @@ async fn retained_acceptance_confirmation_checks_each_movement_and_original_orde
         .execute(&mut connection)
         .await
         .unwrap();
-    let mut damaged = connection.begin().await.unwrap();
+    let crypto = r.fixture.crypto();
+    for statement in [
+        "UPDATE stock_orders SET revision=2 WHERE operation_id=?",
+        "UPDATE stock_orders SET protected=X'' WHERE operation_id=?",
+        "UPDATE stock_orders SET protected=zeroblob(262145) WHERE operation_id=?",
+        "DELETE FROM stock_orders WHERE operation_id=?",
+    ] {
+        let mut damaged = connection.begin().await.unwrap();
+        assert_eq!(
+            sqlx::query(statement)
+                .bind(operation.as_bytes().as_slice())
+                .execute(&mut *damaged)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        assert_eq!(
+            codec::raw_preparation(&mut damaged, actor.as_bytes(), operation.as_bytes()).await,
+            Err(OperationError::RecoveryRequired),
+            "{statement}"
+        );
+        assert_eq!(
+            codec::read(&mut damaged, input, &crypto, operation)
+                .await
+                .err(),
+            Some(OperationError::RecoveryRequired),
+            "{statement}"
+        );
+        damaged.rollback().await.unwrap();
+    }
+    let mut different_order = connection.begin().await.unwrap();
     assert_eq!(
-        sqlx::query("UPDATE stock_orders SET revision=2 WHERE operation_id=?")
+        sqlx::query("UPDATE stock_orders SET order_id=? WHERE operation_id=?")
+            .bind(&[0x9a; 32][..])
             .bind(operation.as_bytes().as_slice())
-            .execute(&mut *damaged)
+            .execute(&mut *different_order)
             .await
             .unwrap()
             .rows_affected(),
         1
     );
-    assert_eq!(
-        codec::raw_preparation(&mut damaged, actor.as_bytes(), operation.as_bytes()).await,
-        Err(OperationError::RecoveryRequired)
+    assert_ne!(
+        codec::raw_preparation(&mut different_order, actor.as_bytes(), operation.as_bytes())
+            .await
+            .unwrap(),
+        witness
     );
-    let crypto = r.fixture.crypto();
     assert_eq!(
-        codec::read(&mut damaged, input, &crypto, operation)
+        codec::read(&mut different_order, input, &crypto, operation)
             .await
             .err(),
         Some(OperationError::RecoveryRequired)
     );
-    damaged.rollback().await.unwrap();
+    different_order.rollback().await.unwrap();
     sqlx::raw_sql("PRAGMA ignore_check_constraints=OFF")
         .execute(&mut connection)
         .await
@@ -1307,5 +1340,147 @@ async fn retained_catalog_eight_keeps_consent_without_admitting_preparation() {
         .unwrap();
     assert_eq!(catalog, 8);
     raw.close().await.unwrap();
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn acceptance_requires_each_current_preparation_basis_before_holding_stock() {
+    use radroots_domain::{CheckpointDigest, CheckpointRef, OrderId, TermsDigest};
+    use serde_json::{Value, json};
+
+    let r = Rig::new().await;
+    seed(&r, "10").await;
+    let original = command(&r, 95, false).await;
+    let expected = original.context().expected().unwrap();
+    let coverage = expected.checkpoint();
+    let different_coverage = CheckpointRef::new(
+        CheckpointDigest::from_bytes([0x97; 32]),
+        coverage.sequence(),
+        coverage.coverage(),
+        coverage.missing().to_vec(),
+    )
+    .unwrap();
+    let wire: Value = serde_json::from_slice(original.protected_wire()).unwrap();
+    let cases = [
+        (
+            "/context/expected/order_id",
+            json!(OrderId::from_bytes([0x98; 32])),
+        ),
+        ("/context/expected/seller_sequence", json!("1")),
+        (
+            "/context/expected/buyer_head",
+            json!(RecordId::from_bytes([0x99; 32])),
+        ),
+        ("/context/expected/checkpoint", json!(different_coverage)),
+        (
+            "/input/terms_digest",
+            json!(TermsDigest::from_bytes([0x9a; 32])),
+        ),
+    ];
+    for (index, (field, value)) in cases.into_iter().enumerate() {
+        let mut candidate = wire.clone();
+        candidate["context"] = json!(context(&r, 90 + index as u8));
+        candidate["context"]["expected"] = json!(expected);
+        *candidate.pointer_mut(field).unwrap() = value;
+        let pending =
+            CapturedOrderAcceptance::parse(&serde_json::to_vec(&candidate).unwrap()).unwrap();
+        candidate["context"]["approval"] = json!({
+            "intent_digest": pending.approval_intent_digest(),
+            "scope": "orders.accept",
+            "expires_at": "230",
+        });
+        let stale =
+            CapturedOrderAcceptance::parse(&serde_json::to_vec(&candidate).unwrap()).unwrap();
+        consent(&r, &stale).await;
+        let before = minima(&r).await;
+        assert_eq!(
+            prepare(&r, &stale).await.unwrap_err(),
+            OperationError::StaleState,
+            "{field}"
+        );
+        assert_eq!(minima(&r).await, before);
+        assert_pool(&r, 80, 10, 0, 1).await;
+        assert_pool(&r, 81, 10, 0, 1).await;
+    }
+    consent(&r, &original).await;
+    let accepted = prepare(&r, &original).await.unwrap();
+    assert_eq!(accepted.order_id(), expected.order_id());
+    assert_pool(&r, 80, 7, 3, 2).await;
+    assert_pool(&r, 81, 10, 0, 1).await;
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn acceptance_consent_requires_the_exact_command_and_pool_scope() {
+    let r = Rig::new().await;
+    seed(&r, "10").await;
+    let original = command(&r, 90, false).await;
+    let changed = command(&r, 90, true).await;
+    assert_eq!(
+        original.context().operation_id(),
+        changed.context().operation_id()
+    );
+    assert_ne!(original.digest(), changed.digest());
+    consent(&r, &original).await;
+    let before = minima(&r).await;
+    assert_eq!(
+        prepare(&r, &changed).await.unwrap_err(),
+        OperationError::IdempotencyConflict
+    );
+    assert_eq!(minima(&r).await, before);
+    assert_pool(&r, 80, 10, 0, 1).await;
+    assert_pool(&r, 81, 10, 0, 1).await;
+    let receipt = prepare(&r, &original).await.unwrap();
+    assert_eq!(
+        receipt.attempt().operation_id(),
+        original.context().operation_id()
+    );
+    assert_pool(&r, 80, 7, 3, 2).await;
+    assert_pool(&r, 81, 10, 0, 1).await;
+    r.store.close().await.unwrap();
+
+    let r = Rig::new().await;
+    seed(&r, "10").await;
+    for (operation, allowed_pool) in [(91, 81), (92, 80)] {
+        let captured = command(&r, operation, false).await;
+        let scope = StockConsentCapture::prepare(
+            SellerAuthoritySelection::from_attachment(r.enrollment.input()),
+            r.enrollment.input().grant_id(),
+            StockConsentMode::ExecuteAndRecover,
+            StockResources::pools(vec![pool(allowed_pool)]).unwrap(),
+            UnixSeconds::new(230).unwrap(),
+            CapturedOrderAcceptance::parse(captured.protected_wire()).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            r.store
+                .issue_stock_consent(
+                    r.binding.clone(),
+                    inventory_minimum(&r).await,
+                    &scope,
+                    r.enrollment.proof()
+                )
+                .await
+                .unwrap(),
+            StockConsentOutcome::Committed(_)
+        ));
+        let before = minima(&r).await;
+        if allowed_pool == 81 {
+            assert_eq!(
+                prepare(&r, &captured).await.unwrap_err(),
+                OperationError::Unauthorized
+            );
+            assert_eq!(minima(&r).await, before);
+            assert_pool(&r, 80, 10, 0, 1).await;
+        } else {
+            let receipt = prepare(&r, &captured).await.unwrap();
+            assert_eq!(
+                receipt.attempt().operation_id(),
+                captured.context().operation_id()
+            );
+            assert_pool(&r, 80, 7, 3, 2).await;
+        }
+        assert_pool(&r, 81, 10, 0, 1).await;
+    }
     r.store.close().await.unwrap();
 }
