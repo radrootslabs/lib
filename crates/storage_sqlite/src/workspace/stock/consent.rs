@@ -259,6 +259,45 @@ struct Body<'a> {
     #[serde(borrow)]
     command: &'a serde_json::value::RawValue,
 }
+impl Body<'_> {
+    fn validate_scope(
+        &self,
+        header: &ledger::Header,
+        namespace: &SellerAuthoritySelection,
+        administrator: GrantId,
+        command: &CapturedStockCommitment,
+    ) -> Result<(), OperationError> {
+        if !namespace.matches_attachment(&self.selection)
+            || self.selection.grant_id() != administrator
+            || header.subject_grant != Some(self.subject)
+            || header.related_operation != Some(command.context().operation_id())
+            || header.order != command.context().expected().map(|v| v.order_id())
+            || self.principal.is_empty()
+            || self.principal.len() > 128
+            || self.principal.chars().any(char::is_control)
+            || self.grant_revision.get() == 0
+            || self.observed_at.get() == 0
+            || self.grant_expires <= self.observed_at
+            || self.expires <= self.observed_at
+            || self.expires > self.grant_expires
+            || self.minimum_revision.get() >= header.revision.get()
+            || (self.minimum_revision.get() == 0) != self.minimum_head.is_none()
+            || header.digest
+                != scope_digest(
+                    namespace,
+                    self.subject,
+                    self.mode,
+                    &self.resources,
+                    self.expires,
+                    command.digest(),
+                )?
+            || header.head != chain_head(namespace, header, self.subject_digest)?
+        {
+            return Err(OperationError::RecoveryRequired);
+        }
+        Ok(())
+    }
+}
 pub(super) struct Retained {
     pub frame: ledger::Retained,
     pub observed_at: UnixSeconds,
@@ -359,34 +398,10 @@ pub(super) async fn read(
                 .await
                 .map_err(|_| OperationError::RecoveryRequired)?
                 < 20)
-        || !namespace.matches_attachment(&body.selection)
-        || body.selection.grant_id() != administrator
-        || header.subject_grant != Some(body.subject)
-        || header.related_operation != Some(command.context().operation_id())
-        || header.order != command.context().expected().map(|v| v.order_id())
-        || body.principal.is_empty()
-        || body.principal.len() > 128
-        || body.principal.chars().any(char::is_control)
-        || body.grant_revision.get() == 0
-        || body.observed_at.get() == 0
-        || body.grant_expires <= body.observed_at
-        || body.expires <= body.observed_at
-        || body.expires > body.grant_expires
-        || body.minimum_revision.get() >= header.revision.get()
-        || (body.minimum_revision.get() == 0) != body.minimum_head.is_none()
-        || header.digest
-            != scope_digest(
-                &namespace,
-                body.subject,
-                body.mode,
-                &body.resources,
-                body.expires,
-                command.digest(),
-            )?
-        || header.head != chain_head(&namespace, header, body.subject_digest)?
     {
         return Err(OperationError::RecoveryRequired);
     }
+    body.validate_scope(header, &namespace, administrator, &command)?;
     let mode = body.mode;
     let resources = body.resources;
     let subject = body.subject;

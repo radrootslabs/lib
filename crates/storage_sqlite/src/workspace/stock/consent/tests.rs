@@ -294,6 +294,129 @@ async fn retained_catalog_cannot_mint_initial_consent_for_captured_replacement_t
 }
 
 #[tokio::test]
+async fn retained_consent_scope_requires_each_original_relationship() {
+    use radroots_domain::CheckpointDigest;
+
+    let r = Rig::new().await;
+    let capture = r.capture(&r.binding, 0x31);
+    let receipt = committed(
+        r.store
+            .issue_stock_consent(r.binding.clone(), r.minimum, &capture, &r.proof)
+            .await
+            .unwrap(),
+    );
+    let mut connection = SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(r.path.join("stock_execution_v1.sqlite")),
+    )
+    .await
+    .unwrap();
+    let administrator = r.input.grant_id();
+    let retained = read(
+        &mut connection,
+        &r.input,
+        &r.fixture.crypto(),
+        administrator,
+        receipt.control_operation_id(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(retained.receipt().unwrap(), receipt);
+    let namespace = SellerAuthoritySelection::from_attachment(&r.input);
+    let header = &retained.frame.header;
+    let read_body = || serde_json::from_slice::<Body<'_>>(&retained.frame.body).unwrap();
+    let original = read_body();
+    original
+        .validate_scope(header, &namespace, administrator, &retained.command)
+        .unwrap();
+
+    type BodyChange = for<'a> fn(&mut Body<'a>);
+    let body_changes: &[(&str, BodyChange)] = &[
+        ("empty principal", |body| body.principal.clear()),
+        ("oversized principal", |body| {
+            body.principal = "a".repeat(129)
+        }),
+        ("control character in principal", |body| {
+            body.principal.push('\n')
+        }),
+        ("missing grant revision", |body| {
+            body.grant_revision = Sequence::new(0).unwrap()
+        }),
+        ("missing observation", |body| {
+            body.observed_at = UnixSeconds::new(0).unwrap()
+        }),
+        ("grant expired at observation", |body| {
+            body.grant_expires = body.observed_at
+        }),
+        ("consent expired at observation", |body| {
+            body.expires = body.observed_at
+        }),
+        ("consent extends past grant", |body| {
+            body.expires = UnixSeconds::new(body.grant_expires.get() + 1).unwrap()
+        }),
+        ("wrong minimum revision", |body| {
+            body.minimum_revision = Sequence::new(1).unwrap()
+        }),
+        ("head without a minimum revision", |body| {
+            body.minimum_head = Some(CheckpointDigest::from_bytes([0x73; 32]))
+        }),
+        ("different approved window", |body| {
+            body.expires = UnixSeconds::new(body.expires.get() - 1).unwrap()
+        }),
+        ("different subject witness", |body| {
+            body.subject_digest[0] ^= 1
+        }),
+    ];
+    for (field, change) in body_changes {
+        let mut invalid = read_body();
+        change(&mut invalid);
+        assert!(
+            matches!(
+                invalid.validate_scope(header, &namespace, administrator, &retained.command),
+                Err(OperationError::RecoveryRequired)
+            ),
+            "{field}"
+        );
+    }
+    type HeaderChange = fn(&mut ledger::Header);
+    let header_changes: &[(&str, HeaderChange)] = &[
+        ("missing subject", |header| header.subject_grant = None),
+        ("missing original operation", |header| {
+            header.related_operation = None
+        }),
+        ("missing order", |header| header.order = None),
+    ];
+    let header_bytes = serde_json::to_vec(header).unwrap();
+    for (field, change) in header_changes {
+        let mut invalid: ledger::Header = serde_json::from_slice(&header_bytes).unwrap();
+        change(&mut invalid);
+        assert!(
+            matches!(
+                original.validate_scope(&invalid, &namespace, administrator, &retained.command),
+                Err(OperationError::RecoveryRequired)
+            ),
+            "{field}"
+        );
+    }
+    let other = Rig::new().await;
+    let other_namespace = SellerAuthoritySelection::from_attachment(&other.input);
+    assert!(matches!(
+        original.validate_scope(header, &other_namespace, administrator, &retained.command),
+        Err(OperationError::RecoveryRequired)
+    ));
+    let mut invalid = read_body();
+    invalid.selection = namespace.attachment(other.input.grant_id()).unwrap();
+    assert!(matches!(
+        invalid.validate_scope(header, &namespace, administrator, &retained.command),
+        Err(OperationError::RecoveryRequired)
+    ));
+    other.store.close().await.unwrap();
+    connection.close().await.unwrap();
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn original_consent_replays_after_expiry_and_survives_physical_progress_and_reopen() {
     let r = Rig::new().await;
     let capture = r.capture(&r.binding, 0x31);
