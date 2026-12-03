@@ -94,6 +94,9 @@ async fn obtained_outer_is_retained_through_statement_and_commit_failure_and_clo
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_delivers_original_stock_outers_through_actual_loopback_transport() {
     use futures::{SinkExt, StreamExt};
+    use radroots_transport::{
+        EventSource, FetchRequest, TargetSet, outcome::FetchTargetState, source::FetchBounds,
+    };
     use radroots_transport_nostr::{
         Config, RelayAccess, RelayEndpoint, RelayProfile, RelayProfileKind, RelayUrlPolicy,
     };
@@ -109,6 +112,19 @@ async fn recovery_delivers_original_stock_outers_through_actual_loopback_transpo
         let (tcp, _) = listener.accept().await.unwrap();
         tcp.set_nodelay(true).unwrap();
         let mut socket = accept_async(tcp).await.unwrap();
+        let subscription = loop {
+            if let Message::Text(raw) = socket.next().await.unwrap().unwrap() {
+                let frame: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(frame[0], "REQ");
+                break frame[1].as_str().unwrap().to_owned();
+            }
+        };
+        socket
+            .send(Message::Text(
+                serde_json::json!(["EOSE", subscription]).to_string().into(),
+            ))
+            .await
+            .unwrap();
         for index in 0..(2 + misses) {
             let raw = tokio::time::timeout(Duration::from_secs(300), async {
                 loop {
@@ -122,6 +138,11 @@ async fn recovery_delivers_original_stock_outers_through_actual_loopback_transpo
                             panic!("relay with {misses} misses on event {index}: {error}")
                         });
                     if let Message::Text(raw) = frame {
+                        let message: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                        if message[0] == "CLOSE" {
+                            assert_eq!(message[1], subscription);
+                            continue;
+                        }
                         break raw;
                     }
                 }
@@ -203,8 +224,6 @@ async fn recovery_delivers_original_stock_outers_through_actual_loopback_transpo
     )
     .with_timeouts(1000, 1000, 500)
     .unwrap();
-    let transport = Arc::new(radroots_transport_nostr_native::create_transport(config));
-    *r.io.transport.lock().unwrap() = Some(transport.clone());
     // Real transport uses advancing UTC; only this injected test clock follows
     // it. Retained source events, S and original outers remain unchanged.
     r.clock.enable_realtime();
@@ -250,6 +269,41 @@ async fn recovery_delivers_original_stock_outers_through_actual_loopback_transpo
         .attach(grant.input().clone(), proof(grant.proof()))
         .await
         .unwrap();
+    // Prove both loopback connections ready before the first recovery attempt.
+    // The cold connection cases are exercised in the transport's own tests.
+    let targets = TargetSet::new(
+        config
+            .read_relays()
+            .map(|relay| relay.to_target().unwrap())
+            .collect(),
+    )
+    .unwrap();
+    let transport = Arc::new(radroots_transport_nostr_native::create_transport(config));
+    let ready_until = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 1000;
+    let ready = transport
+        .fetch(
+            FetchRequest::new(
+                "stock-recovery-relay-ready",
+                targets,
+                FetchBounds::new(1, ready_until).unwrap(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(ready.events().is_empty());
+    assert_eq!(ready.target_outcomes().len(), 2);
+    assert!(
+        ready
+            .target_outcomes()
+            .iter()
+            .all(|outcome| outcome.state() == FetchTargetState::Complete)
+    );
+    *r.io.transport.lock().unwrap() = Some(transport.clone());
     let incomplete = r
         .client
         .orders(&recovery)
