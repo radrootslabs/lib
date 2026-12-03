@@ -183,6 +183,32 @@ async fn legacy_inventory_reconstructs_its_index_and_original_movement() {
         .unwrap();
     assert_eq!(original.receipt, *receipt);
     let (authority, _, _, _) = read(&mut connection, &input, &crypto).await.unwrap();
+
+    let checkpoint = authority.inventory.unwrap();
+    inventory::check_head(&mut connection, checkpoint)
+        .await
+        .unwrap();
+    for statement in [
+        "UPDATE stock_operations SET revision=2 WHERE revision=1",
+        "UPDATE stock_operations SET chain_head=zeroblob(32) WHERE revision=1",
+        "DELETE FROM stock_pools",
+        "DELETE FROM stock_movements",
+    ] {
+        let mut transaction = connection.begin().await.unwrap();
+        let changed = sqlx::query(statement)
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        assert_eq!(
+            inventory::check_head(&mut transaction, checkpoint).await,
+            Err(WorkspaceError::RecoveryRequired)
+        );
+        transaction.rollback().await.unwrap();
+        inventory::check_head(&mut connection, checkpoint)
+            .await
+            .unwrap();
+    }
     let ancestry = authenticate_minimum(
         &mut connection,
         &input,
