@@ -79,6 +79,17 @@ async fn retained_v14_original_refusals_are_durable_idempotent_and_keep_holds_wi
             before.revision().get() + 1
         );
         assert!(captured.attempt().transaction_id().is_some());
+        if mode == 0 {
+            let mut raw = database(&r).await;
+            crate::workspace::stock::issuance::unissued::verify_retained_original_reference(
+                &mut raw,
+                r.enrollment.input(),
+                &r.fixture.crypto(),
+                captured,
+            )
+            .await;
+            raw.close().await.unwrap();
+        }
         assert_eq!(committed(capture(&r, &value).await.unwrap()), captured);
         assert_eq!(CLOCK_CALLS.load(Ordering::SeqCst), 1);
         r.clock.0.store(150, Ordering::SeqCst);
