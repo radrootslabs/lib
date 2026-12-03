@@ -13,6 +13,9 @@ use radroots_storage::{
     workspace::{AttachmentInput, WorkspaceScope, seller_stock::StockAuthorizationRef},
 };
 
+#[path = "commerce_rewrap_owner_tests.rs"]
+mod rewrap_owner;
+
 struct Snapshot {
     original: StockAcceptanceReceipt,
     plan: Option<CommerceSigningPlan>,
