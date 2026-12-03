@@ -397,10 +397,12 @@ fn stock_rewrap_status_observes_only_requested_admission_and_selected_envelope()
         let port: Shared<dyn InventoryStore> = store.clone();
         let mut different = selection.clone();
         different.digest = CommandDigest::from_bytes([63; 32]);
+        let foreign = alternate_authority(&selection);
         for (selected, recipient, rewrap_id) in [
             (&selection, peer, OperationId::from_bytes([64; 32])),
             (&different, peer, id),
             (&selection, selection.binding.input().participant(), id),
+            (&foreign, peer, id),
         ] {
             assert!(matches!(
                 block_on(rewrap_status(&port, selected, recipient, rewrap_id, &proof)),

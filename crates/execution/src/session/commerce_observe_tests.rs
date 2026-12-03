@@ -538,6 +538,40 @@ fn retained_observation_requires_the_original_scope_plan_and_recipient_order() {
 
 #[cfg(test)]
 #[test]
+fn unbound_stock_observation_refuses_later_facts_without_a_signing_claim() {
+    let (selection, mut snapshot) = fixture();
+    let acquired = snapshot.recipients[0].claim.unwrap();
+    snapshot.plan = None;
+    for recipient in &mut snapshot.recipients {
+        recipient.claim = None;
+    }
+    assert!(!observe(&selection, &snapshot).unwrap().plan_bound());
+    let original = snapshot.original.attempt();
+    let attempt = CommitAttempt::new(
+        original.workspace_id(),
+        original.operation_id(),
+        original.command_digest(),
+        Some(TransactionId::from_bytes([70; 32])),
+    );
+    let recipient = snapshot.recipients[0].recipient;
+    snapshot.recipients[0].evidence = Some(
+        StockEvidenceReceipt::from_committed_store(attempt, acquired.id, recipient, [71; 32], None)
+            .unwrap(),
+    );
+    require_recovery(&selection, &snapshot);
+    snapshot.recipients[0].evidence = None;
+    snapshot.recipients[0].original_unissued = Some(AcceptanceUnissuedReceipt {
+        attempt,
+        claim: acquired.id,
+        recipient,
+        reason: ProviderError::Cancelled,
+        checkpoint: snapshot.checkpoint,
+    });
+    require_recovery(&selection, &snapshot);
+}
+
+#[cfg(test)]
+#[test]
 fn retained_observation_requires_the_selected_checkpoint_and_original_floor() {
     let (mut selected, mut snapshot) = fixture();
     let original = snapshot.original.checkpoint();
