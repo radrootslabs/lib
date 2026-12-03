@@ -273,3 +273,73 @@ pub(super) async fn insert(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn loss(id: u8, backed: StockTicks, quantity: StockTicks) -> Loss {
+        let before = ObligationBacking::new(backed, backed, StockTicks::ZERO).unwrap();
+        Loss {
+            acceptance: OperationId::from_bytes([id; 32]),
+            installation: OperationId::from_bytes([40; 32]),
+            line: AgreementLineId::from_bytes([41; 32]),
+            before,
+            after: before.lose_backing(quantity).unwrap(),
+        }
+    }
+
+    #[test]
+    fn retained_loss_preserves_the_obligation_and_consumes_backing() {
+        let one = StockTicks::new(1).unwrap();
+        let two = StockTicks::new(2).unwrap();
+        let original = loss(1, two, one);
+        assert_eq!(original.quantity().unwrap(), one);
+        assert_eq!(original.after.remaining(), two);
+        assert_eq!(original.after.deficit(), one);
+
+        for after in [
+            original.before,
+            ObligationBacking::new(
+                StockTicks::new(3).unwrap(),
+                StockTicks::new(3).unwrap(),
+                StockTicks::ZERO,
+            )
+            .unwrap(),
+            ObligationBacking::new(one, one, StockTicks::ZERO).unwrap(),
+        ] {
+            let invalid = Loss {
+                after,
+                ..original.clone()
+            };
+            assert!(matches!(
+                invalid.quantity(),
+                Err(OperationError::RecoveryRequired)
+            ));
+        }
+    }
+
+    #[test]
+    fn retained_loss_quantity_refuses_duplicate_allocations_and_excess_totals() {
+        let one = StockTicks::new(1).unwrap();
+        let first = loss(1, one, one);
+        let mut same_allocation = first.clone();
+        same_allocation.installation = OperationId::from_bytes([42; 32]);
+        assert!(matches!(
+            quantity(&[first.clone(), same_allocation]),
+            Err(OperationError::RecoveryRequired)
+        ));
+        let full = loss(2, StockTicks::MAX, StockTicks::MAX);
+        assert!(matches!(
+            quantity(&[full, first]),
+            Err(OperationError::RecoveryRequired)
+        ));
+        let mut batch: Vec<_> = (1..=32).map(|id| loss(id, one, one)).collect();
+        assert_eq!(quantity(&batch).unwrap(), StockTicks::new(32).unwrap());
+        batch.push(loss(33, one, one));
+        assert!(matches!(
+            quantity(&batch),
+            Err(OperationError::Workspace(WorkspaceError::Capacity))
+        ));
+    }
+}

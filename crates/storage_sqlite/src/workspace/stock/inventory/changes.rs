@@ -202,3 +202,73 @@ pub(super) async fn current(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn release(id: u8) -> Release {
+        let backed = StockTicks::new(2).unwrap();
+        let deficit = StockTicks::new(1).unwrap();
+        let before = ObligationBacking::new(
+            StockTicks::new(10).unwrap(),
+            StockTicks::new(8).unwrap(),
+            StockTicks::new(2).unwrap(),
+        )
+        .unwrap();
+        Release {
+            acceptance: OperationId::from_bytes([id; 32]),
+            installation: OperationId::from_bytes([70; 32]),
+            line: AgreementLineId::from_bytes([71; 32]),
+            pool: PoolId::from_bytes([72; 32]),
+            before,
+            after: before.release_residual(backed, deficit).unwrap(),
+            backed,
+            deficit,
+        }
+    }
+
+    #[test]
+    fn retained_release_requires_the_exact_remaining_backing() {
+        let mut retained = release(1);
+        assert_eq!(retained.validate().unwrap(), StockTicks::new(3).unwrap());
+        assert_eq!(retained.after.remaining(), StockTicks::new(7).unwrap());
+        assert_eq!(retained.after.backed(), StockTicks::new(6).unwrap());
+        assert_eq!(retained.after.deficit(), StockTicks::new(1).unwrap());
+        retained.after = retained.before;
+        assert!(matches!(
+            retained.validate(),
+            Err(OperationError::RecoveryRequired)
+        ));
+    }
+
+    #[test]
+    fn retained_release_projection_is_order_independent_and_rejects_duplicates() {
+        let original = release(1);
+        let another_order = release(2);
+        let mut another_pool = original.clone();
+        another_pool.pool = PoolId::from_bytes([73; 32]);
+        let first = digest(&[
+            original.clone(),
+            another_order.clone(),
+            another_pool.clone(),
+        ])
+        .unwrap();
+        let reversed = digest(&[another_pool, another_order, original.clone()]).unwrap();
+        assert_eq!(first, reversed);
+
+        let mut duplicate = original.clone();
+        duplicate.installation = OperationId::from_bytes([74; 32]);
+        assert!(matches!(
+            digest(&[original, duplicate]),
+            Err(OperationError::RecoveryRequired)
+        ));
+        let mut batch: Vec<_> = (1..=64).map(release).collect();
+        assert!(digest(&batch).is_ok());
+        batch.push(release(65));
+        assert!(matches!(
+            digest(&batch),
+            Err(OperationError::RecoveryRequired)
+        ));
+    }
+}
