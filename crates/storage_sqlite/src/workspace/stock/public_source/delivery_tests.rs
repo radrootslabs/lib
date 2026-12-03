@@ -128,6 +128,16 @@ async fn fresh_attempt_existing_request_and_reopen_keep_original_outer_and_stock
     loaded
         .source()
         .with_json(|raw| assert_eq!(raw, outer.raw_json()));
+    let mut connection = database(&r).await;
+    crate::workspace::stock::delivery::attempt::verify_retained_attempt_bindings(
+        &mut connection,
+        r.enrollment.input(),
+        &r.fixture.crypto(),
+        &r.binding,
+        loaded.transaction_id(),
+    )
+    .await;
+    connection.close().await.unwrap();
     let summary = r
         .store
         .stock_delivery_summary(
