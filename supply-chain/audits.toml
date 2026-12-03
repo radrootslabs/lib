@@ -135,6 +135,12 @@ criteria = "crypto-reviewed"
 version = "0.7.6"
 notes = "Reviewed the selected fixed-width comparison, limb subtraction/word primitives, fixed safegcd inversion and its constant-time versus explicitly variable-time entry points, plus the 0.7.6 correction scope. Comparison scans the public limb count; subtraction delegates to ctutils borrow primitives; fixed inversion runs a precision-derived iteration count and returns invertibility through CtOption. The release removes the affected 0.5.5/0.7.5 selections identified by RUSTSEC-2026-0387. Identity admits public points only; retained X448 remains behind its existing adapter and independent RFC7748 vectors. This focused use review is not a complete review of the 0.5-to-0.7 rewrite, arbitrary dynamic integers, all arithmetic methods or generated-code timing proof. This is automated single-owner source review, not an independent full-crate audit."
 
+[[audits.crypto-bigint]]
+who = "Codex (automated single-owner registry source review)"
+criteria = "crypto-reviewed"
+delta = "0.7.6 -> 0.7.11"
+notes = "Reviewed registry SHA-256 914c195c4d7fbc5ed7f88d14cbf85914d5c664967658d43404b263913a477e82 against the signed upstream 6447487610c531bc0d956812fc6e1f6f3f3e3c64 release. The selected elliptic-curve and prime-field paths retain fixed-width comparisons and precision-derived inversion work. The reviewed carry and borrow changes use width-selected arithmetic and explicit compiler barriers. The target policy includes WASM and the supported native widths. The review covers the selected fixed-width identity and signing composition and its exact ctutils input."
+
 [[audits.crypto-common]]
 who = "Codex (automated single-owner RDP050 crypto dependency review)"
 criteria = "crypto-reviewed"
@@ -146,6 +152,12 @@ who = "Codex (automated single-owner RDP050 crypto dependency review)"
 criteria = "crypto-reviewed"
 version = "0.4.5"
 notes = "Reviewed the complete 0.4.4 -> 0.4.5 Rust/manifest delta. Comparison helpers preserve bitwise predicates, borrow subtraction uses a full-width black_box barrier, and leading/trailing-zero operations use advertised native instructions or a fixed-stage fallback. Architecture workarounds are explicitly gated; addition and subtraction return Choice carry/borrow predicates. Boundary and differential regressions are present upstream. The selected identity path processes public values; no compiler-output constant-time proof or unexecuted architecture/runtime claim is made. This is automated single-owner source review, not an independent full-crate audit."
+
+[[audits.ctutils]]
+who = "Codex (automated single-owner registry source review)"
+criteria = "crypto-reviewed"
+delta = "0.4.5 -> 0.4.8"
+notes = "Reviewed registry SHA-256 261af4dc7a06ea8a527a8717d8cbba3417530d6ea14e1edb3de6b67806be474f. Choice remains bit-valued and selection uses masked predicates. Greater-than delegates to reversed less-than, with widened or split-word unsigned comparisons appropriate to each target. The carry and borrow primitives preserve bitwise predicates and compiler barriers. The scope covers crypto-bigint and SEC1 at their locked native and portable selections."
 
 [[audits.defmt]]
 who = "Codex (automated single-owner source review)"
@@ -255,6 +267,18 @@ criteria = "crypto-reviewed"
 version = "0.14.0"
 notes = "Reviewed the arithmetic-only manifest selection, checked SEC1/public-key route, affine decompression and the selected field parsing, normalization, fixed square-root addition chain and 5x52 multiplication/reduction. Decoding rejects noncanonical field elements, verifies the square root, chooses the encoded parity and rejects the identity through PublicKey. Identity supplies only 32 public x-coordinate bytes with a fixed even compressed prefix; no private scalar, signer, ECDSA, Schnorr, entropy acquisition or PKCS8 API is introduced. Native/no_std/wasm checks and independent valid/invalid field-boundary vectors pass. This focused review does not certify all of k256 0.14, secret scalar multiplication or every architecture backend. This is automated single-owner source review, not an independent full-crate audit."
 
+[[audits.libflate]]
+who = "Codex (automated single-owner registry source review)"
+criteria = "safe-to-deploy"
+delta = "2.2.1 -> 2.2.2"
+notes = "Reviewed registry SHA-256 85f7ef5c7e3c2ed51f0fbc40e016c66558b699f16593521f30b98713bbb99cb8. This release changes the I/O namespace from core2 to no_std_io2. The active libsodium build uses the standard-library I/O path, with the same gzip, deflate, integrity and error propagation flow."
+
+[[audits.libflate_lz77]]
+who = "Codex (automated single-owner registry source review)"
+criteria = "safe-to-deploy"
+delta = "2.2.0 -> 2.2.1"
+notes = "Reviewed registry SHA-256 83f1f58bd76b65fe9188ddbad8e59e0c90c387170138b854051c5a74a83b1f59. The paired compression release changes the decoder's I/O trait namespace, with the same window, range checks and expansion logic. The active libsodium build selects the standard-library I/O types."
+
 [[audits.libm]]
 who = "Codex (automated single-owner RDP050 crypto dependency review)"
 criteria = "crypto-reviewed"
@@ -278,6 +302,12 @@ who = "Codex (automated single-owner source review)"
 criteria = "network-parser-reviewed"
 delta = "0.5.0 -> 0.5.2"
 notes = "Reviewed only the published 0.5.0 -> 0.5.2 delta: count admission before allocation, equivalent accumulator carry and duplicate ordering, private helper visibility and const additions. Protocol 0x61 and MIT licensing remain. Existing upstream regression tests execute separately. This automated single-owner delta review inherits the existing 0.5.0 baseline exemption; it does not claim independent/full-crate audit, complete parser canonicality or release qualification."
+
+[[audits.no_std_io2]]
+who = "Codex (automated single-owner registry source review)"
+criteria = "safe-to-deploy"
+version = "0.9.4"
+notes = "Reviewed registry SHA-256 418abd1b6d34fbf6cae440dc874771b0525a604428704c76e48b29a5e67b8003 and the exact compression build dependency edge. The selected std feature exposes std::io directly and preserves the standard Read, Write and Error contracts for the libsodium archive consumer."
 
 [[audits.nostr]]
 who = "Codex (automated single-owner source review)"
@@ -338,6 +368,12 @@ who = "Codex (automated single-owner source review)"
 criteria = "network-parser-reviewed"
 version = "0.2.0"
 notes = "Reviewed both complete production modules and the manifest. The no_std error container and declarative macros construct typed kinds and optional boxed sources; they do not decode network input, invoke processes, access files or use unsafe code. Allocating construction caches the source Display text and Debug exposes the source, so this dependency supplies neither redaction nor an independent allocation limit. The native adapter maps upstream causes into its existing typed public errors, with ingress bounded before parsing. This is automated source review for that use, not a secret-handling or unrestricted-error-formatting claim."
+
+[[audits.pin-project-lite]]
+who = "Codex (automated single-owner registry source review)"
+criteria = ["network-parser-reviewed", "secret-handling-reviewed"]
+delta = "0.2.17 -> 0.2.19"
+notes = "Reviewed registry SHA-256 f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe and the upstream changes to the generated Drop and Unpin checks. The new marker and drop detection preserve the single destructor path for pinned state and reject conflicting handwritten or generated implementations. The scope covers the selected Tokio, Hyper, futures and tracing compositions that use generated projections in transport and secret-bearing async tasks."
 
 [[audits.pkcs8]]
 who = "Codex (automated single-owner RDP050 crypto dependency review)"
@@ -404,6 +440,12 @@ who = "Codex (automated single-owner source review)"
 criteria = "safe-to-deploy"
 version = "0.11.3"
 notes = "Reviewed the manifest, fixed-size digest wrappers, SHA-256 and SHA-384 buffering/finalization, and software fallback and CPU-feature dispatch boundaries. The selected SQLx uses hash source-controlled migration and query text. This scope leaves the separate SHA-2 0.10.9 secret-handling criteria intact and covers no new secret operation or custom architecture override."
+
+[[audits.spin]]
+who = "Codex (automated single-owner registry source review)"
+criteria = "safe-to-deploy"
+delta = "0.9.8 -> 0.9.9"
+notes = "Reviewed registry SHA-256 3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e. The production delta moves an initialized Once value out through ManuallyDrop to preserve single ownership of its destructor. The active Flume mutex path uses the retained locking code."
 
 [[audits.spki]]
 who = "Codex (automated single-owner RDP050 crypto dependency review)"
