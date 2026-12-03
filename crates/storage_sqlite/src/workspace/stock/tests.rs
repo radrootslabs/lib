@@ -45,6 +45,72 @@ impl WorkspaceClock for Clock {
 }
 
 #[tokio::test]
+async fn grant_set_confirmation_requires_exact_history_and_bounds_materialization() {
+    let mut connection = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+    for (_, _, _, statement) in schema::objects(schema::CURRENT).unwrap() {
+        sqlx::raw_sql(statement)
+            .execute(&mut connection)
+            .await
+            .unwrap();
+    }
+    let owner = GrantId::from_bytes([1; 32]);
+    let protected = b"synthetic retained grant";
+    let expected = grants::single_state(owner, protected).unwrap();
+    assert_eq!(
+        grants::check_state(&mut connection, expected).await,
+        Err(WorkspaceError::Capacity)
+    );
+    sqlx::query("INSERT INTO stock_grants(grant_id,protected) VALUES(?,?)")
+        .bind(owner.as_bytes().as_slice())
+        .bind(protected.as_slice())
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(grants::check_state(&mut connection, expected).await, Ok(()));
+
+    let mut transaction = connection.begin().await.unwrap();
+    sqlx::query("INSERT INTO stock_grant_changes(transaction_id,revision,protected) VALUES(?,3,?)")
+        .bind([2_u8; 32].as_slice())
+        .bind(protected.as_slice())
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    let next =
+        StockAuthorizationRef::from_host_metadata(Sequence::new(2).unwrap(), expected.digest())
+            .unwrap();
+    assert_eq!(
+        grants::check_state(&mut transaction, expected).await,
+        Err(WorkspaceError::RecoveryRequired)
+    );
+    assert_eq!(
+        grants::check_state(&mut transaction, next).await,
+        Err(WorkspaceError::RecoveryRequired)
+    );
+    transaction.rollback().await.unwrap();
+    assert_eq!(grants::check_state(&mut connection, expected).await, Ok(()));
+
+    for id in 2..=65 {
+        sqlx::query("INSERT INTO stock_grants(grant_id,protected) VALUES(?,?)")
+            .bind([id; 32].as_slice())
+            .bind(protected.as_slice())
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        if id == 64 {
+            assert_eq!(
+                grants::check_state(&mut connection, expected).await,
+                Err(WorkspaceError::RecoveryRequired)
+            );
+        }
+    }
+    assert_eq!(
+        grants::check_state(&mut connection, expected).await,
+        Err(WorkspaceError::Capacity)
+    );
+    connection.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn current_grant_set_reopens_with_original_namespace_after_one_grant_change() {
     let fixture = CryptoFixture::new();
     let path = fixture.root().join("grant-reopen");
