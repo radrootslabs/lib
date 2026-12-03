@@ -16,6 +16,7 @@ use radroots_storage::{
 };
 use std::sync::Mutex;
 
+#[cfg(test)]
 #[derive(Default)]
 pub(super) struct RewrapStore {
     reply: Mutex<Option<StockRewrapOutcome>>,
@@ -25,6 +26,7 @@ pub(super) struct RewrapStore {
     observed_envelopes: Mutex<Vec<EnvelopeEventId>>,
 }
 
+#[cfg(test)]
 impl WorkspaceStore for RewrapStore {
     fn authenticate(
         &self,
@@ -38,6 +40,7 @@ impl WorkspaceStore for RewrapStore {
     }
 }
 
+#[cfg(test)]
 impl InventoryStore for RewrapStore {
     fn option_mapping(
         &self,
@@ -116,6 +119,7 @@ impl InventoryStore for RewrapStore {
     }
 }
 
+#[cfg(test)]
 fn source(selection: &AcceptanceSelection, recipient: PublicKey) -> StockEnvelopeRequest {
     StockEnvelopeRequest::new(
         selection.binding.clone(),
@@ -128,11 +132,13 @@ fn source(selection: &AcceptanceSelection, recipient: PublicKey) -> StockEnvelop
     .unwrap()
 }
 
+#[cfg(test)]
 fn original() -> (AcceptanceSelection, StockEnvelopeReceipt) {
     let (selection, _, _, envelope) = installed_delivery_fixture();
     (selection, envelope)
 }
 
+#[cfg(test)]
 fn next_checkpoint(selection: &AcceptanceSelection, revision: u64) -> InventoryCheckpointRef {
     InventoryCheckpointRef::from_host_metadata(
         selection.minimum.authority(),
@@ -142,6 +148,7 @@ fn next_checkpoint(selection: &AcceptanceSelection, revision: u64) -> InventoryC
     .unwrap()
 }
 
+#[cfg(test)]
 #[test]
 fn rewrap_custody_retains_unknown_and_crossed_reports_until_original_reconciliation() {
     let (selection, original) = original();
@@ -212,6 +219,7 @@ fn rewrap_custody_retains_unknown_and_crossed_reports_until_original_reconciliat
     }
 }
 
+#[cfg(test)]
 #[test]
 fn rewrap_custody_requires_a_fresh_revision_and_keeps_known_admission_identity() {
     let (mut selection, original) = original();
@@ -263,6 +271,7 @@ fn rewrap_custody_requires_a_fresh_revision_and_keeps_known_admission_identity()
     }
 }
 
+#[cfg(test)]
 #[test]
 fn stock_rewrap_status_observes_only_requested_admission_and_selected_envelope() {
     let (selection, original) = original();

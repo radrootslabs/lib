@@ -13,6 +13,7 @@ use radroots_transport::{
     target::Target,
 };
 
+#[cfg(test)]
 #[test]
 fn original_stock_delivery_plan_keeps_criterion_and_excludes_accepted_or_exhausted_targets() {
     let (_, signing_plan, request, source) = installed_delivery_fixture();

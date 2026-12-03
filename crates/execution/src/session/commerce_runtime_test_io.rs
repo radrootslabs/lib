@@ -11,12 +11,14 @@ use radroots_transport::{
     sink::DeliveryRequest,
 };
 
+#[cfg(test)]
 pub(in crate::session::commerce::run) struct FixedRoute {
     pub online: bool,
     pub recipient: PublicKey,
     pub allowed: TargetSet,
 }
 
+#[cfg(test)]
 impl CommandIo for FixedRoute {
     fn enabled(&self) -> bool {
         self.online

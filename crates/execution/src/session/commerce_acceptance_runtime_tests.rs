@@ -6,12 +6,14 @@ use radroots_signing::commerce::VerifiedCommerceSigningPlan;
 use radroots_transport::{TargetSet, target::Target};
 use std::{collections::VecDeque, sync::Mutex};
 
+#[cfg(test)]
 struct RetainedStore {
     views: Mutex<VecDeque<Snapshot>>,
     installation: Mutex<Option<AcceptanceInstallationOutcome>>,
     installed: Mutex<Vec<OperationId>>,
 }
 
+#[cfg(test)]
 impl AcceptanceStore for RetainedStore {
     fn snapshot<'a>(
         &'a self,
@@ -51,6 +53,7 @@ impl AcceptanceStore for RetainedStore {
     }
 }
 
+#[cfg(test)]
 fn run(
     selection: AcceptanceSelection,
     store: Shared<RetainedStore>,
@@ -76,6 +79,7 @@ fn run(
     ))
 }
 
+#[cfg(test)]
 #[test]
 fn offline_acceptance_only_observes_installation_for_an_exact_confirmed_peer_receipt() {
     let (_, view, _) = installed_fixture();
@@ -137,6 +141,7 @@ fn offline_acceptance_only_observes_installation_for_an_exact_confirmed_peer_rec
     }
 }
 
+#[cfg(test)]
 #[test]
 fn acceptance_without_a_signer_stops_at_unbound_or_newly_aborted_history() {
     for aborted_after_read in [false, true] {
@@ -169,6 +174,7 @@ fn acceptance_without_a_signer_stops_at_unbound_or_newly_aborted_history() {
     }
 }
 
+#[cfg(test)]
 #[test]
 fn newly_observed_peer_does_not_advance_past_an_uncertain_installation() {
     let (selection, initial) = fixture();

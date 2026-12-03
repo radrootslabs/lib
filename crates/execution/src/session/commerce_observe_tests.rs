@@ -20,6 +20,7 @@ pub(super) mod runtime_io;
 #[path = "commerce_acceptance_runtime_tests.rs"]
 mod runtime_tests;
 
+#[cfg(test)]
 struct Snapshot {
     original: StockAcceptanceReceipt,
     plan: Option<CommerceSigningPlan>,
@@ -29,6 +30,7 @@ struct Snapshot {
     delivery: Option<[StockDeliverySummary; 2]>,
 }
 
+#[cfg(test)]
 impl AcceptanceSnapshot for Snapshot {
     fn preparation(&self) -> &StockAcceptanceReceipt {
         &self.original
@@ -53,6 +55,7 @@ impl AcceptanceSnapshot for Snapshot {
     }
 }
 
+#[cfg(test)]
 fn binding(workspace: WorkspaceId, author: PublicKey) -> WorkspaceBinding {
     let authority = AuthorityRef::new(ExecutorId::from_bytes([2; 32]), Generation::new(1).unwrap());
     let grant = GrantId::from_bytes([3; 32]);
@@ -85,6 +88,7 @@ fn binding(workspace: WorkspaceId, author: PublicKey) -> WorkspaceBinding {
     .unwrap()
 }
 
+#[cfg(test)]
 fn fixture() -> (AcceptanceSelection, Snapshot) {
     let command = CapturedStockCommitment::parse(include_bytes!(
         "../../tests/fixtures/commerce_verification/command_wire.json"
@@ -179,6 +183,7 @@ fn fixture() -> (AcceptanceSelection, Snapshot) {
     )
 }
 
+#[cfg(test)]
 fn require_recovery(selection: &AcceptanceSelection, snapshot: &Snapshot) {
     assert!(matches!(
         observe(selection, snapshot),
@@ -186,6 +191,7 @@ fn require_recovery(selection: &AcceptanceSelection, snapshot: &Snapshot) {
     ));
 }
 
+#[cfg(test)]
 #[test]
 fn confirmed_stock_admission_checks_both_reports_against_the_selected_operation() {
     use radroots_storage::inventory::StockAbortReceipt;
@@ -263,6 +269,7 @@ fn confirmed_stock_admission_checks_both_reports_against_the_selected_operation(
     );
 }
 
+#[cfg(test)]
 fn installed_fixture() -> (AcceptanceSelection, Snapshot, usize) {
     let (selection, mut snapshot) = fixture();
     let peer = snapshot
@@ -301,6 +308,7 @@ fn installed_fixture() -> (AcceptanceSelection, Snapshot, usize) {
     (selection, snapshot, peer)
 }
 
+#[cfg(test)]
 pub(super) fn installed_delivery_fixture() -> (
     AcceptanceSelection,
     CommerceSigningPlan,
@@ -342,6 +350,7 @@ pub(super) fn installed_delivery_fixture() -> (
     (selection, snapshot.plan.unwrap(), request, envelope)
 }
 
+#[cfg(test)]
 #[test]
 fn retained_installation_requires_the_confirmed_original_and_peer_evidence() {
     let (selection, mut snapshot, peer) = installed_fixture();
@@ -387,6 +396,7 @@ fn retained_installation_requires_the_confirmed_original_and_peer_evidence() {
     require_recovery(&selection, &snapshot);
 }
 
+#[cfg(test)]
 #[test]
 fn retained_delivery_requires_the_original_recipient_evidence_and_installation() {
     let (selection, mut snapshot, peer) = installed_fixture();
@@ -485,6 +495,7 @@ fn retained_delivery_requires_the_original_recipient_evidence_and_installation()
     require_recovery(&selection, &snapshot);
 }
 
+#[cfg(test)]
 #[test]
 fn retained_observation_requires_the_original_scope_plan_and_recipient_order() {
     let (selection, mut snapshot) = fixture();
@@ -514,6 +525,7 @@ fn retained_observation_requires_the_original_scope_plan_and_recipient_order() {
     require_recovery(&selection, &snapshot);
 }
 
+#[cfg(test)]
 #[test]
 fn retained_observation_checks_the_evidence_claim_and_each_identity() {
     let (selection, mut snapshot) = fixture();
@@ -580,6 +592,7 @@ fn retained_observation_checks_the_evidence_claim_and_each_identity() {
     require_recovery(&selection, &snapshot);
 }
 
+#[cfg(test)]
 #[test]
 fn retained_abort_requires_the_original_unissued_claims_and_checkpoint() {
     let (selection, mut snapshot) = fixture();
