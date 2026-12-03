@@ -25,6 +25,9 @@ mod delivery;
 #[path = "commerce_rewrap.rs"]
 mod rewrap;
 pub(in crate::session) use rewrap::status as rewrap_status;
+#[cfg(test)]
+#[path = "commerce_observe_tests.rs"]
+mod observe_tests;
 
 fn same(attempt: CommitAttempt, selection: &AcceptanceSelection) -> bool {
     attempt.workspace_id() == selection.binding.input().workspace_id()
