@@ -135,16 +135,22 @@ impl Owner {
                 .await
         }
         .map_err(error)?;
+        let anchor = match outcome {
+            StockEvidenceOutcome::Committed(receipt) => receipt.attempt(),
+            StockEvidenceOutcome::Unknown(anchor) => anchor,
+        };
+        let original = entry.request.attempt();
+        // Every host report must refer to the original owned material.
+        if anchor.workspace_id() != original.workspace_id()
+            || anchor.operation_id() != original.operation_id()
+            || anchor.command_digest() != original.command_digest()
+        {
+            return Err(error(OperationError::RecoveryRequired));
+        }
         match outcome {
             StockEvidenceOutcome::Committed(receipt) => {
-                let anchor = receipt.attempt();
-                let original = entry.request.attempt();
-                // Host reports cannot redirect ownership to a different original.
                 // Actual authentication and durable append remain host obligations.
-                if anchor.workspace_id() != original.workspace_id()
-                    || anchor.operation_id() != original.operation_id()
-                    || anchor.command_digest() != original.command_digest()
-                    || anchor.transaction_id().is_none()
+                if anchor.transaction_id().is_none()
                     || receipt.signing_attempt_id() != entry.request.signing_attempt_id()
                     || receipt.recipient() != entry.request.recipient()
                     || receipt.digest() != &entry.request.evidence_digest()
@@ -168,17 +174,10 @@ impl Owner {
                 drop(removed);
                 Ok(StockEvidenceOutcome::Committed(receipt))
             }
-            StockEvidenceOutcome::Unknown(anchor) => {
-                let original = entry.request.attempt();
-                if anchor.workspace_id() != original.workspace_id()
-                    || anchor.operation_id() != original.operation_id()
-                    || anchor.command_digest() != original.command_digest()
-                {
-                    return Err(error(OperationError::RecoveryRequired));
-                }
+            StockEvidenceOutcome::Unknown(_) => {
                 // Retain exact bytes, original credentials and the resource/byte
                 // lease. Neither an unknown result nor an error releases them.
-                Ok(StockEvidenceOutcome::Unknown(anchor))
+                Ok(outcome)
             }
         }
     }
