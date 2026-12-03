@@ -2,12 +2,14 @@
 use super::*;
 use crate::workspace::{StockUnissuedInvocation, StockUnissuedOutcome, StockUnissuedReceipt};
 
+#[cfg(test)]
 fn committed(value: StockUnissuedOutcome) -> StockUnissuedReceipt {
     let StockUnissuedOutcome::Committed(value) = value else {
         panic!("confirmed original-negative append")
     };
     *value
 }
+#[cfg(test)]
 async fn observation(
     r: &Rig,
     receipt: &StockAcceptanceReceipt,
@@ -32,6 +34,7 @@ async fn observation(
     assert_eq!(CLOCK_CALLS.load(Ordering::SeqCst), 1);
     value
 }
+#[cfg(test)]
 async fn capture(
     r: &Rig,
     value: &StockUnissuedInvocation,
@@ -40,6 +43,7 @@ async fn capture(
         .capture_stock_original_unissued(r.binding.clone(), value, r.enrollment.proof())
         .await
 }
+#[cfg(test)]
 async fn read_fact(
     r: &Rig,
     receipt: &StockAcceptanceReceipt,
@@ -51,6 +55,7 @@ async fn read_fact(
         )
         .await
 }
+#[cfg(test)]
 #[tokio::test]
 async fn retained_v14_original_refusals_are_durable_idempotent_and_keep_holds_without_clock() {
     for mode in 0..4 {
@@ -110,6 +115,7 @@ async fn retained_v14_original_refusals_are_durable_idempotent_and_keep_holds_wi
         r.store.close().await.unwrap();
     }
 }
+#[cfg(test)]
 #[tokio::test]
 async fn every_original_negative_write_failure_preserves_owned_proof_and_all_holds() {
     for statement in [
@@ -147,6 +153,7 @@ async fn every_original_negative_write_failure_preserves_owned_proof_and_all_hol
         r.store.close().await.unwrap();
     }
 }
+#[cfg(test)]
 #[tokio::test]
 async fn unknown_original_negative_commit_reconciles_same_owner_without_clock_or_reissue() {
     let r = Rig::new().await;
@@ -185,6 +192,7 @@ async fn unknown_original_negative_commit_reconciles_same_owner_without_clock_or
     assert_pool(&r, 80, 9, 1, 2).await;
     r.store.close().await.unwrap();
 }
+#[cfg(test)]
 #[tokio::test]
 async fn original_negative_projections_and_protected_bodies_are_authenticated_after_reopen() {
     for statement in [
@@ -220,6 +228,7 @@ async fn original_negative_projections_and_protected_bodies_are_authenticated_af
         }
     }
 }
+#[cfg(test)]
 #[tokio::test]
 async fn later_valid_evidence_does_not_erase_original_refusal_or_release_backing() {
     let r = Rig::new().await;
@@ -292,6 +301,7 @@ async fn later_valid_evidence_does_not_erase_original_refusal_or_release_backing
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn retained_original_refusal_survives_expired_and_revoked_permission_without_pool_effects() {
     for expired in [false, true] {
@@ -354,6 +364,7 @@ async fn retained_original_refusal_survives_expired_and_revoked_permission_witho
         r.store.close().await.unwrap();
     }
 }
+#[cfg(test)]
 #[tokio::test]
 async fn lost_original_negative_append_waiter_drains_and_reopens_the_same_fact() {
     let mut r = Rig::new().await;

@@ -16,6 +16,7 @@ use radroots_transport::{
 #[path = "delivery_boundaries_tests.rs"]
 mod boundaries;
 
+#[cfg(test)]
 fn intent(outer: &PrivateEnvelopeCandidate, request: u8) -> DeliveryIntent {
     DeliveryIntent::new(
         &format!("{request:064x}"),
@@ -26,6 +27,7 @@ fn intent(outer: &PrivateEnvelopeCandidate, request: u8) -> DeliveryIntent {
     )
     .unwrap()
 }
+#[cfg(test)]
 pub(super) async fn request(
     r: &Rig,
     original: &StockAcceptanceReceipt,
@@ -42,6 +44,7 @@ pub(super) async fn request(
     )
     .unwrap()
 }
+#[cfg(test)]
 pub(super) async fn claim(
     r: &Rig,
     original: &StockAcceptanceReceipt,
@@ -58,6 +61,7 @@ pub(super) async fn claim(
     };
     value
 }
+#[cfg(test)]
 pub(super) fn observed(
     attempt: &StockDeliveryAttempt,
     outcome: DeliveryOutcome,
@@ -70,6 +74,7 @@ pub(super) fn observed(
     )
     .unwrap()
 }
+#[cfg(test)]
 pub(super) async fn save(
     r: &Rig,
     observation: &StockDeliveryObservation,
@@ -85,6 +90,7 @@ pub(super) async fn save(
     *receipt
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn fresh_attempt_existing_request_and_reopen_keep_original_outer_and_stock_effects() {
     let (mut r, original, _, outer) = setup(17).await;
@@ -138,6 +144,7 @@ async fn fresh_attempt_existing_request_and_reopen_keep_original_outer_and_stock
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn first_null_observation_is_immutable_other_classes_append_and_acceptance_is_sticky() {
     let (mut r, original, _, outer) = setup(17).await;
@@ -198,6 +205,7 @@ async fn first_null_observation_is_immutable_other_classes_append_and_acceptance
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn obtained_outcomes_survive_clock_loss_expiry_and_revocation_without_authorizing_reads() {
     for mode in ["clock", "expired", "revoked"] {
@@ -248,6 +256,7 @@ async fn obtained_outcomes_survive_clock_loss_expiry_and_revocation_without_auth
     }
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn wrong_route_event_request_and_target_cannot_create_delivery_or_outcome_records() {
     use radroots_transport::{DeliveryReceipt, sink::DeliveryRequest};
@@ -345,6 +354,7 @@ async fn wrong_route_event_request_and_target_cannot_create_delivery_or_outcome_
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn failed_attempt_and_observation_writes_roll_back_before_same_request_can_be_confirmed() {
     for (attempt_fault, observation_fault) in [
@@ -410,6 +420,7 @@ async fn failed_attempt_and_observation_writes_roll_back_before_same_request_can
     }
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn unknown_observation_commit_keeps_original_owner_until_same_owner_reconciliation() {
     let (r, original, _, outer) = setup(17).await;

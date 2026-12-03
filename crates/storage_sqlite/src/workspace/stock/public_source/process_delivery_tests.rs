@@ -11,9 +11,11 @@ use radroots_transport::{
     sink::DeliveryTargetReceipt,
 };
 
+#[cfg(test)]
 pub(super) fn candidate(c: &Control) -> PrivateEnvelopeCandidate {
     PrivateEnvelopeCandidate::from_obtained(c.recipient, &c.raw, &c.wrapping_key.unwrap()).unwrap()
 }
+#[cfg(test)]
 fn intent(c: &Control) -> DeliveryIntent {
     DeliveryIntent::new(
         &format!("{:064x}", 23),
@@ -24,6 +26,7 @@ fn intent(c: &Control) -> DeliveryIntent {
     )
     .unwrap()
 }
+#[cfg(test)]
 pub(super) fn source(
     binding: radroots_storage::workspace::WorkspaceBinding,
     minimum: InventoryCheckpointRef,
@@ -38,6 +41,7 @@ pub(super) fn source(
         request
     }
 }
+#[cfg(test)]
 pub(super) fn request(
     binding: radroots_storage::workspace::WorkspaceBinding,
     minimum: InventoryCheckpointRef,
@@ -58,6 +62,7 @@ pub(super) fn request(
         request
     }
 }
+#[cfg(test)]
 fn observation(
     attempt: &StockDeliveryAttempt,
     outcome: DeliveryOutcome,
@@ -69,6 +74,7 @@ fn observation(
     )
     .unwrap()
 }
+#[cfg(test)]
 pub(super) async fn prepare(r: &Rig, c: &Control) -> Option<TransactionId> {
     assert!(matches!(
         r.store
@@ -104,6 +110,7 @@ pub(super) async fn prepare(r: &Rig, c: &Control) -> Option<TransactionId> {
         None
     }
 }
+#[cfg(test)]
 pub(super) async fn apply(
     store: &NativeWorkspace,
     binding: radroots_storage::workspace::WorkspaceBinding,
@@ -152,6 +159,7 @@ pub(super) async fn apply(
         saved.transaction_id()
     }
 }
+#[cfg(test)]
 pub(super) async fn verify(r: &Rig, c: &Control, transaction: Option<TransactionId>) {
     let minimum = inventory_minimum(r).await;
     let outer = r

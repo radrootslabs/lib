@@ -7,10 +7,13 @@ use radroots_signing::{
     signer::BoxFuture,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(test)]
 static CLOCK_MODE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
 static CLOCK_CALLS: AtomicUsize = AtomicUsize::new(0);
 #[path = "unissued_tests.rs"]
 mod retained;
+#[cfg(test)]
 fn clock() -> Result<u64, radroots_signing::Error> {
     CLOCK_CALLS.fetch_add(1, Ordering::SeqCst);
     match CLOCK_MODE.load(Ordering::SeqCst) {
@@ -22,6 +25,7 @@ fn clock() -> Result<u64, radroots_signing::Error> {
         _ => Ok(150000),
     }
 }
+#[cfg(test)]
 #[tokio::test]
 async fn owned_original_local_refusal_retains_claim_and_holds_without_authorizing_abort_or_reissue()
 {
@@ -114,11 +118,13 @@ async fn owned_original_local_refusal_retains_claim_and_holds_without_authorizin
 }
 
 // Controlled IO classification model, not qualification of a remote adapter.
+#[cfg(test)]
 struct Callback {
     foreign: IntentBinding,
     mode: u8,
     calls: AtomicUsize,
 }
+#[cfg(test)]
 impl ExactIssuer for Callback {
     fn issue_exact(&self, intent: SigningIntent) -> BoxFuture<'_, SigningOutcome> {
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -131,6 +137,7 @@ impl ExactIssuer for Callback {
         })
     }
 }
+#[cfg(test)]
 #[tokio::test]
 async fn foreign_refusal_unknown_and_malformed_output_never_create_original_unissued_observations()
 {

@@ -14,13 +14,16 @@ use std::{
     time::Duration,
 };
 
+#[cfg(test)]
 const BARRIER: &str = "RADROOTS_STOCK_PROCESS_BOUNDARY_V1";
+#[cfg(test)]
 const CHILD: &str = "workspace::stock::public_source::tests::provider::history::acceptance::signing::claims::evidence::installations::process_death::stock_process_child";
 #[path = "process_delivery_tests.rs"]
 mod delivery;
 #[path = "process_rewrap_tests.rs"]
 mod rewrap;
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 enum Edge {
     Capture,
@@ -34,6 +37,7 @@ enum Edge {
     RewrapDelivery,
     RewrapObservation,
 }
+#[cfg(test)]
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Control {
@@ -49,13 +53,16 @@ struct Control {
     delivery_transaction: Option<TransactionId>,
     rewrap: Option<rewrap::Original>,
 }
+#[cfg(test)]
 struct KillOnDrop(Child);
+#[cfg(test)]
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
 }
+#[cfg(test)]
 fn stop_at_boundary(root: &std::path::Path) -> Option<TransactionId> {
     let mut child = KillOnDrop(
         Command::new(std::env::current_exe().unwrap())
@@ -100,6 +107,7 @@ fn stop_at_boundary(root: &std::path::Path) -> Option<TransactionId> {
     transaction
 }
 
+#[cfg(test)]
 #[tokio::test]
 #[ignore = "private child invoked only by the bounded process-death harness"]
 async fn stock_process_child() {
@@ -304,6 +312,7 @@ async fn stock_process_child() {
     }
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn process_death_before_and_after_confirmed_stock_writes_preserves_originals_and_dispatch_boundaries()
  {

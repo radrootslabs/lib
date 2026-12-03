@@ -9,6 +9,7 @@ mod snapshots;
 use crate::workspace::StockEvidenceCapture;
 use radroots_storage::inventory::{StockEvidenceOutcome, StockEvidenceReceipt};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
 async fn obtained(
     r: &Rig,
     receipt: &StockAcceptanceReceipt,
@@ -33,12 +34,14 @@ async fn obtained(
     };
     (report, signed.with_json(str::to_owned))
 }
+#[cfg(test)]
 fn committed(value: StockEvidenceOutcome) -> StockEvidenceReceipt {
     let StockEvidenceOutcome::Committed(value) = value else {
         panic!("capture must confirm");
     };
     value
 }
+#[cfg(test)]
 #[tokio::test]
 async fn shared_capture_authenticates_actual_claim_and_rejects_substituted_descriptors_or_wire() {
     use radroots_storage::inventory::{InventoryStore, StockEvidenceRequest};
@@ -133,6 +136,7 @@ async fn shared_capture_authenticates_actual_claim_and_rejects_substituted_descr
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn original_peer_self_bytes_are_captured_once_reopened_and_preserve_first_optional_time() {
     let mut r = Rig::new().await;
@@ -196,6 +200,7 @@ async fn original_peer_self_bytes_are_captured_once_reopened_and_preserve_first_
     assert_pool(&r, 81, 8, 2, 2).await;
     r.store.close().await.unwrap();
 }
+#[cfg(test)]
 #[tokio::test]
 async fn already_obtained_bytes_survive_expiry_revocation_cancellation_and_missing_clock() {
     for mode in ["expired", "clock_unavailable", "revoked", "damaged_pool"] {
@@ -254,6 +259,7 @@ async fn already_obtained_bytes_survive_expiry_revocation_cancellation_and_missi
     }
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn distinct_valid_original_encodings_append_without_replacing_the_first_evidence() {
     let r = Rig::new().await;
@@ -295,6 +301,7 @@ async fn distinct_valid_original_encodings_append_without_replacing_the_first_ev
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn capture_refuses_wrong_recipient_bad_signature_and_wrong_original_credential() {
     let r = Rig::new().await;
@@ -332,6 +339,7 @@ async fn capture_refuses_wrong_recipient_bad_signature_and_wrong_original_creden
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn every_capture_write_failure_preserves_caller_bytes_and_original_holds() {
     for statement in [
@@ -379,6 +387,7 @@ async fn every_capture_write_failure_preserves_caller_bytes_and_original_holds()
     }
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn uncertain_capture_keeps_input_and_reopens_for_capture_without_another_signer_claim() {
     let mut r = Rig::new().await;
@@ -436,6 +445,7 @@ async fn uncertain_capture_keeps_input_and_reopens_for_capture_without_another_s
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn lost_capture_observer_drains_owned_input_and_reopens_the_exact_original_bytes() {
     let mut r = Rig::new().await;
@@ -471,6 +481,7 @@ async fn lost_capture_observer_drains_owned_input_and_reopens_the_exact_original
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn evidence_projection_or_protected_byte_damage_refuses_read_and_replacement() {
     for statement in [
@@ -514,6 +525,7 @@ async fn evidence_projection_or_protected_byte_damage_refuses_read_and_replaceme
     }
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn capture_rechecks_original_claim_plan_root_and_grant_after_provider_io() {
     for statement in [
@@ -553,6 +565,7 @@ async fn capture_rechecks_original_claim_plan_root_and_grant_after_provider_io()
     }
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn bounded_evidence_pages_recover_all_original_outputs_by_operation_after_reopen() {
     let mut r = Rig::new().await;

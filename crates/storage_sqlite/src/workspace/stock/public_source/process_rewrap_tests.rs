@@ -3,6 +3,7 @@ use super::*;
 use radroots_domain::EnvelopeEventId;
 use radroots_storage::{command::PrivateEnvelopeCandidate, inventory::*};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Original {
@@ -11,6 +12,7 @@ pub(super) struct Original {
     transaction: TransactionId,
     digest: [u8; 32],
 }
+#[cfg(test)]
 fn base(
     binding: radroots_storage::workspace::WorkspaceBinding,
     minimum: InventoryCheckpointRef,
@@ -18,6 +20,7 @@ fn base(
 ) -> StockEnvelopeRequest {
     StockEnvelopeRequest::new(binding, minimum, c.operation, c.digest, c.recipient, None).unwrap()
 }
+#[cfg(test)]
 fn request(
     binding: radroots_storage::workspace::WorkspaceBinding,
     minimum: InventoryCheckpointRef,
@@ -31,12 +34,14 @@ fn request(
         request
     }
 }
+#[cfg(test)]
 fn proof(r: &Rig) -> AttachmentProof {
     r.enrollment
         .proof()
         .with_secret(|bytes| AttachmentProof::from_protected_input(bytes))
         .unwrap()
 }
+#[cfg(test)]
 pub(super) async fn prepare(r: &Rig, c: &mut Control) {
     let StockEnvelopeOutcome::Committed(first) = r
         .store
@@ -126,6 +131,7 @@ pub(super) async fn prepare(r: &Rig, c: &mut Control) {
         c.delivery_transaction = Some(attempt.transaction_id());
     }
 }
+#[cfg(test)]
 pub(super) async fn apply(
     store: &NativeWorkspace,
     binding: radroots_storage::workspace::WorkspaceBinding,
@@ -161,6 +167,7 @@ pub(super) async fn apply(
         _ => unreachable!(),
     }
 }
+#[cfg(test)]
 pub(super) async fn verify(r: &Rig, c: &Control, transaction: Option<TransactionId>) {
     let original = c.rewrap.as_ref().unwrap();
     let first = r

@@ -5,11 +5,13 @@ use radroots_storage::inventory::{
     StockDeliveryAttemptOutcome, StockRewrapAdmission, StockRewrapOutcome, StockRewrapRequest,
     StockRewrapState,
 };
+#[cfg(test)]
 struct Additional {
     outer: PrivateEnvelopeCandidate,
     admission: Option<StockRewrapAdmission>,
     id: OperationId,
 }
+#[cfg(test)]
 impl core::ops::Deref for Additional {
     type Target = PrivateEnvelopeCandidate;
     fn deref(&self) -> &Self::Target {
@@ -18,6 +20,7 @@ impl core::ops::Deref for Additional {
 }
 use radroots_transport::outcome::DeliveryOutcome;
 
+#[cfg(test)]
 async fn additional(
     r: &Rig,
     original: &StockAcceptanceReceipt,
@@ -68,6 +71,7 @@ async fn additional(
         id,
     }
 }
+#[cfg(test)]
 async fn selected(
     r: &Rig,
     original: &StockAcceptanceReceipt,
@@ -77,6 +81,7 @@ async fn selected(
         .await
         .with_envelope(outer.event_id())
 }
+#[cfg(test)]
 async fn capture_request(
     r: &Rig,
     original: &StockAcceptanceReceipt,
@@ -84,6 +89,7 @@ async fn capture_request(
 ) -> StockRewrapRequest {
     StockRewrapRequest::new(selected(r, original, new).await, new.id)
 }
+#[cfg(test)]
 #[tokio::test]
 async fn retained_rewrap_admission_requires_exact_original_and_consent_relationships() {
     let (r, original, _, outer) = setup(18).await;
@@ -282,6 +288,7 @@ async fn ordinary_outbox_refuses_retained_stock_signing_installation_and_transpo
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn rewrapping_preserves_original_bytes_and_independent_transactions_across_reopen() {
     let (mut r, original, _, outer) = setup(18).await;
@@ -365,6 +372,7 @@ async fn rewrapping_preserves_original_bytes_and_independent_transactions_across
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn rewrapping_delivery_preserves_global_policy_and_counters_but_scopes_acceptance_to_each_outer()
  {
@@ -501,6 +509,7 @@ async fn rewrapping_delivery_preserves_global_policy_and_counters_but_scopes_acc
     balances(&r, 81, 8, 0, 2, 3).await;
     r.store.close().await.unwrap();
 }
+#[cfg(test)]
 #[tokio::test]
 async fn rewrapping_first_delivery_does_not_fabricate_original_envelope_acceptance() {
     let (r, original, _, outer) = setup(18).await;
@@ -558,6 +567,7 @@ async fn rewrapping_first_delivery_does_not_fabricate_original_envelope_acceptan
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn rewrapping_late_unprotected_index_cannot_cross_final_transaction_witnesses() {
     use sqlx::Connection;
@@ -601,6 +611,7 @@ async fn rewrapping_late_unprotected_index_cannot_cross_final_transaction_witnes
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn rewrapping_refuses_retained_catalog_seventeen_without_upgrading_it() {
     use sqlx::Connection;
@@ -632,6 +643,7 @@ async fn rewrapping_refuses_retained_catalog_seventeen_without_upgrading_it() {
     db.close().await.unwrap();
     r.store.close().await.unwrap();
 }
+#[cfg(test)]
 #[tokio::test]
 async fn rewrapping_retains_borrowed_original_through_statement_and_commit_failure_and_clock_loss()
 {
@@ -711,6 +723,7 @@ async fn rewrapping_retains_borrowed_original_through_statement_and_commit_failu
     }
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn rewrapping_same_request_has_one_confirmed_admission_and_unknown_wrap_is_not_reissued() {
     let (mut r, original, _, outer) = setup(18).await;
@@ -779,6 +792,7 @@ async fn rewrapping_same_request_has_one_confirmed_admission_and_unknown_wrap_is
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn rewrapping_dropped_admission_waiter_cannot_reclaim_the_same_request() {
     let (mut r, original, _, outer) = setup(18).await;
@@ -824,6 +838,7 @@ async fn rewrapping_dropped_admission_waiter_cannot_reclaim_the_same_request() {
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn rewrapping_admission_statement_and_commit_failures_repair_without_clock_or_new_permit() {
     use sqlx::Connection;
@@ -902,6 +917,7 @@ async fn rewrapping_admission_statement_and_commit_failures_repair_without_clock
     }
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn rewrapping_pages_include_uncaptured_admissions_at_sixteen_with_stable_cursors() {
     let (mut r, original, _, outer) = setup(18).await;
@@ -970,6 +986,7 @@ async fn rewrapping_pages_include_uncaptured_admissions_at_sixteen_with_stable_c
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn rewrapping_oversized_unprotected_index_is_refused_without_changing_originals() {
     use sqlx::Connection;

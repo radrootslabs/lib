@@ -6,6 +6,7 @@ use crate::workspace::{
 use radroots_signing::issuance::{ExactIssuer, ExactRecoveryKind, OutcomeKind};
 use radroots_storage::inventory::StockEvidenceOutcome;
 
+#[cfg(test)]
 async fn replay_ready(r: &Rig) -> StockAcceptanceReceipt {
     let (_, receipt) = prepared(r).await;
     let candidate = candidate_with_replay(r, &receipt, 42, SigningReplay::LocalReplaySafe).await;
@@ -25,12 +26,14 @@ async fn replay_ready(r: &Rig) -> StockAcceptanceReceipt {
     );
     receipt
 }
+#[cfg(test)]
 fn local() -> LocalSigner {
     LocalSigner::with_clock(SecretKey::parse(&format!("{:064x}", 3)).unwrap(), || {
         Ok(150000)
     })
     .unwrap()
 }
+#[cfg(test)]
 async fn refused(
     r: &Rig,
     receipt: &StockAcceptanceReceipt,
@@ -60,6 +63,7 @@ async fn refused(
     }
     report
 }
+#[cfg(test)]
 async fn snapshot(
     r: &Rig,
     receipt: &StockAcceptanceReceipt,
@@ -77,6 +81,7 @@ async fn snapshot(
         .await
         .unwrap()
 }
+#[cfg(test)]
 #[tokio::test]
 async fn current_claimed_cleanup_releases_exact_originals_once_and_preserves_every_fact() {
     for count in [1, 2] {
@@ -155,6 +160,7 @@ async fn current_claimed_cleanup_releases_exact_originals_once_and_preserves_eve
         r.store.close().await.unwrap();
     }
 }
+#[cfg(test)]
 #[tokio::test]
 async fn unrecorded_original_refusal_and_untracked_retained_claims_never_authorize_cleanup() {
     for catalog in [14, 15, 16] {
@@ -172,6 +178,7 @@ async fn unrecorded_original_refusal_and_untracked_retained_claims_never_authori
         r.store.close().await.unwrap();
     }
 }
+#[cfg(test)]
 #[tokio::test]
 async fn held_replay_permission_prevents_release_and_late_original_output_stays_installable() {
     let r = Rig::new().await;
@@ -226,6 +233,7 @@ async fn held_replay_permission_prevents_release_and_late_original_output_stays_
     balances(&r, 80, 9, 0, 1, 3).await;
     r.store.close().await.unwrap();
 }
+#[cfg(test)]
 #[tokio::test]
 async fn every_claimed_cleanup_write_fault_rolls_back_release_and_keeps_original_proofs() {
     for statement in [
@@ -262,6 +270,7 @@ async fn every_claimed_cleanup_write_fault_rolls_back_release_and_keeps_original
         r.store.close().await.unwrap();
     }
 }
+#[cfg(test)]
 #[tokio::test]
 async fn uncertain_claimed_cleanup_fences_owner_and_reopens_without_erasing_claims_or_facts() {
     let mut r = Rig::new().await;
@@ -302,6 +311,7 @@ async fn uncertain_claimed_cleanup_fences_owner_and_reopens_without_erasing_clai
     balances(&r, 80, 10, 0, 0, 3).await;
     r.store.close().await.unwrap();
 }
+#[cfg(test)]
 #[tokio::test]
 async fn contradictory_late_signed_bytes_are_retained_and_fence_fresh_stock() {
     let r = Rig::new().await;
@@ -391,6 +401,7 @@ async fn contradictory_late_signed_bytes_are_retained_and_fence_fresh_stock() {
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn lost_claimed_cleanup_waiter_drains_before_reopen_and_keeps_original_proofs() {
     let mut r = Rig::new().await;
@@ -424,6 +435,7 @@ async fn lost_claimed_cleanup_waiter_drains_before_reopen_and_keeps_original_pro
     balances(&r, 80, 10, 0, 0, 3).await;
     r.store.close().await.unwrap();
 }
+#[cfg(test)]
 #[tokio::test]
 async fn damaged_original_fact_never_becomes_release_permission_or_an_automatic_repair() {
     for statement in [

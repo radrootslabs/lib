@@ -7,9 +7,11 @@ use crate::workspace::{
 use radroots_signing::issuance::ExactRecoveryKind;
 use radroots_storage::inventory::StockEvidenceOutcome;
 
+#[cfg(test)]
 async fn local_ready(r: &Rig) -> StockAcceptanceReceipt {
     local_ready_command(r).await.1
 }
+#[cfg(test)]
 async fn local_ready_command(r: &Rig) -> (CapturedOrderAcceptance, StockAcceptanceReceipt) {
     let (command, receipt) = prepared(r).await;
     let candidate = candidate_with_replay(r, &receipt, 42, SigningReplay::LocalReplaySafe).await;
@@ -25,6 +27,7 @@ async fn local_ready_command(r: &Rig) -> (CapturedOrderAcceptance, StockAcceptan
     assert_eq!(plan.plan().replay(), SigningReplay::LocalReplaySafe);
     (command, receipt)
 }
+#[cfg(test)]
 async fn authorize(
     r: &Rig,
     receipt: &StockAcceptanceReceipt,
@@ -34,6 +37,7 @@ async fn authorize(
         .authorize_stock_exact_replay(selector(r, receipt, recipient).await, r.enrollment.proof())
         .await
 }
+#[cfg(test)]
 fn call(r: &Rig, deadline: u64) -> ProviderCall {
     ProviderCall::new(
         r.enrollment.input().participant(),
@@ -41,6 +45,7 @@ fn call(r: &Rig, deadline: u64) -> ProviderCall {
         CancellationSignal::new(),
     )
 }
+#[cfg(test)]
 fn signer() -> LocalSigner {
     LocalSigner::with_clock(SecretKey::parse(&format!("{:064x}", 3)).unwrap(), || {
         Ok(150000)
@@ -51,6 +56,7 @@ fn signer() -> LocalSigner {
 #[path = "replay_admission_tests.rs"]
 mod admissions;
 
+#[cfg(test)]
 #[tokio::test]
 async fn original_local_claim_reopens_recovers_exact_s_and_installs_once_without_another_hold() {
     let mut r = Rig::new().await;
@@ -167,6 +173,7 @@ async fn original_local_claim_reopens_recovers_exact_s_and_installs_once_without
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn ordinary_outbox_refuses_exact_replay_without_adopting_stock_authority() {
     let r = Rig::new().await;
@@ -224,6 +231,7 @@ async fn ordinary_outbox_refuses_exact_replay_without_adopting_stock_authority()
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn missing_claim_nonreplayable_policy_and_original_expiry_never_mint_replay_permission() {
     for mode in [0, 1, 2] {
@@ -259,6 +267,7 @@ async fn missing_claim_nonreplayable_policy_and_original_expiry_never_mint_repla
     }
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn wrong_original_digest_recipient_and_damaged_claim_or_backing_refuse_without_new_effect() {
     for mode in [0, 1, 2, 3] {
@@ -323,6 +332,7 @@ async fn wrong_original_digest_recipient_and_damaged_claim_or_backing_refuse_wit
     }
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn replacement_recover_only_grant_reads_the_original_but_cannot_authorize_local_recomputation()
  {
@@ -413,6 +423,7 @@ async fn replacement_recover_only_grant_reads_the_original_but_cannot_authorize_
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn replay_authorization_rechecks_actual_late_root_grant_plan_claim_backing_and_clock_changes()
 {
@@ -475,6 +486,7 @@ async fn replay_authorization_rechecks_actual_late_root_grant_plan_claim_backing
     }
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn observer_loss_drains_authorization_without_signing_or_a_new_claim_and_reopen_keeps_original()
  {
@@ -515,6 +527,7 @@ async fn observer_loss_drains_authorization_without_signing_or_a_new_claim_and_r
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn uncertain_original_claim_never_authorizes_replay_and_reopen_does_not_create_a_missing_claim()
  {

@@ -9,6 +9,7 @@ mod exact_recovery;
 use crate::workspace::{StockClaimOutcome, StockClaimRequest, StockSigningAttempt};
 use radroots_signing::issuance::OutcomeKind;
 
+#[cfg(test)]
 async fn selector(
     r: &Rig,
     receipt: &StockAcceptanceReceipt,
@@ -22,6 +23,7 @@ async fn selector(
         recipient,
     )
 }
+#[cfg(test)]
 async fn claim(
     r: &Rig,
     receipt: &StockAcceptanceReceipt,
@@ -31,6 +33,7 @@ async fn claim(
         .claim_stock_signing_attempt(selector(r, receipt, recipient).await, r.enrollment.proof())
         .await
 }
+#[cfg(test)]
 async fn read(
     r: &Rig,
     receipt: &StockAcceptanceReceipt,
@@ -40,12 +43,14 @@ async fn read(
         .stock_signing_attempt(selector(r, receipt, recipient).await, r.enrollment.proof())
         .await
 }
+#[cfg(test)]
 async fn ready(r: &Rig) -> StockAcceptanceReceipt {
     let (_, receipt) = prepared(r).await;
     bound(bind(r, &receipt, 42).await.unwrap());
     receipt
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn signing_claim_codec_revalidates_every_original_plan_and_attempt_coordinate() {
     use crate::workspace::stock::issuance::claim::codec;
@@ -94,6 +99,7 @@ async fn signing_claim_codec_revalidates_every_original_plan_and_attempt_coordin
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn fresh_claim_refuses_damaged_current_pool_backing() {
     let r = Rig::new().await;
@@ -113,6 +119,7 @@ async fn fresh_claim_refuses_damaged_current_pool_backing() {
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn fresh_t1_and_claim_accept_legitimate_available_stock_changes_without_reallocating() {
     let r = Rig::new().await;
@@ -155,6 +162,7 @@ async fn fresh_t1_and_claim_accept_legitimate_available_stock_changes_without_re
     );
     r.store.close().await.unwrap();
 }
+#[cfg(test)]
 async fn reopen_plain(r: &mut Rig) {
     r.store.close().await.unwrap();
     r.store = NativeWorkspace::open_seller_stock(
@@ -167,6 +175,7 @@ async fn reopen_plain(r: &mut Rig) {
     .unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn each_recipient_gets_one_confirmed_permit_and_original_reopen_never_redispatches() {
     let mut r = Rig::new().await;
@@ -227,6 +236,7 @@ async fn each_recipient_gets_one_confirmed_permit_and_original_reopen_never_redi
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn claim_requires_original_t1_and_refuses_wrong_identity_digest_recipient_and_expiry() {
     let r = Rig::new().await;
@@ -280,6 +290,7 @@ async fn claim_requires_original_t1_and_refuses_wrong_identity_digest_recipient_
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn each_actual_claim_write_failure_rolls_back_without_dispatch_permission() {
     for statement in [
@@ -314,6 +325,7 @@ async fn each_actual_claim_write_failure_rolls_back_without_dispatch_permission(
     }
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn unknown_claim_commit_fences_the_owner_and_requires_actual_reopen_reconciliation() {
     let mut r = Rig::new().await;
@@ -368,6 +380,7 @@ async fn unknown_claim_commit_fences_the_owner_and_requires_actual_reopen_reconc
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn lost_claim_observer_drains_and_reopens_as_existing_without_a_permit() {
     let mut r = Rig::new().await;
@@ -403,6 +416,7 @@ async fn lost_claim_observer_drains_and_reopens_as_existing_without_a_permit() {
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn protected_claim_or_projection_damage_never_becomes_permission_to_reissue() {
     for statement in [
@@ -434,6 +448,7 @@ async fn protected_claim_or_projection_damage_never_becomes_permission_to_reissu
     }
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn claim_rechecks_original_plan_projection_grant_root_and_clock_after_provider_io() {
     for statement in [
@@ -478,6 +493,7 @@ async fn claim_rechecks_original_plan_projection_grant_root_and_clock_after_prov
     }
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn replacement_recovery_only_can_read_original_claims_but_cannot_create_missing_claims() {
     let r = Rig::new().await;
