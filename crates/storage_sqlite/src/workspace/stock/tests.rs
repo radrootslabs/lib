@@ -89,6 +89,36 @@ async fn grant_set_confirmation_requires_exact_history_and_bounds_materializatio
     transaction.rollback().await.unwrap();
     assert_eq!(grants::check_state(&mut connection, expected).await, Ok(()));
 
+    sqlx::raw_sql("PRAGMA ignore_check_constraints=ON")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    for (length, result) in [
+        (0, Err(WorkspaceError::RecoveryRequired)),
+        (262144, Ok(())),
+        (262145, Err(WorkspaceError::RecoveryRequired)),
+    ] {
+        let mut row = connection.begin().await.unwrap();
+        assert_eq!(
+            sqlx::query("UPDATE stock_grants SET protected=zeroblob(?) WHERE grant_id=?")
+                .bind(length)
+                .bind(owner.as_bytes().as_slice())
+                .execute(&mut *row)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        let exact = grants::single_state(owner, &vec![0; length as usize]).unwrap();
+        assert_eq!(grants::check_state(&mut row, exact).await, result);
+        row.rollback().await.unwrap();
+    }
+    sqlx::raw_sql("PRAGMA ignore_check_constraints=OFF")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(grants::check_state(&mut connection, expected).await, Ok(()));
+
     for id in 2..=65 {
         sqlx::query("INSERT INTO stock_grants(grant_id,protected) VALUES(?,?)")
             .bind([id; 32].as_slice())

@@ -3,7 +3,6 @@ use super::*;
 use radroots_domain::{CheckpointDigest, PoolId};
 use radroots_storage::command::OperationError;
 use sha2::{Digest, Sha256};
-use sqlx::Row;
 
 pub(super) enum StockRecord {
     Legacy(GrantRecord),
@@ -88,34 +87,27 @@ pub(super) fn single_state(
 async fn snapshot(
     connection: &mut SqliteConnection,
 ) -> Result<Vec<(GrantId, Vec<u8>)>, WorkspaceError> {
-    // The count is checked before materializing bounded rows. Revoked grants
-    // remain retained; exhaustion requires an explicit successor contract.
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM stock_grants")
-        .fetch_one(&mut *connection)
-        .await
-        .map_err(|_| WorkspaceError::RecoveryRequired)?;
-    if !(1..=64).contains(&count) {
+    // Bound the protected rows in the same SQLite snapshot as their count.
+    // Revoked grants still consume capacity.
+    let rows: Vec<(Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT grant_id, CASE WHEN length(protected) BETWEEN 1 AND 262144 THEN protected END
+         FROM stock_grants ORDER BY grant_id
+         LIMIT (SELECT CASE WHEN count(*) BETWEEN 1 AND 64 THEN 64 ELSE 0 END FROM stock_grants)",
+    )
+    .fetch_all(connection)
+    .await
+    .map_err(|_| WorkspaceError::RecoveryRequired)?;
+    if rows.is_empty() {
         return Err(WorkspaceError::Capacity);
     }
-    let rows=sqlx::query("SELECT grant_id, CASE WHEN length(protected) BETWEEN 1 AND 262144 THEN protected END FROM stock_grants ORDER BY grant_id LIMIT 65").fetch_all(connection).await.map_err(|_|WorkspaceError::RecoveryRequired)?;
-    if rows.len() != count as usize {
-        return Err(WorkspaceError::RecoveryRequired);
-    }
     rows.into_iter()
-        .map(|row| {
-            let id: Vec<u8> = row
-                .try_get(0)
-                .map_err(|_| WorkspaceError::RecoveryRequired)?;
-            let protected: Vec<u8> = row
-                .try_get::<Option<Vec<u8>>, _>(1)
-                .map_err(|_| WorkspaceError::RecoveryRequired)?
-                .ok_or(WorkspaceError::RecoveryRequired)?;
+        .map(|(id, protected)| {
             Ok((
                 GrantId::from_bytes(
                     id.try_into()
                         .map_err(|_| WorkspaceError::RecoveryRequired)?,
                 ),
-                protected,
+                protected.ok_or(WorkspaceError::RecoveryRequired)?,
             ))
         })
         .collect()
@@ -137,12 +129,8 @@ pub(super) async fn check_state(
     connection: &mut SqliteConnection,
     expected: StockAuthorizationRef,
 ) -> Result<(), WorkspaceError> {
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM stock_grant_changes")
-        .fetch_one(&mut *connection)
-        .await
-        .map_err(|_| WorkspaceError::RecoveryRequired)?;
-    let maximum: i64 =
-        sqlx::query_scalar("SELECT coalesce(max(revision),1) FROM stock_grant_changes")
+    let (count, maximum): (i64, i64) =
+        sqlx::query_as("SELECT count(*), coalesce(max(revision),1) FROM stock_grant_changes")
             .fetch_one(&mut *connection)
             .await
             .map_err(|_| WorkspaceError::RecoveryRequired)?;
