@@ -467,17 +467,36 @@ async fn failed_negative_installation_rolls_back_all_changes_and_retains_origina
     let evidence = retain(&r, &amended, recipient).await;
     let minimum = inventory_minimum(&r).await;
     let mut raw = database(&r).await;
-    sqlx::raw_sql("CREATE TRIGGER fault BEFORE INSERT ON stock_obligation_changes BEGIN SELECT RAISE(ABORT,'synthetic fault'); END").execute(&mut raw).await.unwrap();
-    assert_eq!(
-        install(&r, &amended).await.unwrap_err(),
-        OperationError::StorageFailure
-    );
-    assert_eq!(inventory_minimum(&r).await, minimum);
-    balances(&r, 80, 7, 0, 3, 3).await;
-    sqlx::raw_sql("DROP TRIGGER fault")
-        .execute(&mut raw)
-        .await
-        .unwrap();
+    const COUNTS: &str = "SELECT
+        (SELECT count(*) FROM stock_operations),
+        (SELECT count(*) FROM stock_obligation_changes),
+        (SELECT count(*) FROM stock_agreements),
+        (SELECT count(*) FROM stock_publication_work)";
+    let counts: (i64, i64, i64, i64) = sqlx::query_as(COUNTS).fetch_one(&mut raw).await.unwrap();
+    for trigger in [
+        "CREATE TRIGGER fault BEFORE INSERT ON stock_obligation_changes BEGIN SELECT RAISE(ABORT,'synthetic fault'); END",
+        "CREATE TRIGGER fault BEFORE INSERT ON stock_obligation_changes BEGIN SELECT RAISE(IGNORE); END",
+    ] {
+        sqlx::raw_sql(trigger).execute(&mut raw).await.unwrap();
+        assert_eq!(
+            install(&r, &amended).await.unwrap_err(),
+            OperationError::StorageFailure,
+            "{trigger}"
+        );
+        assert_eq!(inventory_minimum(&r).await, minimum);
+        balances(&r, 80, 7, 0, 3, 3).await;
+        assert_eq!(
+            sqlx::query_as::<_, (i64, i64, i64, i64)>(COUNTS)
+                .fetch_one(&mut raw)
+                .await
+                .unwrap(),
+            counts
+        );
+        sqlx::raw_sql("DROP TRIGGER fault")
+            .execute(&mut raw)
+            .await
+            .unwrap();
+    }
     let result = installed(install(&r, &amended).await.unwrap());
     assert_eq!(
         result
