@@ -72,23 +72,38 @@ impl Projection {
         actor: PublicKey,
         entry: OperationId,
     ) -> Result<(), OperationError> {
-        match self {
+        let inserted = match self {
             Self::Original {
                 operation,
                 recipient,
             } => {
-                sqlx::query("INSERT INTO stock_envelopes(actor,operation_id,recipient,entry_id) VALUES(?,?,?,?)")
-                    .bind(actor.as_bytes().as_slice()).bind(operation.as_bytes().as_slice()).bind(recipient.as_bytes().as_slice()).bind(entry.as_bytes().as_slice())
-                    .execute(connection).await.map_err(|_| OperationError::StorageFailure)?;
+                sqlx::query(
+                    "INSERT INTO stock_envelopes(actor,operation_id,recipient,entry_id)
+                     VALUES(?,?,?,?)",
+                )
+                .bind(actor.as_bytes().as_slice())
+                .bind(operation.as_bytes().as_slice())
+                .bind(recipient.as_bytes().as_slice())
+                .bind(entry.as_bytes().as_slice())
+                .execute(connection)
+                .await
             }
             Self::Admission {
                 operation,
                 recipient,
                 request,
             } => {
-                sqlx::query("INSERT INTO stock_rewrap_admissions(actor,operation_id,recipient,request_id,entry_id) VALUES(?,?,?,?,?)")
-                    .bind(actor.as_bytes().as_slice()).bind(operation.as_bytes().as_slice()).bind(recipient.as_bytes().as_slice())
-                    .bind(request.as_bytes().as_slice()).bind(entry.as_bytes().as_slice()).execute(connection).await.map_err(|_| OperationError::StorageFailure)?;
+                sqlx::query(
+                    "INSERT INTO stock_rewrap_admissions(actor,operation_id,recipient,request_id,entry_id)
+                     VALUES(?,?,?,?,?)",
+                )
+                .bind(actor.as_bytes().as_slice())
+                .bind(operation.as_bytes().as_slice())
+                .bind(recipient.as_bytes().as_slice())
+                .bind(request.as_bytes().as_slice())
+                .bind(entry.as_bytes().as_slice())
+                .execute(connection)
+                .await
             }
             Self::Rewrap {
                 operation,
@@ -96,10 +111,23 @@ impl Projection {
                 admission,
                 event,
             } => {
-                sqlx::query("INSERT INTO stock_rewraps(actor,operation_id,recipient,admission_entry,event_id,entry_id) VALUES(?,?,?,?,?,?)")
-                    .bind(actor.as_bytes().as_slice()).bind(operation.as_bytes().as_slice()).bind(recipient.as_bytes().as_slice())
-                    .bind(admission.as_bytes().as_slice()).bind(event.as_bytes().as_slice()).bind(entry.as_bytes().as_slice()).execute(connection).await.map_err(|_| OperationError::StorageFailure)?;
+                sqlx::query(
+                    "INSERT INTO stock_rewraps(actor,operation_id,recipient,admission_entry,event_id,entry_id)
+                     VALUES(?,?,?,?,?,?)",
+                )
+                .bind(actor.as_bytes().as_slice())
+                .bind(operation.as_bytes().as_slice())
+                .bind(recipient.as_bytes().as_slice())
+                .bind(admission.as_bytes().as_slice())
+                .bind(event.as_bytes().as_slice())
+                .bind(entry.as_bytes().as_slice())
+                .execute(connection)
+                .await
             }
+        }
+        .map_err(|_| OperationError::StorageFailure)?;
+        if inserted.rows_affected() != 1 {
+            return Err(OperationError::StorageFailure);
         }
         Ok(())
     }

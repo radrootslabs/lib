@@ -370,6 +370,7 @@ async fn absent_installation_is_not_outer_capture_authority_and_retained15_never
 #[tokio::test]
 async fn every_outer_write_failure_retains_caller_bytes_and_no_partial_row_or_stock_effect() {
     for statement in [
+        "CREATE TRIGGER fault BEFORE INSERT ON stock_envelopes BEGIN SELECT RAISE(IGNORE); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operations WHEN NEW.family=10 BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_envelopes BEGIN SELECT RAISE(ABORT,'fixture'); END",
@@ -380,12 +381,12 @@ async fn every_outer_write_failure_retains_caller_bytes_and_no_partial_row_or_st
         let raw = outer.raw_json().to_owned();
         let mut db = database(&r).await;
         sqlx::raw_sql(statement).execute(&mut db).await.unwrap();
-        assert_eq!(
-            capture(&r, &original, &outer, None)
-                .await
-                .unwrap_err()
-                .code(),
-            "storage_failure"
+        assert!(
+            matches!(
+                capture(&r, &original, &outer, None).await,
+                Err(OperationError::StorageFailure)
+            ),
+            "{statement}"
         );
         assert_eq!(outer.raw_json(), raw);
         assert_eq!(inventory_minimum(&r).await, before);

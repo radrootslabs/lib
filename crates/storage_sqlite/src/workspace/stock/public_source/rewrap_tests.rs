@@ -656,11 +656,12 @@ async fn rewrapping_refuses_retained_catalog_seventeen_without_upgrading_it() {
 async fn rewrapping_retains_borrowed_original_through_statement_and_commit_failure_and_clock_loss()
 {
     use sqlx::Connection;
-    for uncertain in [false, true] {
+    for (uncertain, skipped_row) in [(false, true), (false, false), (true, false)] {
         let (r, original, _, outer) = setup(18).await;
         let first = committed_envelope(capture(&r, &original, &outer, None).await.unwrap());
         let new = additional(&r, &original, first).await;
         let request = capture_request(&r, &original, &new).await;
+        let before = inventory_minimum(&r).await;
         let mut fault = database(&r).await;
         if uncertain {
             sqlx::raw_sql("CREATE TABLE rewrap_deferred_fault(value INTEGER REFERENCES stock_authority(singleton) DEFERRABLE INITIALLY DEFERRED); CREATE TRIGGER rewrap_fault AFTER INSERT ON stock_rewraps BEGIN INSERT INTO rewrap_deferred_fault VALUES(2); END").execute(&mut fault).await.unwrap();
@@ -672,11 +673,24 @@ async fn rewrapping_retains_borrowed_original_through_statement_and_commit_failu
                 StockEnvelopeOutcome::Unknown(_)
             ));
         } else {
-            sqlx::raw_sql("CREATE TRIGGER rewrap_fault BEFORE INSERT ON stock_rewraps BEGIN SELECT RAISE(ABORT, 'rewrap_fault'); END").execute(&mut fault).await.unwrap();
+            let statement = if skipped_row {
+                "CREATE TRIGGER rewrap_fault BEFORE INSERT ON stock_rewraps BEGIN SELECT RAISE(IGNORE); END"
+            } else {
+                "CREATE TRIGGER rewrap_fault BEFORE INSERT ON stock_rewraps BEGIN SELECT RAISE(ABORT, 'rewrap_fault'); END"
+            };
+            sqlx::raw_sql(statement).execute(&mut fault).await.unwrap();
             assert!(matches!(
                 r.store.capture_stock_rewrap(request, proof(&r), &new).await,
                 Err(OperationError::StorageFailure)
             ));
+            assert_eq!(inventory_minimum(&r).await, before);
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM stock_rewraps")
+                    .fetch_one(&mut fault)
+                    .await
+                    .unwrap(),
+                0
+            );
         }
         r.clock.0.store(0, Ordering::SeqCst);
         sqlx::raw_sql("DROP TRIGGER rewrap_fault")
@@ -850,7 +864,7 @@ async fn rewrapping_dropped_admission_waiter_cannot_reclaim_the_same_request() {
 #[tokio::test]
 async fn rewrapping_admission_statement_and_commit_failures_repair_without_clock_or_new_permit() {
     use sqlx::Connection;
-    for uncertain in [false, true] {
+    for (uncertain, skipped_row) in [(false, true), (false, false), (true, false)] {
         let (r, original, _, outer) = setup(18).await;
         let first = committed_envelope(capture(&r, &original, &outer, None).await.unwrap());
         let mut db = database(&r).await;
@@ -880,11 +894,24 @@ async fn rewrapping_admission_statement_and_commit_failures_repair_without_clock
                 StockRewrapOutcome::Unknown(_)
             ));
         } else {
-            sqlx::raw_sql("CREATE TRIGGER admission_fault BEFORE INSERT ON stock_rewrap_admissions BEGIN SELECT RAISE(ABORT, 'admission_fault'); END").execute(&mut db).await.unwrap();
+            let statement = if skipped_row {
+                "CREATE TRIGGER admission_fault BEFORE INSERT ON stock_rewrap_admissions BEGIN SELECT RAISE(IGNORE); END"
+            } else {
+                "CREATE TRIGGER admission_fault BEFORE INSERT ON stock_rewrap_admissions BEGIN SELECT RAISE(ABORT, 'admission_fault'); END"
+            };
+            sqlx::raw_sql(statement).execute(&mut db).await.unwrap();
             assert!(matches!(
                 r.store.prepare_stock_rewrap(request(), proof(&r)).await,
                 Err(OperationError::StorageFailure)
             ));
+            assert_eq!(inventory_minimum(&r).await, minimum);
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM stock_rewrap_admissions")
+                    .fetch_one(&mut db)
+                    .await
+                    .unwrap(),
+                0
+            );
         }
         r.clock.0.store(0, Ordering::SeqCst);
         sqlx::raw_sql("DROP TRIGGER admission_fault")
