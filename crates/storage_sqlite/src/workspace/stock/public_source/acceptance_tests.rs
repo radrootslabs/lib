@@ -175,11 +175,18 @@ async fn prepare(
 }
 
 #[tokio::test]
-async fn ordinary_outbox_refuses_shared_acceptance_without_creating_or_adopting_stock() {
+async fn ordinary_outbox_refuses_stock_inventory_and_source_jobs_without_owner_effects() {
+    use radroots_domain::{EnvelopeEventId, stock::OptionMappingKey};
+
     let r = Rig::new().await;
     seed(&r, "10").await;
     let command = command(&r, 90, true).await;
     let request = request(&r, &command).await;
+    let snapshot = inspect(&r).await;
+    let line = &snapshot.terms().lines()[0];
+    let mapping = OptionMappingKey::new(line.source().coordinate(), line.option_id());
+    let listing = r.capture("listing_fixed");
+    let revision = listing.listing_revision();
     let (outbox, _, proof) = NativeWorkspace::initialize_local_outbox(
         &r.path.with_file_name("unsupported-acceptance-outbox"),
         crate::workspace::LocalOutboxConfig::seller(
@@ -194,12 +201,134 @@ async fn ordinary_outbox_refuses_shared_acceptance_without_creating_or_adopting_
     )
     .await
     .unwrap();
+    let copy = || {
+        proof
+            .with_secret(|value| AttachmentProof::from_protected_input(value))
+            .unwrap()
+    };
     let selected: &dyn InventoryStore = &outbox;
+    let (source_minimum, listing_minimum, minimum) = minima(&r).await;
+    let operation = command.context().operation_id();
+    let subject = r.enrollment.input().grant_id();
+    assert_eq!(
+        outbox
+            .stock_authority(r.enrollment.input().clone(), &proof)
+            .await
+            .unwrap_err(),
+        WorkspaceError::RecoveryRequired
+    );
     assert!(matches!(
-        selected.prepare_stock_acceptance(request, proof).await,
+        selected.prepare_stock_acceptance(request, copy()).await,
         Err(OperationError::UnsupportedOperation)
     ));
+    assert!(matches!(
+        selected
+            .inventory_operation(
+                r.binding.clone(),
+                minimum,
+                OperationId::from_bytes([80; 32]),
+                None,
+                copy()
+            )
+            .await,
+        Err(OperationError::UnsupportedOperation)
+    ));
+    assert!(matches!(
+        selected
+            .pool(r.binding.clone(), minimum, pool(80), copy())
+            .await,
+        Err(OperationError::UnsupportedOperation)
+    ));
+    assert!(matches!(
+        selected
+            .inspect_stock(r.binding.clone(), minimum, pool(80), copy())
+            .await,
+        Err(OperationError::UnsupportedOperation)
+    ));
+    assert!(matches!(
+        selected
+            .option_mapping(r.binding.clone(), minimum, mapping, copy())
+            .await,
+        Err(OperationError::UnsupportedOperation)
+    ));
+    assert!(matches!(
+        outbox
+            .stock_consent(r.binding.clone(), minimum, operation, subject, &proof)
+            .await,
+        Err(OperationError::UnsupportedOperation)
+    ));
+    assert!(matches!(
+        outbox
+            .retain_stock_listing(r.binding.clone(), listing_minimum, &listing, &proof)
+            .await,
+        Err(OperationError::UnsupportedOperation)
+    ));
+    assert!(matches!(
+        outbox
+            .stock_listing_source(r.binding.clone(), listing_minimum, revision, &proof)
+            .await,
+        Err(OperationError::UnsupportedOperation)
+    ));
+    assert!(matches!(
+        outbox
+            .stock_source(
+                r.binding.clone(),
+                source_minimum,
+                EnvelopeEventId::from_bytes([77; 32]),
+                &proof
+            )
+            .await,
+        Err(OperationError::UnsupportedOperation)
+    ));
+    assert!(matches!(
+        outbox
+            .stock_order_request(
+                r.binding.clone(),
+                minimum,
+                source_minimum,
+                listing_minimum,
+                identity("request"),
+                &proof
+            )
+            .await,
+        Err(OperationError::UnsupportedOperation)
+    ));
+    let (after_source, after_listing, after_inventory) = minima(&r).await;
+    assert_eq!(after_source, source_minimum);
+    assert_eq!(after_listing, listing_minimum);
+    assert_eq!(after_inventory, minimum);
     assert_pool(&r, 80, 10, 0, 1).await;
+
+    let owner_proof = r.enrollment.proof();
+    assert!(
+        r.store
+            .stock_consent(r.binding.clone(), minimum, operation, subject, owner_proof)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    consent(&r, &command).await;
+    let retained = r
+        .store
+        .stock_consent(
+            r.binding.clone(),
+            inventory_minimum(&r).await,
+            operation,
+            subject,
+            owner_proof,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.command_operation_id(), operation);
+    assert_eq!(retained.command_digest(), command.digest());
+    let listing = r
+        .store
+        .stock_listing_source(r.binding.clone(), listing_minimum, revision, owner_proof)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(listing.raw_json(), vector("listing_fixed"));
     outbox.close().await.unwrap();
     r.store.close().await.unwrap();
 }
