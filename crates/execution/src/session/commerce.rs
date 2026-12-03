@@ -14,8 +14,8 @@ use radroots_signing::{
 use radroots_storage::{
     command::{CommitAttempt, OperationError},
     inventory::{
-        InventoryCheckpointRef, StockAcceptanceReceipt, StockDeliverySummary, StockEvidenceReceipt,
-        StockEvidenceSource,
+        InventoryCheckpointRef, StockAcceptanceOutcome, StockAcceptanceReceipt,
+        StockDeliverySummary, StockEvidenceReceipt, StockEvidenceSource,
     },
     workspace::{AttachmentProof, WorkspaceBinding},
 };
@@ -36,6 +36,32 @@ pub struct AcceptanceSelection {
     pub operation: OperationId,
     /// Original captured command commitment.
     pub digest: CommandDigest,
+}
+
+/// Confirm the selected original after either terminal admission report.
+pub(super) fn confirm_acceptance_admission(
+    selection: &AcceptanceSelection,
+    outcome: StockAcceptanceOutcome,
+) -> crate::Result<()> {
+    let operation = selection.operation;
+    let attempt = match outcome {
+        StockAcceptanceOutcome::Prepared(value) => value.attempt(),
+        StockAcceptanceOutcome::Aborted(value) => value.attempt(),
+        StockAcceptanceOutcome::Unknown(_) => {
+            return Err(crate::Error::admission_uncertain(operation));
+        }
+    };
+    if attempt.workspace_id() != selection.binding.input().workspace_id()
+        || attempt.operation_id() != operation
+        || attempt.command_digest() != selection.digest
+        || attempt.transaction_id().is_none()
+    {
+        return Err(crate::Error::operation(
+            OperationError::RecoveryRequired,
+            crate::OperationContext::admission_unknown(operation),
+        ));
+    }
+    Ok(())
 }
 
 /// Original durable claim metadata, without a first-dispatch or replay permit.

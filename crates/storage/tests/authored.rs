@@ -942,6 +942,43 @@ fn authored_transition_guards_reject_every_independent_stale_or_incoherent_input
     }
 }
 
+#[test]
+fn retained_signed_bytes_do_not_reopen_stopped_or_claimed_artifacts() {
+    let mut artifact = signed_artifact(63);
+    let value = serde_json::to_value(&artifact).unwrap();
+    assert_artifact_json_rejected(value.clone(), "signing_state", serde_json::json!("planned"));
+    let mut stopped = value;
+    stopped["signing_state"] = serde_json::json!("cancelled");
+    let reconstructed = serde_json::from_value::<AuthoredArtifact>(stopped.clone()).unwrap();
+    assert!(reconstructed.signed().is_some());
+    assert_eq!(reconstructed.signing_state(), SigningState::Cancelled);
+    assert_artifact_json_rejected(stopped, "admission_state", serde_json::json!("inserted"));
+
+    artifact
+        .set_admission_claim(claim_for(&artifact, 1, 1, 12), 12)
+        .unwrap();
+    let original = artifact.clone();
+    assert_eq!(
+        artifact.set_admission_claim(claim_for(&artifact, 2, 2, 13), 13),
+        Err(Error::InvalidAuthoredTransition)
+    );
+    assert_eq!(
+        artifact.record_admission(AdmissionState::Rejected, None, None, 13),
+        Err(Error::InvalidAuthoredTransition)
+    );
+    assert_eq!(artifact, original);
+
+    let unsigned_plan = plan();
+    let mut unsigned =
+        AuthoredArtifact::planned(artifact_id(64), operation_id(), 0, &unsigned_plan, 10).unwrap();
+    let original = unsigned.clone();
+    assert_eq!(
+        unsigned.record_admission(AdmissionState::Inserted, None, None, 11),
+        Err(Error::InvalidAuthoredTransition)
+    );
+    assert_eq!(unsigned, original);
+}
+
 fn delivery_request() -> DeliveryRequest {
     let targets = TargetSet::new(vec![
         Target::nostr_relay("wss://one.example").unwrap(),

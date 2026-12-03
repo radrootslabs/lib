@@ -90,7 +90,7 @@ impl CommandRuntime {
             .snapshot(selection.clone(), proof)
             .await
             .map_err(fail)?;
-        observe(&selection, snapshot.as_ref()).map_err(fail)?;
+        let observed = observe(&selection, snapshot.as_ref()).map_err(fail)?;
         let installed = snapshot
             .installation()
             .ok_or_else(|| fail(OperationError::MissingHistory))?;
@@ -104,7 +104,7 @@ impl CommandRuntime {
             .and_then(|entry| entry.evidence)
             .ok_or_else(|| fail(OperationError::MissingHistory))?;
         let mut current = selection.clone();
-        current.minimum = snapshot.checkpoint();
+        current.minimum = observed.checkpoint();
         let original = inventory
             .stock_envelope(
                 request(&current, recipient).map_err(fail)?,

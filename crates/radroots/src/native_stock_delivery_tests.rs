@@ -91,21 +91,44 @@ async fn obtained_outer_is_retained_through_statement_and_commit_failure_and_clo
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_delivers_original_stock_outers_through_actual_loopback_transport() {
+    use super::{acknowledge_loopback_subscription, connect_stock_loopback_relays};
     use futures::{SinkExt, StreamExt};
     use radroots_transport_nostr::{
         Config, RelayAccess, RelayEndpoint, RelayProfile, RelayProfileKind, RelayUrlPolicy,
     };
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use tokio::sync::oneshot;
     use tokio_tungstenite::{accept_async, tungstenite::Message};
-    async fn relay(listener: tokio::net::TcpListener, originals: Vec<String>, misses: usize) {
+    async fn relay(
+        listener: tokio::net::TcpListener,
+        originals: Vec<String>,
+        misses: usize,
+        mut observe_until: oneshot::Receiver<()>,
+    ) {
         let (tcp, _) = listener.accept().await.unwrap();
+        tcp.set_nodelay(true).unwrap();
         let mut socket = accept_async(tcp).await.unwrap();
+        let subscription = acknowledge_loopback_subscription(&mut socket).await;
         for index in 0..(2 + misses) {
             let raw = tokio::time::timeout(Duration::from_secs(300), async {
                 loop {
-                    if let Message::Text(raw) = socket.next().await.unwrap().unwrap() {
+                    let frame = socket
+                        .next()
+                        .await
+                        .unwrap_or_else(|| {
+                            panic!("relay with {misses} misses closed on event {index}")
+                        })
+                        .unwrap_or_else(|error| {
+                            panic!("relay with {misses} misses on event {index}: {error}")
+                        });
+                    if let Message::Text(raw) = frame {
+                        let message: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                        if message[0] == "CLOSE" {
+                            assert_eq!(message[1], subscription);
+                            continue;
+                        }
                         break raw;
                     }
                 }
@@ -116,7 +139,7 @@ async fn recovery_delivers_original_stock_outers_through_actual_loopback_transpo
             assert_eq!(raw.as_str(), format!("[\"EVENT\",{original}]"));
             let event: serde_json::Value = serde_json::from_str(original).unwrap();
             socket
-                .send(Message::Text(
+                .feed(Message::Text(
                     serde_json::json!(["OK", "ff".repeat(32), true, ""])
                         .to_string()
                         .into(),
@@ -125,13 +148,35 @@ async fn recovery_delivers_original_stock_outers_through_actual_loopback_transpo
                 .unwrap();
             if index >= misses {
                 socket
-                    .send(Message::Text(
+                    .feed(Message::Text(
                         serde_json::json!(["OK", event["id"], true, ""])
                             .to_string()
                             .into(),
                     ))
                     .await
                     .unwrap();
+            }
+            socket.flush().await.unwrap();
+        }
+        // Observe an attached relay until the test has verified both receipts.
+        loop {
+            tokio::select! {
+                biased;
+                message = socket.next() => match message
+                    .expect("relay remains connected through receipt verification")
+                    .expect("relay remains readable through receipt verification")
+                {
+                    Message::Text(raw) => {
+                        let frame: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                        assert_ne!(frame[0], "EVENT", "relay received an extra publication");
+                    }
+                    Message::Close(_) => panic!("relay closed before receipt verification"),
+                    _ => {}
+                },
+                complete = &mut observe_until => {
+                    complete.expect("test retains ownership of relay observation");
+                    break;
+                }
             }
         }
     }
@@ -150,8 +195,10 @@ async fn recovery_delivers_original_stock_outers_through_actual_loopback_transpo
     let (command, first) = r.accept().await;
     let originals = r.io.sent.lock().unwrap().clone();
     assert_eq!(originals.len(), 2);
-    let accepted = tokio::spawn(relay(first_relay, originals.clone(), 0));
-    let partial = tokio::spawn(relay(second_relay, originals.clone(), 2));
+    let (finish_accepted, observe_accepted) = oneshot::channel();
+    let (finish_partial, observe_partial) = oneshot::channel();
+    let accepted = tokio::spawn(relay(first_relay, originals.clone(), 0, observe_accepted));
+    let partial = tokio::spawn(relay(second_relay, originals.clone(), 2, observe_partial));
     let config = Config::from_profile(
         RelayProfile::explicit(
             RelayProfileKind::Simulator,
@@ -163,8 +210,6 @@ async fn recovery_delivers_original_stock_outers_through_actual_loopback_transpo
     )
     .with_timeouts(1000, 1000, 500)
     .unwrap();
-    let transport = Arc::new(radroots_transport_nostr_native::create_transport(config));
-    *r.io.transport.lock().unwrap() = Some(transport.clone());
     // Real transport uses advancing UTC; only this injected test clock follows
     // it. Retained source events, S and original outers remain unchanged.
     r.clock.enable_realtime();
@@ -210,6 +255,10 @@ async fn recovery_delivers_original_stock_outers_through_actual_loopback_transpo
         .attach(grant.input().clone(), proof(grant.proof()))
         .await
         .unwrap();
+    // Prove both loopback connections ready before the first recovery attempt.
+    // The cold connection cases are exercised in the transport's own tests.
+    let transport = connect_stock_loopback_relays(config).await;
+    *r.io.transport.lock().unwrap() = Some(transport.clone());
     let incomplete = r
         .client
         .orders(&recovery)
@@ -254,6 +303,10 @@ async fn recovery_delivers_original_stock_outers_through_actual_loopback_transpo
     assert_eq!(&sent[2..4], originals.as_slice());
     assert_eq!(&sent[4..6], originals.as_slice());
     assert_eq!(r.control.signs.load(Ordering::SeqCst), 2);
+    finish_accepted
+        .send(())
+        .expect("accepted relay stays alive");
+    finish_partial.send(()).expect("partial relay stays alive");
     tokio::time::timeout(Duration::from_secs(10), accepted)
         .await
         .unwrap()

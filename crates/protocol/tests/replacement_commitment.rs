@@ -1,11 +1,11 @@
 #![cfg(feature = "commerce")]
 use radroots_domain::{
-    CommerceContent, CommerceHeader, CommercePayload, PublicKey, RecordId, Sequence, SourceId,
-    TermsAuthorization, TermsProposal, UnixSeconds,
+    CommerceContent, CommerceHeader, CommercePayload, OrderId, PublicKey, RecordId, Sequence,
+    SourceId, TermsAuthorization, TermsDigest, TermsProposal, ThreadId, UnixSeconds,
 };
 use radroots_protocol::{
     command::CapturedTermsInstallation,
-    commerce::{self, DecodedRecord, EncodedRecord},
+    commerce::{self, DecodedRecord, EncodedRecord, RecordWireError},
     terms::EncodedTerms,
 };
 use serde_json::{Value, json};
@@ -206,6 +206,11 @@ fn changed_base_sources_digest_sequence_authority_and_known_author_heads_refuse(
     let f = fixture(false);
     let original: Value = serde_json::from_slice(f.command.protected_wire()).unwrap();
     for (path, value) in [
+        (
+            "/context/actor/participant",
+            json!(f.base.content().header().buyer()),
+        ),
+        ("/context/expected/order_id", json!("70".repeat(32))),
         ("/context/expected/agreement", json!("71".repeat(32))),
         ("/context/expected/agreement", Value::Null),
         ("/context/expected/seller_sequence", json!("2")),
@@ -237,6 +242,7 @@ fn changed_base_sources_digest_sequence_authority_and_known_author_heads_refuse(
         );
     }
     for head in [
+        (f.head.0, Sequence::new(0).unwrap()),
         (f.base.record_id(), Sequence::new(2).unwrap()),
         (f.authorization.record_id(), Sequence::new(2).unwrap()),
         (f.head.0, Sequence::new(1).unwrap()),
@@ -267,6 +273,163 @@ fn changed_base_sources_digest_sequence_authority_and_known_author_heads_refuse(
 }
 
 #[test]
+fn replacement_requires_the_declared_record_families_and_actual_base_proposal() {
+    let f = fixture(false);
+    for (base, proposal, authorization) in [
+        (&f.proposal, &f.proposal, &f.authorization),
+        (&f.base, &f.proposal, &f.base),
+    ] {
+        assert_eq!(
+            commerce::replacement_commitment_rumor(
+                &f.command,
+                base,
+                proposal,
+                authorization,
+                f.head,
+                time(453),
+            )
+            .err(),
+            Some(RecordWireError::InvalidInput)
+        );
+    }
+    let CommercePayload::TermsProposed(original) = f.proposal.content().payload() else {
+        panic!();
+    };
+    let proposal = decoded(
+        &CommerceContent::new(
+            f.proposal.content().header().clone(),
+            CommercePayload::TermsProposed(
+                TermsProposal::new(
+                    None,
+                    original.terms().clone(),
+                    original.expires_at(),
+                    original.reason(),
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap(),
+    );
+    refuse_replacement(
+        &f,
+        &proposal,
+        &f.authorization,
+        f.command.input().terms_digest(),
+    );
+}
+
+fn refuse_replacement(
+    f: &Fixture,
+    proposal: &DecodedRecord,
+    authorization: &DecodedRecord,
+    digest: TermsDigest,
+) {
+    let mut wire: Value = serde_json::from_slice(f.command.protected_wire()).unwrap();
+    wire["input"]["proposal"] = json!(proposal.record_id());
+    wire["input"]["authorization"] = json!(authorization.record_id());
+    wire["input"]["terms_digest"] = json!(digest);
+    let command = CapturedTermsInstallation::parse(&serde_json::to_vec(&wire).unwrap()).unwrap();
+    assert_eq!(
+        commerce::replacement_commitment_rumor(
+            &command,
+            &f.base,
+            proposal,
+            authorization,
+            f.head,
+            time(453),
+        )
+        .err(),
+        Some(RecordWireError::InvalidInput)
+    );
+}
+
+#[test]
+fn replacement_rejects_authorization_of_other_original_records_and_terms() {
+    let f = fixture(false);
+    let digest = f.command.input().terms_digest();
+    let wrong_digest = TermsDigest::from_bytes([0x74; 32]);
+    let header = f.authorization.content().header();
+    for (proposal, authorized_digest, captured_digest) in [
+        (header.author_previous().unwrap(), digest, digest),
+        (f.proposal.record_id(), wrong_digest, digest),
+        (f.proposal.record_id(), wrong_digest, wrong_digest),
+    ] {
+        let authorization = decoded(
+            &CommerceContent::new(
+                header.clone(),
+                CommercePayload::TermsAuthorized(TermsAuthorization::new(
+                    proposal,
+                    authorized_digest,
+                    time(650),
+                )),
+            )
+            .unwrap(),
+        );
+        refuse_replacement(&f, &f.proposal, &authorization, captured_digest);
+    }
+}
+
+#[test]
+fn replacement_rejects_cross_scope_and_same_author_authorization_claims() {
+    let f = fixture(false);
+    let header = f.authorization.content().header();
+    let thread = header.thread_id();
+    let order = header.order_id().unwrap();
+    let buyer = header.buyer();
+    let seller = header.seller();
+    let other: PublicKey = "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
+        .parse()
+        .unwrap();
+    for (thread, order, buyer, seller, author, created_at) in [
+        (
+            ThreadId::from_bytes([0x49; 32]),
+            order,
+            buyer,
+            seller,
+            buyer,
+            time(452),
+        ),
+        (
+            thread,
+            OrderId::from_bytes([0x59; 32]),
+            buyer,
+            seller,
+            buyer,
+            time(452),
+        ),
+        (thread, order, other, seller, other, time(452)),
+        (thread, order, buyer, other, buyer, time(452)),
+        (thread, order, buyer, seller, seller, time(452)),
+        (thread, order, buyer, seller, buyer, time(454)),
+    ] {
+        let authorization = decoded(
+            &CommerceContent::new(
+                CommerceHeader::new(
+                    thread,
+                    Some(order),
+                    author,
+                    buyer,
+                    seller,
+                    created_at,
+                    header.author_sequence(),
+                    header.author_previous(),
+                    header.parents().to_vec(),
+                )
+                .unwrap(),
+                f.authorization.content().payload().clone(),
+            )
+            .unwrap(),
+        );
+        refuse_replacement(
+            &f,
+            &f.proposal,
+            &authorization,
+            f.command.input().terms_digest(),
+        );
+    }
+}
+
+#[test]
 fn no_deadline_or_future_author_claim_is_replaced_with_ambient_time() {
     let f = fixture(true);
     for at in [0, 451, 600, 650, 700] {
@@ -294,4 +457,23 @@ fn no_deadline_or_future_author_claim_is_replaced_with_ambient_time() {
         )
         .is_ok()
     );
+    let mut wire: Value = serde_json::from_slice(f.command.protected_wire()).unwrap();
+    wire["context"]["not_after"] = json!("900");
+    let later_command =
+        CapturedTermsInstallation::parse(&serde_json::to_vec(&wire).unwrap()).unwrap();
+    for at in [650, 700] {
+        assert_eq!(
+            commerce::replacement_commitment_rumor(
+                &later_command,
+                &f.base,
+                &f.proposal,
+                &f.authorization,
+                f.head,
+                time(at),
+            )
+            .err(),
+            Some(RecordWireError::InvalidInput),
+            "{at}"
+        );
+    }
 }

@@ -16,9 +16,7 @@ use radroots_protocol::command::{
 };
 use radroots_storage::{
     command::OperationError,
-    inventory::{
-        InventoryCheckpointRef, InventoryStore, StockAcceptanceOutcome, StockAcceptanceRequest,
-    },
+    inventory::{InventoryCheckpointRef, InventoryStore, StockAcceptanceRequest},
     workspace::{
         WorkspaceBinding,
         seller_stock::{StockListingCheckpointRef, StockSourceCheckpointRef},
@@ -177,7 +175,7 @@ impl<H: SessionHost + 'static> ClientSession<H> {
     ) -> crate::Result<AcceptanceStatus> {
         self.run_stock(
             scope,
-            OperationContext::retained(operation),
+            OperationContext::admission_unknown(operation),
             move |binding, proof| {
                 Box::pin(async move {
                     let selection = AcceptanceSelection {
@@ -226,47 +224,24 @@ impl<H: SessionHost + 'static> ClientSession<H> {
                                 )
                             })
                             .map_err(|e| Error::operation(e.into(), proposed))?;
-                        match inventory
+                        let outcome = inventory
                             .prepare_stock_acceptance(request, credential)
                             .await
-                            .map_err(|e| Error::operation(e, proposed))?
-                        {
-                            StockAcceptanceOutcome::Unknown(_) => {
-                                return Err(Error::admission_uncertain(operation).into());
-                            }
-                            StockAcceptanceOutcome::Prepared(value)
-                                if value.attempt().workspace_id()
-                                    == selection.binding.input().workspace_id()
-                                    && value.attempt().operation_id() == operation
-                                    && value.attempt().command_digest() == selection.digest
-                                    && value.attempt().transaction_id().is_some() => {}
-                            StockAcceptanceOutcome::Aborted(value)
-                                if value.attempt().workspace_id()
-                                    == selection.binding.input().workspace_id()
-                                    && value.attempt().operation_id() == operation
-                                    && value.attempt().command_digest() == selection.digest
-                                    && value.attempt().transaction_id().is_some() => {}
-                            _ => {
-                                return Err(Error::operation(
-                                    OperationError::RecoveryRequired,
-                                    OperationContext::admission_unknown(operation),
-                                )
-                                .into());
-                            }
-                        }
+                            .map_err(|e| Error::operation(e, proposed))?;
+                        confirm_acceptance_admission(&selection, outcome)?;
                     }
                     if let Some(runtime) = runtime {
                         runtime
                             .run_acceptance(store, inventory, selection, &proof, resources, mode)
                             .await
                     } else {
-                        let retained = OperationContext::retained(operation);
+                        let observation = mode.acceptance_read_context(operation);
                         let view = store
                             .snapshot(selection.clone(), &proof)
                             .await
-                            .map_err(|e| Error::operation(e, retained))?;
+                            .map_err(|e| Error::operation(e, observation))?;
                         crate::session::commerce::observe(&selection, view.as_ref())
-                            .map_err(|e| Error::operation(e, retained).into())
+                            .map_err(|e| Error::operation(e, observation).into())
                     }
                 })
             },

@@ -262,3 +262,7 @@ pub(super) struct StockDeliveryPlan {
     selected: TargetSet,
     policy: radroots_transport::policy::SatisfactionPolicy,
 }
+
+#[cfg(test)]
+#[path = "commerce_delivery_plan_tests.rs"]
+mod plan_tests;

@@ -1,12 +1,59 @@
 //! Controlled owner/lifecycle tests, not signature or SQLite qualification.
 use super::*;
+use radroots_storage::command::CommitAttempt;
 use std::sync::atomic::AtomicUsize;
+
+#[derive(Clone, Copy)]
+enum AttemptField {
+    Workspace,
+    Operation,
+    Digest,
+}
+
+#[derive(Clone, Copy)]
+enum ReceiptField {
+    Attempt(AttemptField),
+    SigningAttempt,
+    Recipient,
+    EvidenceDigest,
+}
+
+#[derive(Clone, Copy, Default)]
+enum Reply {
+    #[default]
+    Unknown,
+    Confirmed,
+    StorageFailure,
+    CrossedUnknown(AttemptField),
+    CrossedReceipt(ReceiptField),
+}
+
+fn anchor(original: CommitAttempt, field: Option<AttemptField>) -> CommitAttempt {
+    CommitAttempt::new(
+        if matches!(field, Some(AttemptField::Workspace)) {
+            WorkspaceId::from_bytes([121; 32])
+        } else {
+            original.workspace_id()
+        },
+        if matches!(field, Some(AttemptField::Operation)) {
+            OperationId::from_bytes([123; 32])
+        } else {
+            original.operation_id()
+        },
+        if matches!(field, Some(AttemptField::Digest)) {
+            CommandDigest::from_bytes([122; 32])
+        } else {
+            original.command_digest()
+        },
+        Some(TransactionId::from_bytes([124; 32])),
+    )
+}
 
 #[derive(Default)]
 pub(super) struct Control {
     pub(super) reconciliations: AtomicUsize,
     pub(super) queries: AtomicUsize,
-    mode: AtomicUsize,
+    reply: Mutex<Reply>,
     calls: Mutex<Vec<(OperationId, CommandDigest, SigningAttemptId, String)>>,
 }
 pub(super) fn capture<'a>(
@@ -32,36 +79,36 @@ pub(super) fn capture<'a>(
             }
         })
         .await;
-        let mode = store.capture.mode.load(Ordering::SeqCst);
         let original = request.attempt();
-        if mode == 2 {
-            return Err(OperationError::StorageFailure);
-        }
-        if mode == 0 {
-            return Ok(StockEvidenceOutcome::Unknown(original));
-        }
-        let anchor = radroots_storage::command::CommitAttempt::new(
-            original.workspace_id(),
-            if mode == 3 || mode == 4 {
-                OperationId::from_bytes([123; 32])
-            } else {
-                original.operation_id()
-            },
-            original.command_digest(),
-            Some(TransactionId::from_bytes([124; 32])),
-        );
-        if mode == 4 {
-            return Ok(StockEvidenceOutcome::Unknown(anchor));
-        }
+        let field = match *store.capture.reply.lock().unwrap() {
+            Reply::Unknown => return Ok(StockEvidenceOutcome::Unknown(original)),
+            Reply::StorageFailure => return Err(OperationError::StorageFailure),
+            Reply::CrossedUnknown(field) => {
+                return Ok(StockEvidenceOutcome::Unknown(anchor(original, Some(field))));
+            }
+            Reply::Confirmed => None,
+            Reply::CrossedReceipt(field) => Some(field),
+        };
+        let attempt_field = match field {
+            Some(ReceiptField::Attempt(field)) => Some(field),
+            _ => None,
+        };
         let receipt = StockEvidenceReceipt::from_committed_store(
-            anchor,
-            if mode == 6 {
+            anchor(original, attempt_field),
+            if matches!(field, Some(ReceiptField::SigningAttempt)) {
                 SigningAttemptId::from_bytes([125; 32])
             } else {
                 request.signing_attempt_id()
             },
-            request.recipient(),
-            if mode == 5 {
+            if matches!(field, Some(ReceiptField::Recipient)) {
+                PublicKey::from_hex(
+                    "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+                )
+                .unwrap()
+            } else {
+                request.recipient()
+            },
+            if matches!(field, Some(ReceiptField::EvidenceDigest)) {
                 [126; 32]
             } else {
                 request.evidence_digest()
@@ -238,7 +285,7 @@ fn unknown_capture_retains_material_after_observer_loss_blocks_fresh_work_and_cl
             Code::RecoveryRequired
         );
         assert_eq!(*trace.lock().unwrap(), vec!["start", "quiesce", "drain"]);
-        store.capture.mode.store(1, Ordering::SeqCst);
+        *store.capture.reply.lock().unwrap() = Reply::Confirmed;
         client.close().await.unwrap();
         assert_eq!(
             *trace.lock().unwrap(),
@@ -285,18 +332,34 @@ fn storage_errors_and_foreign_receipts_keep_original_capture_until_a_matching_co
             observed.await.unwrap(),
             StockEvidenceOutcome::Unknown(_)
         ));
-        for mode in 2..=6 {
-            store.capture.mode.store(mode, Ordering::SeqCst);
+        let invalid = [
+            Reply::StorageFailure,
+            Reply::CrossedUnknown(AttemptField::Workspace),
+            Reply::CrossedUnknown(AttemptField::Operation),
+            Reply::CrossedUnknown(AttemptField::Digest),
+            Reply::CrossedReceipt(ReceiptField::Attempt(AttemptField::Workspace)),
+            Reply::CrossedReceipt(ReceiptField::Attempt(AttemptField::Operation)),
+            Reply::CrossedReceipt(ReceiptField::Attempt(AttemptField::Digest)),
+            Reply::CrossedReceipt(ReceiptField::SigningAttempt),
+            Reply::CrossedReceipt(ReceiptField::Recipient),
+            Reply::CrossedReceipt(ReceiptField::EvidenceDigest),
+        ];
+        for report in invalid {
+            *store.capture.reply.lock().unwrap() = report;
             let error = client.drain_stock_evidence().await.unwrap_err();
             assert_eq!(
                 error.code(),
-                if mode == 2 {
+                if matches!(report, Reply::StorageFailure) {
                     Code::StorageFailure
                 } else {
                     Code::RecoveryRequired
                 }
             );
             assert_eq!(error.retry(), RetryClass::ManualReconciliation);
+            assert_eq!(
+                error.context().operation_id(),
+                Some(original.operation_id())
+            );
             assert_eq!(
                 client
                     .create_stock_pool(
@@ -312,9 +375,12 @@ fn storage_errors_and_foreign_receipts_keep_original_capture_until_a_matching_co
                 Code::RecoveryRequired
             );
         }
-        store.capture.mode.store(1, Ordering::SeqCst);
+        *store.capture.reply.lock().unwrap() = Reply::Confirmed;
         client.drain_stock_evidence().await.unwrap();
-        assert_eq!(store.capture.reconciliations.load(Ordering::SeqCst), 6);
+        assert_eq!(
+            store.capture.reconciliations.load(Ordering::SeqCst),
+            invalid.len() + 1
+        );
         {
             let calls = store.capture.calls.lock().unwrap();
             assert!(calls.iter().all(|value| value == &calls[0]));
@@ -432,7 +498,7 @@ fn unpolled_foreign_closed_missing_and_refused_hosts_leave_original_input_and_ex
 fn close_waits_for_the_active_capture_and_keeps_original_material_after_the_observer_is_dropped() {
     block_on(async {
         let store = selected_store();
-        store.capture.mode.store(1, Ordering::SeqCst);
+        *store.capture.reply.lock().unwrap() = Reply::Confirmed;
         store.waiting.store(true, Ordering::SeqCst);
         let tasks = Shared::new(Tasks::default());
         let trace = Shared::new(Mutex::new(Vec::new()));
@@ -480,7 +546,7 @@ fn close_waits_for_the_active_capture_and_keeps_original_material_after_the_obse
 fn close_drives_the_host_owned_active_task_before_retrying_its_retained_capture() {
     block_on(async {
         let store = selected_store();
-        store.capture.mode.store(1, Ordering::SeqCst);
+        *store.capture.reply.lock().unwrap() = Reply::Confirmed;
         store.waiting.store(true, Ordering::SeqCst);
         let tasks = Shared::new(Tasks::default());
         let trace = Shared::new(Mutex::new(Vec::new()));

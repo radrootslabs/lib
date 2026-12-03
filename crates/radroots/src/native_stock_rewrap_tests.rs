@@ -1,6 +1,6 @@
 //! Ordinary explicit wrapping and exact recovery use the real protected owner.
 use super::{
-    Arc, CapturedOrderAcceptance, OperationId, Ordering, Rig, SellerAuthoritySelection,
+    CapturedOrderAcceptance, OperationId, Ordering, Rig, SellerAuthoritySelection,
     StockConsentCapture, StockConsentMode, StockGrantEnrollment, StockGrantScope, StockResources,
     UnixSeconds, proof,
 };
@@ -341,8 +341,9 @@ async fn obtained_rewrap_delivery_survives_lost_waiter_commit_failure_and_clock_
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rewrap_loopback_scopes_partial_acknowledgement_and_retries_exact_bytes_without_signing() {
+    use super::{acknowledge_loopback_subscription, connect_stock_loopback_relays};
     use futures::{SinkExt, StreamExt};
     use radroots_transport_nostr::{
         Config, RelayAccess, RelayEndpoint, RelayProfile, RelayProfileKind, RelayUrlPolicy,
@@ -352,19 +353,23 @@ async fn rewrap_loopback_scopes_partial_acknowledgement_and_retries_exact_bytes_
     use tokio_tungstenite::{accept_async, tungstenite::Message};
     async fn relay(
         listener: tokio::net::TcpListener,
-        observe_until: Option<oneshot::Receiver<()>>,
+        partial: bool,
+        mut observe_until: oneshot::Receiver<()>,
     ) -> Vec<String> {
-        let partial = observe_until.is_none();
         let (tcp, _) = listener.accept().await.unwrap();
+        tcp.set_nodelay(true).unwrap();
         let mut socket = accept_async(tcp).await.unwrap();
+        let subscription = acknowledge_loopback_subscription(&mut socket).await;
         let mut frames = Vec::new();
         for index in 0..if partial { 2 } else { 1 } {
             let frame = tokio::time::timeout(Duration::from_secs(300), async {
                 loop {
                     if let Message::Text(raw) = socket.next().await.unwrap().unwrap() {
-                        let event: serde_json::Value = serde_json::from_str(&raw).unwrap();
-                        if event[0] == "EVENT" {
-                            break (raw.to_string(), event[1]["id"].clone());
+                        let message: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                        match message[0].as_str() {
+                            Some("EVENT") => break (raw.to_string(), message[1]["id"].clone()),
+                            Some("CLOSE") => assert_eq!(message[1], subscription),
+                            _ => panic!("unexpected message during rewrap observation"),
                         }
                     }
                 }
@@ -372,7 +377,7 @@ async fn rewrap_loopback_scopes_partial_acknowledgement_and_retries_exact_bytes_
             .await
             .unwrap();
             socket
-                .send(Message::Text(
+                .feed(Message::Text(
                     serde_json::json!(["OK", "ff".repeat(32), true, ""])
                         .to_string()
                         .into(),
@@ -380,37 +385,35 @@ async fn rewrap_loopback_scopes_partial_acknowledgement_and_retries_exact_bytes_
                 .await
                 .unwrap();
             socket
-                .send(Message::Text(
+                .feed(Message::Text(
                     serde_json::json!(["OK", frame.1, !partial || index > 0, ""])
                         .to_string()
                         .into(),
                 ))
                 .await
                 .unwrap();
+            socket.flush().await.unwrap();
             frames.push(frame.0);
         }
-        // Keep the accepted relay connected through the second invocation, so
-        // skipping it is actual target selection rather than disconnect luck.
-        if let Some(mut observe_until) = observe_until {
-            loop {
-                let message = tokio::select! {
-                    biased;
-                    message = socket.next() => message
-                        .expect("accepted relay must remain connected through the retry")
-                        .expect("accepted relay must remain readable through the retry"),
-                    complete = &mut observe_until => {
-                        complete.expect("fixture retains the relay observation owner");
-                        break;
-                    }
-                };
-                match message {
-                    Message::Text(raw) => {
-                        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
-                        assert_ne!(value[0], "EVENT", "accepted target must not be retried");
-                    }
-                    Message::Close(_) => panic!("accepted relay closed during retry observation"),
-                    _ => {}
+        // Keep both sockets connected until the caller verifies every receipt.
+        loop {
+            let message = tokio::select! {
+                biased;
+                message = socket.next() => message
+                    .expect("relay must remain connected through the retry")
+                    .expect("relay must remain readable through the retry"),
+                complete = &mut observe_until => {
+                    complete.expect("fixture retains the relay observation owner");
+                    break;
                 }
+            };
+            match message {
+                Message::Text(raw) => {
+                    let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                    assert_ne!(value[0], "EVENT", "relay received an extra publication");
+                }
+                Message::Close(_) => panic!("relay closed during retry observation"),
+                _ => {}
             }
         }
         frames
@@ -432,9 +435,10 @@ async fn rewrap_loopback_scopes_partial_acknowledgement_and_retries_exact_bytes_
     let recipient = initial.recipients()[index].recipient;
     let original = initial.delivery().unwrap()[index].source().unwrap();
     let originals = r.io.sent.lock().unwrap().clone();
-    let (finish_observation, observe_until) = oneshot::channel();
-    let accepted = tokio::spawn(relay(first, Some(observe_until)));
-    let partial = tokio::spawn(relay(second, None));
+    let (finish_accepted, observe_accepted) = oneshot::channel();
+    let (finish_partial, observe_partial) = oneshot::channel();
+    let accepted = tokio::spawn(relay(first, false, observe_accepted));
+    let partial = tokio::spawn(relay(second, true, observe_partial));
     let config = Config::from_profile(
         RelayProfile::explicit(
             RelayProfileKind::Simulator,
@@ -446,8 +450,6 @@ async fn rewrap_loopback_scopes_partial_acknowledgement_and_retries_exact_bytes_
     )
     .with_timeouts(1000, 1000, 500)
     .unwrap();
-    let transport = Arc::new(radroots_transport_nostr_native::create_transport(config));
-    *r.io.transport.lock().unwrap() = Some(transport.clone());
     r.clock.enable_realtime();
     let (_, _, minimum) = r.minima().await;
     let grant = StockGrantEnrollment::prepare(
@@ -491,6 +493,8 @@ async fn rewrap_loopback_scopes_partial_acknowledgement_and_retries_exact_bytes_
         .attach(grant.input().clone(), proof(grant.proof()))
         .await
         .unwrap();
+    let transport = connect_stock_loopback_relays(config).await;
+    *r.io.transport.lock().unwrap() = Some(transport.clone());
     let id = OperationId::from_bytes([75; 32]);
     let first = r
         .client
@@ -566,9 +570,12 @@ async fn rewrap_loopback_scopes_partial_acknowledgement_and_retries_exact_bytes_
     assert!(!originals.contains(&sent[2]));
     assert_eq!(r.control.signs.load(Ordering::SeqCst), 2);
     assert_eq!(r.io.wraps.load(Ordering::SeqCst), 3);
-    finish_observation
+    finish_accepted
         .send(())
         .expect("accepted relay observer remains active through the retry");
+    finish_partial
+        .send(())
+        .expect("partial relay observer remains active through the retry");
     let accepted = tokio::time::timeout(Duration::from_secs(10), accepted)
         .await
         .unwrap()

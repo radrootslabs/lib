@@ -220,6 +220,89 @@ fn preparation_is_atomic_deterministic_and_exactly_replayable() {
 }
 
 #[test]
+fn preparation_and_durable_receipts_reject_crossed_artifact_and_delivery_identities() {
+    let (command, plan) = prepare(7);
+    let AuthoredAtomicCommand::Prepare(prepared) = &command else {
+        panic!("expected preparation command");
+    };
+    let (operation_id, artifact_id, plan_id) = ids();
+    let other_operation = OperationInstanceId::new([6; 16]).unwrap();
+    let other_artifact = AuthoredArtifactId::new([7; 16]).unwrap();
+    let operation = prepared.operation().clone();
+    let artifact = prepared.artifacts()[0].clone();
+    let delivery = prepared.delivery_plans()[0].clone();
+    let other_delivery = AuthoredDeliveryPlan::new(plan_id, other_artifact, intent(), 10).unwrap();
+    let disposition = AtomicCommitDisposition::Committed;
+    for (operation_id, artifact_id, ordinal) in [
+        (other_operation, artifact_id, 0),
+        (operation_id, other_artifact, 0),
+        (operation_id, artifact_id, 1),
+    ] {
+        let crossed =
+            AuthoredArtifact::planned(artifact_id, operation_id, ordinal, &plan, 10).unwrap();
+        assert_eq!(
+            PrepareAuthoredOperation::new(
+                operation.clone(),
+                vec![crossed.clone()],
+                vec![delivery.clone()],
+                prepared.input_digest(),
+                10,
+            )
+            .err(),
+            Some(Error::AtomicWorkflowMismatch)
+        );
+        if ordinal == 0 {
+            assert_eq!(
+                AuthoredAtomicReceipt::from_durable_parts(
+                    command.commit_id(),
+                    command.digest(),
+                    disposition,
+                    10,
+                    AuthoredAtomicOutcome::Prepared {
+                        operation: operation.clone(),
+                        artifacts: vec![crossed],
+                        delivery_plans: vec![delivery.clone()],
+                    },
+                )
+                .err(),
+                Some(Error::AtomicWorkflowMismatch)
+            );
+        }
+    }
+    for plans in [
+        vec![delivery.clone(), delivery],
+        vec![other_delivery.clone()],
+    ] {
+        assert_eq!(
+            PrepareAuthoredOperation::new(
+                operation.clone(),
+                vec![artifact.clone()],
+                plans,
+                prepared.input_digest(),
+                10,
+            )
+            .err(),
+            Some(Error::AtomicWorkflowMismatch)
+        );
+    }
+    assert_eq!(
+        AuthoredAtomicReceipt::from_durable_parts(
+            command.commit_id(),
+            command.digest(),
+            disposition,
+            10,
+            AuthoredAtomicOutcome::Prepared {
+                operation,
+                artifacts: vec![artifact],
+                delivery_plans: vec![other_delivery],
+            },
+        )
+        .err(),
+        Some(Error::AtomicWorkflowMismatch)
+    );
+}
+
+#[test]
 fn signing_atomically_binds_exact_delivery_requests_and_rejects_stale_fences() {
     let storage = MemoryStorage::new(SourceGeneration::new([1; 32]).expect("generation"));
     let (prepare, plan) = prepare(7);
