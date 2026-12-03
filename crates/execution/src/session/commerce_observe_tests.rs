@@ -2,13 +2,15 @@
 use super::*;
 use alloc::vec;
 use radroots_domain::{
-    ActorRef, ActorRole, AuthorityRef, CheckpointDigest, CheckpointRef, Coverage, ExecutorId,
-    Generation, GrantId, IssuanceWindow, RouteDigest, Sequence, TransactionId, WorkspaceId,
+    ActorRef, ActorRole, AuthorityRef, CheckpointDigest, CheckpointRef, Coverage, EnvelopeEventId,
+    ExecutorId, Generation, GrantId, IssuanceWindow, RouteDigest, Sequence, TransactionId,
+    WorkspaceId,
 };
 use radroots_protocol::{command::CapturedStockCommitment, commerce};
 use radroots_signing::provider::ProviderError;
-use radroots_storage::workspace::{
-    AttachmentInput, WorkspaceScope, seller_stock::StockAuthorizationRef,
+use radroots_storage::{
+    inventory::{StockEnvelopeReceipt, StockEnvelopeRequest},
+    workspace::{AttachmentInput, WorkspaceScope, seller_stock::StockAuthorizationRef},
 };
 
 struct Snapshot {
@@ -175,6 +177,187 @@ fn require_recovery(selection: &AcceptanceSelection, snapshot: &Snapshot) {
         observe(selection, snapshot),
         Err(OperationError::RecoveryRequired)
     ));
+}
+
+fn installed_fixture() -> (AcceptanceSelection, Snapshot, usize) {
+    let (selection, mut snapshot) = fixture();
+    let peer = snapshot
+        .recipients
+        .iter()
+        .position(|recipient| recipient.recipient != snapshot.original.rumor().author())
+        .unwrap();
+    let preparation = snapshot.original.attempt();
+    let install = InstalledAcceptance {
+        attempt: CommitAttempt::new(
+            preparation.workspace_id(),
+            preparation.operation_id(),
+            preparation.command_digest(),
+            Some(TransactionId::from_bytes([14; 32])),
+        ),
+        order: snapshot.original.order_id(),
+        record: snapshot.original.rumor().record_id(),
+        checkpoint: snapshot.checkpoint(),
+    };
+    snapshot.recipients[peer].evidence = Some(
+        StockEvidenceReceipt::from_committed_store(
+            CommitAttempt::new(
+                preparation.workspace_id(),
+                preparation.operation_id(),
+                preparation.command_digest(),
+                Some(TransactionId::from_bytes([15; 32])),
+            ),
+            snapshot.recipients[peer].claim.unwrap().id,
+            snapshot.recipients[peer].recipient,
+            [16; 32],
+            None,
+        )
+        .unwrap(),
+    );
+    snapshot.installation = Some(install);
+    (selection, snapshot, peer)
+}
+
+#[test]
+fn retained_installation_requires_the_confirmed_original_and_peer_evidence() {
+    let (selection, mut snapshot, peer) = installed_fixture();
+    let admitted = snapshot.installation.unwrap();
+    let original = snapshot.original.attempt();
+    assert_eq!(
+        observe(&selection, &snapshot).unwrap().installation(),
+        Some(admitted)
+    );
+    for invalid in [
+        InstalledAcceptance {
+            attempt: CommitAttempt::new(
+                original.workspace_id(),
+                OperationId::from_bytes([61; 32]),
+                original.command_digest(),
+                admitted.attempt.transaction_id(),
+            ),
+            ..admitted
+        },
+        InstalledAcceptance {
+            attempt: CommitAttempt::new(
+                original.workspace_id(),
+                original.operation_id(),
+                original.command_digest(),
+                None,
+            ),
+            ..admitted
+        },
+        InstalledAcceptance {
+            order: OrderId::from_bytes([64; 32]),
+            ..admitted
+        },
+        InstalledAcceptance {
+            record: RecordId::from_bytes([65; 32]),
+            ..admitted
+        },
+    ] {
+        snapshot.installation = Some(invalid);
+        require_recovery(&selection, &snapshot);
+    }
+    snapshot.installation = Some(admitted);
+    snapshot.recipients[peer].evidence = None;
+    require_recovery(&selection, &snapshot);
+}
+
+#[test]
+fn retained_delivery_requires_the_original_recipient_evidence_and_installation() {
+    let (selection, mut snapshot, peer) = installed_fixture();
+    let original = snapshot.original.attempt();
+    let installation = snapshot.installation.unwrap();
+    let evidence = snapshot.recipients[peer].evidence.unwrap();
+    let checkpoint = snapshot.checkpoint();
+    let request = |recipient| {
+        StockEnvelopeRequest::new(
+            selection.binding.clone(),
+            checkpoint,
+            selection.operation,
+            selection.digest,
+            recipient,
+            None,
+        )
+        .unwrap()
+    };
+    let peer_recipient = snapshot.recipients[peer].recipient;
+    let with_source = |evidence, installation| {
+        let source = StockEnvelopeReceipt::from_committed_store(
+            &request(peer_recipient),
+            CommitAttempt::new(
+                original.workspace_id(),
+                original.operation_id(),
+                original.command_digest(),
+                Some(TransactionId::from_bytes([17; 32])),
+            ),
+            evidence,
+            installation,
+            EnvelopeEventId::from_bytes([18; 32]),
+            [19; 32],
+            checkpoint,
+        )
+        .unwrap();
+        StockDeliverySummary::from_store_report(
+            &request(source.recipient()),
+            Some(source),
+            None,
+            0,
+            vec![],
+            checkpoint,
+        )
+        .unwrap()
+    };
+    let empty_report = |recipient, checkpoint| {
+        StockDeliverySummary::from_store_report(
+            &request(recipient),
+            None,
+            None,
+            0,
+            vec![],
+            checkpoint,
+        )
+        .unwrap()
+    };
+    let installation_id = installation.attempt.transaction_id().unwrap();
+    let mut admitted = core::array::from_fn(|index| {
+        empty_report(snapshot.recipients[index].recipient, checkpoint)
+    });
+    admitted[peer] = with_source(evidence, installation_id);
+    snapshot.delivery = Some(admitted.clone());
+    assert_eq!(
+        observe(&selection, &snapshot).unwrap().delivery(),
+        Some(&admitted)
+    );
+
+    snapshot.delivery.as_mut().unwrap().swap(0, 1);
+    require_recovery(&selection, &snapshot);
+    snapshot.delivery = Some(admitted.clone());
+    let later = InventoryCheckpointRef::from_host_metadata(
+        checkpoint.authority(),
+        Sequence::new(checkpoint.revision().get() + 1).unwrap(),
+        Some(CheckpointDigest::from_bytes([20; 32])),
+    )
+    .unwrap();
+    snapshot.delivery.as_mut().unwrap()[peer] =
+        empty_report(snapshot.recipients[peer].recipient, later);
+    require_recovery(&selection, &snapshot);
+
+    let different_evidence = StockEvidenceReceipt::from_committed_store(
+        evidence.attempt(),
+        evidence.signing_attempt_id(),
+        evidence.recipient(),
+        [21; 32],
+        None,
+    )
+    .unwrap();
+    snapshot.delivery.as_mut().unwrap()[peer] = with_source(different_evidence, installation_id);
+    require_recovery(&selection, &snapshot);
+    snapshot.delivery.as_mut().unwrap()[peer] =
+        with_source(evidence, TransactionId::from_bytes([22; 32]));
+    require_recovery(&selection, &snapshot);
+    snapshot.delivery = Some(admitted);
+    snapshot.installation = None;
+    require_recovery(&selection, &snapshot);
 }
 
 #[test]
