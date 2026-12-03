@@ -201,6 +201,8 @@ impl NativeWorkspace {
         self.worker.stock_authority(input, proof).await
     }
 }
+const CLOSED_RECORD_MAX_BYTES: usize = 16 * 1024;
+
 #[derive(Clone)]
 struct Authority {
     catalog: i64,
@@ -245,6 +247,21 @@ struct SourceCheckpoint {
     #[serde(deserialize_with = "required_nullable")]
     head: Option<radroots_domain::CheckpointDigest>,
 }
+impl SourceCheckpoint {
+    fn validate(self) -> Result<(), WorkspaceError> {
+        let revision = self.revision.get();
+        let parts = self.parts.get();
+        if (revision == 0) != self.head.is_none()
+            || (revision == 0) != (parts == 0)
+            || self.records.get() > revision
+            || parts / 3 < revision
+            || parts > revision.saturating_mul(12)
+        {
+            return Err(WorkspaceError::RecoveryRequired);
+        }
+        Ok(())
+    }
+}
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InventoryCheckpointLegacy {
@@ -283,6 +300,20 @@ struct InventoryCheckpointUnified {
     orders: Sequence,
     #[serde(deserialize_with = "required_nullable")]
     head: Option<radroots_domain::CheckpointDigest>,
+}
+impl InventoryCheckpointUnified {
+    fn validate(self) -> Result<(), WorkspaceError> {
+        let revision = self.revision.get();
+        if (revision == 0) != self.head.is_none()
+            || self.orders.get() > revision
+            || self.pools.get() > revision
+            || self.mappings.get() > revision
+            || self.movements.get() > revision.saturating_mul(64)
+        {
+            return Err(WorkspaceError::RecoveryRequired);
+        }
+        Ok(())
+    }
 }
 impl From<InventoryCheckpointLegacy> for InventoryCheckpoint {
     fn from(value: InventoryCheckpointLegacy) -> Self {
@@ -459,12 +490,12 @@ impl Authority {
         {
             return Err(WorkspaceError::RecoveryRequired);
         }
-        if matches!(self.catalog, 8..=20) {
-            let public_sources = self
-                .public_sources
-                .ok_or(WorkspaceError::RecoveryRequired)?;
-            public_sources.validate()?;
-            let bytes = zeroize::Zeroizing::new(
+        let bytes = match self.catalog {
+            8..=20 => {
+                let public_sources = self
+                    .public_sources
+                    .ok_or(WorkspaceError::RecoveryRequired)?;
+                public_sources.validate()?;
                 serde_json::to_vec(&AuthorityV8 {
                     version: self.catalog as u8,
                     namespace: SellerAuthoritySelection::from_attachment(&self.input),
@@ -479,37 +510,21 @@ impl Authority {
                     public_sources,
                     authorization: self.authorization.ok_or(WorkspaceError::RecoveryRequired)?,
                 })
-                .map_err(|_| WorkspaceError::StorageFailure)?,
-            );
-            if bytes.len() > 16 * 1024 {
-                return Err(WorkspaceError::Capacity);
             }
-            return Ok(bytes);
-        }
-        if self.catalog == 7 {
-            let bytes = zeroize::Zeroizing::new(
-                serde_json::to_vec(&AuthorityV7 {
-                    version: 7,
-                    namespace: SellerAuthoritySelection::from_attachment(&self.input),
-                    administrator: self.input.grant_id(),
-                    transaction: self.transaction,
-                    revocation: self.revocation,
-                    inventory: self
-                        .inventory
-                        .ok_or(WorkspaceError::RecoveryRequired)?
-                        .unified()?,
-                    sources: self.sources.ok_or(WorkspaceError::RecoveryRequired)?,
-                    authorization: self.authorization.ok_or(WorkspaceError::RecoveryRequired)?,
-                })
-                .map_err(|_| WorkspaceError::StorageFailure)?,
-            );
-            if bytes.len() > 16 * 1024 {
-                return Err(WorkspaceError::Capacity);
-            }
-            return Ok(bytes);
-        }
-        if self.catalog == 6 {
-            let bytes = serde_json::to_vec(&AuthorityV6 {
+            7 => serde_json::to_vec(&AuthorityV7 {
+                version: 7,
+                namespace: SellerAuthoritySelection::from_attachment(&self.input),
+                administrator: self.input.grant_id(),
+                transaction: self.transaction,
+                revocation: self.revocation,
+                inventory: self
+                    .inventory
+                    .ok_or(WorkspaceError::RecoveryRequired)?
+                    .unified()?,
+                sources: self.sources.ok_or(WorkspaceError::RecoveryRequired)?,
+                authorization: self.authorization.ok_or(WorkspaceError::RecoveryRequired)?,
+            }),
+            6 => serde_json::to_vec(&AuthorityV6 {
                 version: 6,
                 namespace: SellerAuthoritySelection::from_attachment(&self.input),
                 administrator: self.input.grant_id(),
@@ -521,15 +536,8 @@ impl Authority {
                     .current()?,
                 sources: self.sources.ok_or(WorkspaceError::RecoveryRequired)?,
                 authorization: self.authorization.ok_or(WorkspaceError::RecoveryRequired)?,
-            })
-            .map_err(|_| WorkspaceError::StorageFailure)?;
-            if bytes.len() > 16 * 1024 {
-                return Err(WorkspaceError::Capacity);
-            }
-            return Ok(zeroize::Zeroizing::new(bytes));
-        }
-        if self.catalog == 5 {
-            let bytes = serde_json::to_vec(&AuthorityV5 {
+            }),
+            5 => serde_json::to_vec(&AuthorityV5 {
                 version: 5,
                 namespace: SellerAuthoritySelection::from_attachment(&self.input),
                 administrator: self.input.grant_id(),
@@ -540,15 +548,8 @@ impl Authority {
                     .ok_or(WorkspaceError::RecoveryRequired)?
                     .current()?,
                 authorization: self.authorization.ok_or(WorkspaceError::RecoveryRequired)?,
-            })
-            .map_err(|_| WorkspaceError::StorageFailure)?;
-            if bytes.len() > 16 * 1024 {
-                return Err(WorkspaceError::Capacity);
-            }
-            return Ok(zeroize::Zeroizing::new(bytes));
-        }
-        if self.catalog == 4 {
-            let bytes = serde_json::to_vec(&AuthorityV4 {
+            }),
+            4 => serde_json::to_vec(&AuthorityV4 {
                 version: 4,
                 namespace: SellerAuthoritySelection::from_attachment(&self.input),
                 administrator: self.input.grant_id(),
@@ -559,31 +560,31 @@ impl Authority {
                     .ok_or(WorkspaceError::RecoveryRequired)?
                     .legacy()?,
                 authorization: self.authorization.ok_or(WorkspaceError::RecoveryRequired)?,
-            })
-            .map_err(|_| WorkspaceError::StorageFailure)?;
-            if bytes.len() > 16 * 1024 {
-                return Err(WorkspaceError::Capacity);
-            }
-            return Ok(zeroize::Zeroizing::new(bytes));
-        }
-        let bytes = match (self.catalog, self.inventory) {
-            (1, None) => serde_json::to_vec(&AuthorityV1 {
+            }),
+            1 if self.inventory.is_none() => serde_json::to_vec(&AuthorityV1 {
                 version: 1,
                 input: self.input.clone(),
                 transaction: self.transaction,
                 revocation: self.revocation,
             }),
-            (2 | 3, Some(inventory)) => serde_json::to_vec(&InventoryAuthorityWire {
+            2 | 3 => serde_json::to_vec(&InventoryAuthorityWire {
                 version: self.catalog as u8,
                 input: self.input.clone(),
                 transaction: self.transaction,
                 revocation: self.revocation,
-                inventory: inventory.legacy()?,
+                inventory: self
+                    .inventory
+                    .ok_or(WorkspaceError::RecoveryRequired)?
+                    .legacy()?,
             }),
             _ => return Err(WorkspaceError::RecoveryRequired),
         }
         .map_err(|_| WorkspaceError::StorageFailure)?;
-        Ok(zeroize::Zeroizing::new(bytes))
+        let bytes = zeroize::Zeroizing::new(bytes);
+        if self.catalog >= 4 && bytes.len() > CLOSED_RECORD_MAX_BYTES {
+            return Err(WorkspaceError::Capacity);
+        }
+        Ok(bytes)
     }
     fn decode(bytes: &[u8], catalog: i64) -> Result<Self, WorkspaceError> {
         let value = match catalog {
@@ -664,14 +665,10 @@ impl Authority {
                 if value.version != 6
                     || value.authorization.generation() != value.revocation
                     || (value.inventory.revision.get() == 0) != value.inventory.head.is_none()
-                    || (value.sources.revision.get() == 0) != value.sources.head.is_none()
-                    || (value.sources.revision.get() == 0) != (value.sources.parts.get() == 0)
-                    || value.sources.records.get() > value.sources.revision.get()
-                    || value.sources.parts.get() / 3 < value.sources.revision.get()
-                    || value.sources.parts.get() > value.sources.revision.get().saturating_mul(12)
                 {
                     return Err(WorkspaceError::RecoveryRequired);
                 }
+                value.sources.validate()?;
                 Self {
                     catalog,
                     input: value.namespace.attachment(value.administrator)?,
@@ -685,22 +682,11 @@ impl Authority {
             }
             7 => {
                 let value: AuthorityV7 = closed_record(bytes)?;
-                if value.version != 7
-                    || value.authorization.generation() != value.revocation
-                    || (value.inventory.revision.get() == 0) != value.inventory.head.is_none()
-                    || value.inventory.orders.get() > value.inventory.revision.get()
-                    || value.inventory.pools.get() > value.inventory.revision.get()
-                    || value.inventory.mappings.get() > value.inventory.revision.get()
-                    || value.inventory.movements.get()
-                        > value.inventory.revision.get().saturating_mul(64)
-                    || (value.sources.revision.get() == 0) != value.sources.head.is_none()
-                    || (value.sources.revision.get() == 0) != (value.sources.parts.get() == 0)
-                    || value.sources.records.get() > value.sources.revision.get()
-                    || value.sources.parts.get() / 3 < value.sources.revision.get()
-                    || value.sources.parts.get() > value.sources.revision.get().saturating_mul(12)
-                {
+                if value.version != 7 || value.authorization.generation() != value.revocation {
                     return Err(WorkspaceError::RecoveryRequired);
                 }
+                value.inventory.validate()?;
+                value.sources.validate()?;
                 Self {
                     catalog,
                     input: value.namespace.attachment(value.administrator)?,
@@ -717,20 +703,11 @@ impl Authority {
                 value.public_sources.validate()?;
                 if i64::from(value.version) != catalog
                     || value.authorization.generation() != value.revocation
-                    || (value.inventory.revision.get() == 0) != value.inventory.head.is_none()
-                    || value.inventory.orders.get() > value.inventory.revision.get()
-                    || value.inventory.pools.get() > value.inventory.revision.get()
-                    || value.inventory.mappings.get() > value.inventory.revision.get()
-                    || value.inventory.movements.get()
-                        > value.inventory.revision.get().saturating_mul(64)
-                    || (value.sources.revision.get() == 0) != value.sources.head.is_none()
-                    || (value.sources.revision.get() == 0) != (value.sources.parts.get() == 0)
-                    || value.sources.records.get() > value.sources.revision.get()
-                    || value.sources.parts.get() / 3 < value.sources.revision.get()
-                    || value.sources.parts.get() > value.sources.revision.get().saturating_mul(12)
                 {
                     return Err(WorkspaceError::RecoveryRequired);
                 }
+                value.inventory.validate()?;
+                value.sources.validate()?;
                 Self {
                     catalog,
                     input: value.namespace.attachment(value.administrator)?,
@@ -1530,7 +1507,7 @@ impl radroots_storage::inventory::InventoryStore for NativeWorkspace {
 }
 
 fn closed_record<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T, WorkspaceError> {
-    if bytes.len() > 16 * 1024
+    if bytes.len() > CLOSED_RECORD_MAX_BYTES
         || bytes.iter().copied().find(|b| !b.is_ascii_whitespace()) != Some(b'{')
     {
         return Err(WorkspaceError::RecoveryRequired);

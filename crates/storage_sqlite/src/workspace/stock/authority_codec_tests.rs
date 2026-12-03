@@ -298,19 +298,26 @@ fn authority_codec_refuses_foreign_catalog_state_and_unbounded_records() {
             Some(WorkspaceError::RecoveryRequired)
         );
     }
+    assert_eq!(
+        Authority::decode(b"[]", 3).err(),
+        Some(WorkspaceError::RecoveryRequired)
+    );
     const MAX_RECORD_BYTES: usize = 16 * 1024;
-    let mut padded = bytes[..1].to_vec();
-    padded.resize(1 + MAX_RECORD_BYTES - bytes.len(), b' ');
-    padded.extend_from_slice(&bytes[1..]);
-    assert_eq!(padded.len(), MAX_RECORD_BYTES);
-    let decoded = Authority::decode(&padded, 3).unwrap();
-    assert_eq!(*decoded.encode().unwrap(), *bytes);
+    for catalog in 1..=schema::CURRENT {
+        let exact = fixture(catalog).encode().unwrap();
+        let mut padded = exact[..1].to_vec();
+        padded.resize(1 + MAX_RECORD_BYTES - exact.len(), b' ');
+        padded.extend_from_slice(&exact[1..]);
+        assert_eq!(padded.len(), MAX_RECORD_BYTES);
+        let decoded = Authority::decode(&padded, catalog).unwrap();
+        assert_eq!(*decoded.encode().unwrap(), *exact, "catalog {catalog}");
 
-    padded.push(b' ');
-    for raw in [b"[]".as_slice(), padded.as_slice()] {
+        padded.push(b' ');
+        assert_eq!(padded.len(), MAX_RECORD_BYTES + 1);
         assert_eq!(
-            Authority::decode(raw, 3).err(),
-            Some(WorkspaceError::RecoveryRequired)
+            Authority::decode(&padded, catalog).err(),
+            Some(WorkspaceError::RecoveryRequired),
+            "catalog {catalog}"
         );
     }
     legacy.inventory.as_mut().unwrap().mappings = Some(sequence(1));
