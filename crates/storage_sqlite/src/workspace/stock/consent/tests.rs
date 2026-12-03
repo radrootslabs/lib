@@ -640,14 +640,14 @@ async fn physical_grant_cannot_issue_business_consent_but_can_read_its_own_issua
         .unwrap();
     let receipt = committed(
         r.store
-            .issue_stock_consent(admin, minimum, &capture, &r.proof)
+            .issue_stock_consent(admin.clone(), minimum, &capture, &r.proof)
             .await
             .unwrap(),
     );
     assert_eq!(
         r.store
             .stock_consent(
-                child,
+                child.clone(),
                 receipt.checkpoint(),
                 capture.command().context().operation_id(),
                 subject.input().grant_id(),
@@ -670,7 +670,92 @@ async fn physical_grant_cannot_issue_business_consent_but_can_read_its_own_issua
             .unwrap(),
         None
     );
+    let admin_capture = r.capture(&admin, 0x32);
+    let admin_receipt = committed(
+        r.store
+            .issue_stock_consent(
+                admin.clone(),
+                receipt.checkpoint(),
+                &admin_capture,
+                &r.proof,
+            )
+            .await
+            .unwrap(),
+    );
+    let operation = admin_capture.command().context().operation_id();
+    assert_eq!(
+        r.store
+            .stock_consent(
+                child,
+                admin_receipt.checkpoint(),
+                operation,
+                r.input.grant_id(),
+                subject.proof()
+            )
+            .await,
+        Err(OperationError::Unauthorized)
+    );
+    assert_eq!(
+        r.store
+            .stock_consent(
+                admin,
+                admin_receipt.checkpoint(),
+                operation,
+                r.input.grant_id(),
+                &r.proof
+            )
+            .await
+            .unwrap(),
+        Some(admin_receipt.clone())
+    );
+    assert_eq!(
+        r.store
+            .stock_authority(r.input.clone(), &r.proof)
+            .await
+            .unwrap()
+            .inventory_checkpoint(),
+        Some(admin_receipt.checkpoint())
+    );
     r.store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn original_consent_cannot_be_issued_in_a_different_workspace() {
+    let original = Rig::new().await;
+    let other = Rig::new().await;
+    let capture = original.capture(&original.binding, 0x31);
+    assert_ne!(original.input.workspace_id(), other.input.workspace_id());
+    assert_eq!(
+        other
+            .store
+            .issue_stock_consent(other.binding.clone(), other.minimum, &capture, &other.proof)
+            .await,
+        Err(OperationError::Unauthorized)
+    );
+    assert_eq!(
+        other
+            .store
+            .stock_authority(other.input.clone(), &other.proof)
+            .await
+            .unwrap()
+            .inventory_checkpoint(),
+        Some(other.minimum)
+    );
+    let receipt = committed(
+        original
+            .store
+            .issue_stock_consent(
+                original.binding.clone(),
+                original.minimum,
+                &capture,
+                &original.proof,
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(receipt.transaction_id(), capture.transaction_id());
+    other.store.close().await.unwrap();
+    original.store.close().await.unwrap();
 }
 
 #[tokio::test]
