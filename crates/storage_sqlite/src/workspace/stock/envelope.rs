@@ -22,6 +22,8 @@ pub(super) use codec::read_entry;
 pub(super) use projection::{
     Projection, raw_admission_projection, raw_projection, raw_rewrap_projection,
 };
+#[cfg(test)]
+pub(in crate::workspace::stock) use rewrap::verify_retained_rewrap_frame;
 pub(in crate::workspace) use rewrap_admission::prepare as prepare_rewrap;
 pub(in crate::workspace::stock) async fn admission_history(
     connection: &mut SqliteConnection,
