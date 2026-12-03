@@ -1,9 +1,9 @@
 use super::*;
 use crate::workspace::tests::{CryptoFixture, participant};
 use radroots_domain::{
-    CommandContextData,
+    AgreementLineId, CommandContextData,
     listing::MeasurementUnit,
-    stock::{PoolUnit, StockTicks},
+    stock::{ObligationBacking, PoolUnit, StockTicks},
 };
 
 struct Clock;
@@ -74,7 +74,31 @@ async fn inventory_operation_catalogs_preserve_their_exact_retained_shape() {
         .to_string(),
     )
     .unwrap();
+    let original: serde_json::Value = serde_json::from_str(command.get()).unwrap();
+    let mapping = RawValue::from_string(
+        serde_json::json!({
+            "type": "stock.map_option",
+            "context": original["context"],
+            "input": {
+                "listing": {"kind": 30402, "author": participant(), "d": "0a".repeat(16)},
+                "option_id": "0b".repeat(32),
+                "pool_id": pool_id,
+                "expected_mapping_version": "0",
+                "per_sale_unit": {"amount": "1", "unit": "each"}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
     let initial = StockTicks::new(1).unwrap();
+    let before = ObligationBacking::new(initial, initial, StockTicks::ZERO).unwrap();
+    let loss = super::super::deficit::Loss {
+        acceptance: OperationId::from_bytes([38; 32]),
+        installation: OperationId::from_bytes([39; 32]),
+        line: AgreementLineId::from_bytes([40; 32]),
+        before,
+        after: before.lose_backing(initial).unwrap(),
+    };
     let revision = Sequence::new(1).unwrap();
     let pool = PoolSnapshot::new(
         pool_id,
@@ -131,6 +155,36 @@ async fn inventory_operation_catalogs_preserve_their_exact_retained_shape() {
             different_version["version"] = serde_json::json!(0);
             assert!(matches!(
                 decode_operation(&serde_json::to_vec(&different_version).unwrap(), catalog),
+                Err(OperationError::RecoveryRequired)
+            ));
+        }
+        if matches!(catalog, 3 | 4 | 5 | 19) {
+            let mapped = OperationWire {
+                command: &mapping,
+                ..wire
+            };
+            let mapped_bytes = encode_operation(&mapped, catalog, expected, None, &[]).unwrap();
+            if catalog < 5 {
+                assert!(matches!(
+                    decode_operation(&mapped_bytes, catalog),
+                    Err(OperationError::RecoveryRequired)
+                ));
+            } else {
+                let (request, _) = decode_operation(&mapped_bytes, catalog).unwrap();
+                assert!(request.command().mapping_input().is_some());
+            }
+        }
+        if matches!(catalog, 4 | 5 | 18) {
+            assert!(matches!(
+                encode_operation(&wire, catalog, expected, None, std::slice::from_ref(&loss)),
+                Err(OperationError::UnsupportedOperation)
+            ));
+        }
+        if catalog == 19 {
+            let losses = vec![loss.clone(); super::super::deficit::MAX_LOSSES + 1];
+            let oversized = encode_operation(&wire, catalog, expected, None, &losses).unwrap();
+            assert!(matches!(
+                decode_operation(&oversized, catalog),
                 Err(OperationError::RecoveryRequired)
             ));
         }
