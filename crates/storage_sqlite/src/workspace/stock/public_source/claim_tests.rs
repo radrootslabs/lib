@@ -293,12 +293,21 @@ async fn claim_requires_original_t1_and_refuses_wrong_identity_digest_recipient_
 #[cfg(test)]
 #[tokio::test]
 async fn each_actual_claim_write_failure_rolls_back_without_dispatch_permission() {
-    for statement in [
+    let errors = [
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operations WHEN NEW.family=4 BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_signing_claims BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(ABORT,'fixture'); END",
-    ] {
+    ];
+    let unchanged_rows = [(
+        "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(IGNORE); END",
+        "recovery_required",
+    )];
+    for (statement, expected) in errors
+        .into_iter()
+        .map(|sql| (sql, "storage_failure"))
+        .chain(unchanged_rows)
+    {
         let r = Rig::new().await;
         let receipt = ready(&r).await;
         let recipient = receipt.rumor().recipients()[0];
@@ -307,7 +316,7 @@ async fn each_actual_claim_write_failure_rolls_back_without_dispatch_permission(
         sqlx::raw_sql(statement).execute(&mut raw).await.unwrap();
         assert_eq!(
             claim(&r, &receipt, recipient).await.unwrap_err().code(),
-            "storage_failure"
+            expected
         );
         assert_eq!(inventory_minimum(&r).await, before);
         assert!(read(&r, &receipt, recipient).await.unwrap().is_none());

@@ -637,7 +637,7 @@ async fn unissued_capture_or_physical_inventory_rights_do_not_authorize_acceptan
 
 #[tokio::test]
 async fn each_actual_write_failure_rolls_back_all_pool_holds_and_order_fence() {
-    for statement in [
+    let errors = [
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operations WHEN NEW.family=2 BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE UPDATE ON stock_pools WHEN hex(NEW.pool_id)=replace(hex(zeroblob(32)),'00','51') BEGIN SELECT RAISE(ABORT,'fixture'); END",
@@ -645,7 +645,26 @@ async fn each_actual_write_failure_rolls_back_all_pool_holds_and_order_fence() {
         "CREATE TRIGGER fault BEFORE INSERT ON stock_orders BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_order_states BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(ABORT,'fixture'); END",
-    ] {
+    ];
+    let unchanged_rows = [
+        (
+            "CREATE TRIGGER fault BEFORE UPDATE ON stock_pools WHEN OLD.pool_id=(SELECT max(pool_id) FROM stock_pools) BEGIN SELECT RAISE(IGNORE); END",
+            "stale_state",
+        ),
+        (
+            "CREATE TRIGGER fault BEFORE INSERT ON stock_order_states BEGIN SELECT RAISE(IGNORE); END",
+            "recovery_required",
+        ),
+        (
+            "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(IGNORE); END",
+            "recovery_required",
+        ),
+    ];
+    for (statement, expected) in errors
+        .into_iter()
+        .map(|sql| (sql, "storage_failure"))
+        .chain(unchanged_rows)
+    {
         let r = Rig::new().await;
         seed(&r, "10").await;
         let command = command(&r, 90, true).await;
@@ -653,10 +672,7 @@ async fn each_actual_write_failure_rolls_back_all_pool_holds_and_order_fence() {
         let before = inventory_minimum(&r).await;
         let mut raw = database(&r).await;
         sqlx::raw_sql(statement).execute(&mut raw).await.unwrap();
-        assert_eq!(
-            prepare(&r, &command).await.unwrap_err().code(),
-            "storage_failure"
-        );
+        assert_eq!(prepare(&r, &command).await.unwrap_err().code(), expected);
         assert_eq!(inventory_minimum(&r).await, before);
         assert_pool(&r, 80, 10, 0, 1).await;
         assert_pool(&r, 81, 10, 0, 1).await;

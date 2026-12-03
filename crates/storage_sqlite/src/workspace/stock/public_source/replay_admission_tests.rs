@@ -124,12 +124,21 @@ async fn retained_replay_marker_requires_exact_original_claim_and_issue_window()
 
 #[tokio::test]
 async fn every_replay_admission_write_failure_returns_no_permit_and_rolls_back_original_state() {
-    for fault in [
+    let errors = [
         "CREATE TRIGGER replay_fault BEFORE INSERT ON stock_operations WHEN NEW.family=9 BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER replay_fault BEFORE INSERT ON stock_operation_parts BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER replay_fault BEFORE INSERT ON stock_replay_admissions BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER replay_fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(ABORT,'fixture'); END",
-    ] {
+    ];
+    let unchanged_rows = [(
+        "CREATE TRIGGER replay_fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(IGNORE); END",
+        OperationError::RecoveryRequired,
+    )];
+    for (fault, expected) in errors
+        .into_iter()
+        .map(|sql| (sql, OperationError::StorageFailure))
+        .chain(unchanged_rows)
+    {
         let r = Rig::new().await;
         let (original, _) = prepared_claim(&r).await;
         let recipient = original.rumor().recipients()[0];
@@ -139,7 +148,7 @@ async fn every_replay_admission_write_failure_returns_no_permit_and_rolls_back_o
         sqlx::query(fault).execute(&mut connection).await.unwrap();
         assert_eq!(
             authorize(&r, &original, recipient).await.unwrap_err(),
-            OperationError::StorageFailure
+            expected
         );
         assert_eq!(inventory_minimum(&r).await, before);
         assert!(marker(&r, &original).await.unwrap().is_none());

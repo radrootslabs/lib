@@ -540,7 +540,7 @@ async fn explicit_future_promise_installs_without_manufacturing_physical_stock_o
 }
 #[tokio::test]
 async fn every_t2_write_failure_rolls_back_all_pool_agreement_and_work_effects() {
-    for statement in [
+    let errors = [
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operations WHEN NEW.family=6 BEGIN SELECT RAISE(ABORT,'fault'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts WHEN (SELECT family FROM stock_operations WHERE operation_id=NEW.operation_id)=6 BEGIN SELECT RAISE(ABORT,'fault'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_agreements BEGIN SELECT RAISE(ABORT,'fault'); END",
@@ -549,7 +549,22 @@ async fn every_t2_write_failure_rolls_back_all_pool_agreement_and_work_effects()
         "CREATE TRIGGER fault BEFORE INSERT ON stock_movements BEGIN SELECT RAISE(ABORT,'fault'); END",
         "CREATE TRIGGER fault BEFORE UPDATE ON stock_order_states BEGIN SELECT RAISE(ABORT,'fault'); END",
         "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(ABORT,'fault'); END",
-    ] {
+    ];
+    let unchanged_rows = [
+        (
+            "CREATE TRIGGER fault BEFORE UPDATE ON stock_pools WHEN OLD.pool_id=(SELECT max(pool_id) FROM stock_pools) BEGIN SELECT RAISE(IGNORE); END",
+            "stale_state",
+        ),
+        (
+            "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(IGNORE); END",
+            "recovery_required",
+        ),
+    ];
+    for (statement, expected) in errors
+        .into_iter()
+        .map(|sql| (sql, "storage_failure"))
+        .chain(unchanged_rows)
+    {
         let r = Rig::new().await;
         let receipt = ready(&r).await;
         retain(&r, &receipt, peer(&r, &receipt)).await;
@@ -558,7 +573,7 @@ async fn every_t2_write_failure_rolls_back_all_pool_agreement_and_work_effects()
         sqlx::raw_sql(statement).execute(&mut db).await.unwrap();
         assert_eq!(
             install(&r, &receipt).await.unwrap_err().code(),
-            "storage_failure",
+            expected,
             "{statement}"
         );
         assert_eq!(inventory_minimum(&r).await, before);

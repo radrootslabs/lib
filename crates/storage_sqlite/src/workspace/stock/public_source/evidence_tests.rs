@@ -342,12 +342,21 @@ async fn capture_refuses_wrong_recipient_bad_signature_and_wrong_original_creden
 #[cfg(test)]
 #[tokio::test]
 async fn every_capture_write_failure_preserves_caller_bytes_and_original_holds() {
-    for statement in [
+    let errors = [
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operations WHEN NEW.family=5 BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_signing_evidence BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(ABORT,'fixture'); END",
-    ] {
+    ];
+    let unchanged_rows = [(
+        "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(IGNORE); END",
+        "recovery_required",
+    )];
+    for (statement, expected) in errors
+        .into_iter()
+        .map(|sql| (sql, "storage_failure"))
+        .chain(unchanged_rows)
+    {
         let r = Rig::new().await;
         let receipt = ready(&r).await;
         let recipient = receipt.rumor().recipients()[0];
@@ -363,7 +372,7 @@ async fn every_capture_write_failure_preserves_caller_bytes_and_original_holds()
                 .await
                 .unwrap_err()
                 .code(),
-            "storage_failure"
+            expected
         );
         evidence.with_json(|value| assert_eq!(value, raw));
         assert_eq!(inventory_minimum(&r).await, before);

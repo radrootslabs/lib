@@ -238,7 +238,7 @@ async fn explicit_future_promise_aborts_without_invented_pools_or_movements() {
 
 #[tokio::test]
 async fn each_abort_write_failure_rolls_back_all_release_index_and_order_effects() {
-    for statement in [
+    let errors = [
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operations WHEN NEW.family=7 BEGIN SELECT RAISE(ABORT,'fault'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts WHEN (SELECT family FROM stock_operations WHERE operation_id=NEW.operation_id)=7 BEGIN SELECT RAISE(ABORT,'fault'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_aborts BEGIN SELECT RAISE(ABORT,'fault'); END",
@@ -248,7 +248,22 @@ async fn each_abort_write_failure_rolls_back_all_release_index_and_order_effects
         "CREATE TRIGGER fault BEFORE INSERT ON stock_movements WHEN (SELECT count(*) FROM stock_movements m JOIN stock_operations o ON o.actor=m.actor AND o.operation_id=m.operation_id WHERE o.family=7)=1 BEGIN SELECT RAISE(ABORT,'fault'); END",
         "CREATE TRIGGER fault BEFORE UPDATE ON stock_order_states BEGIN SELECT RAISE(ABORT,'fault'); END",
         "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(ABORT,'fault'); END",
-    ] {
+    ];
+    let unchanged_rows = [
+        (
+            "CREATE TRIGGER fault BEFORE UPDATE ON stock_pools WHEN OLD.pool_id=(SELECT max(pool_id) FROM stock_pools) BEGIN SELECT RAISE(IGNORE); END",
+            "stale_state",
+        ),
+        (
+            "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(IGNORE); END",
+            "recovery_required",
+        ),
+    ];
+    for (statement, expected) in errors
+        .into_iter()
+        .map(|sql| (sql, "storage_failure"))
+        .chain(unchanged_rows)
+    {
         let r = Rig::new().await;
         let (_, receipt) = Box::pin(prepared(&r)).await;
         let before = inventory_minimum(&r).await;
@@ -256,7 +271,7 @@ async fn each_abort_write_failure_rolls_back_all_release_index_and_order_effects
         sqlx::raw_sql(statement).execute(&mut raw).await.unwrap();
         assert_eq!(
             abort(&r, &receipt).await.unwrap_err().code(),
-            "storage_failure",
+            expected,
             "{statement}"
         );
         assert_eq!(inventory_minimum(&r).await, before);
