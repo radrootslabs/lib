@@ -181,35 +181,15 @@ pub(in crate::workspace::stock) async fn read_entry(
         {
             return Err(OperationError::RecoveryRequired);
         }
-        let row=sqlx::query("SELECT actor,grant_id,operation_id,pool_id,CASE WHEN length(protected) BETWEEN 1 AND 262144 THEN protected END FROM stock_movements WHERE movement_id=?")
-            .bind(effect.movement.as_slice()).fetch_optional(&mut *connection).await.map_err(|_|OperationError::RecoveryRequired)?
-            .ok_or(OperationError::RecoveryRequired)?;
-        let grant = header
-            .actor
-            .grant_id()
-            .ok_or(OperationError::RecoveryRequired)?;
-        for (index, wanted) in [
-            *header.actor.participant().as_bytes(),
-            *grant.as_bytes(),
-            *header.operation.as_bytes(),
-            *pool.as_bytes(),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let actual: Vec<u8> = row
-                .try_get(index)
-                .map_err(|_| OperationError::RecoveryRequired)?;
-            if actual != wanted {
-                return Err(OperationError::RecoveryRequired);
-            }
-        }
-        let protected: Vec<u8> = row
-            .try_get::<Option<Vec<u8>>, _>(4)
-            .map_err(|_| OperationError::RecoveryRequired)?
-            .ok_or(OperationError::RecoveryRequired)?;
+        let witness =
+            ledger::MovementWitness::read(connection, header, effect.movement, pool).await?;
         let clear = crypto
-            .open_stock_record(input, "abort_movement", &effect.movement, &protected)
+            .open_stock_record(
+                input,
+                "abort_movement",
+                &effect.movement,
+                &witness.protected,
+            )
             .await?;
         let movement: Movement = clear
             .expose_secret(|bytes| super::super::super::closed_record(bytes))
@@ -225,12 +205,7 @@ pub(in crate::workspace::stock) async fn read_entry(
         {
             return Err(OperationError::RecoveryRequired);
         }
-        movements.push(ledger::MovementWitness {
-            id: effect.movement,
-            pool,
-            grant,
-            protected,
-        });
+        movements.push(witness);
     }
     movements.sort_by_key(|value| value.id);
     if movements.windows(2).any(|pair| pair[0].id >= pair[1].id) {

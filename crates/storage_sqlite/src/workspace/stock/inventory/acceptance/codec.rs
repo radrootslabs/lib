@@ -487,14 +487,11 @@ pub(in crate::workspace::stock) async fn read(
         return Err(OperationError::RecoveryRequired);
     }
     let mut movements = Vec::new();
-    let grant = header
-        .actor
-        .grant_id()
-        .ok_or(OperationError::RecoveryRequired)?;
     for (id, effect) in body.movements.iter().zip(&body.effects) {
-        let protected: Vec<u8> = sqlx::query_scalar("SELECT protected FROM stock_movements WHERE movement_id=? AND actor=? AND grant_id=? AND operation_id=? AND pool_id=? AND length(protected) BETWEEN 1 AND 262144").bind(id.as_slice()).bind(header.actor.participant().as_bytes().as_slice()).bind(grant.as_bytes().as_slice()).bind(operation.as_bytes().as_slice()).bind(effect.before().id().as_bytes().as_slice()).fetch_optional(&mut *connection).await.map_err(|_| OperationError::RecoveryRequired)?.ok_or(OperationError::RecoveryRequired)?;
+        let movement =
+            ledger::MovementWitness::read(connection, header, *id, effect.before().id()).await?;
         let clear = crypto
-            .open_stock_record(input, "acceptance_movement", id, &protected)
+            .open_stock_record(input, "acceptance_movement", id, &movement.protected)
             .await?;
         let hold: Hold = clear
             .expose_secret(|bytes| super::super::super::closed_record(bytes))
@@ -510,12 +507,7 @@ pub(in crate::workspace::stock) async fn read(
         {
             return Err(OperationError::RecoveryRequired);
         }
-        movements.push(ledger::MovementWitness {
-            id: *id,
-            pool: effect.before().id(),
-            grant,
-            protected,
-        });
+        movements.push(movement);
     }
     movements.sort_by_key(|value| value.id);
     let retained = Retained {

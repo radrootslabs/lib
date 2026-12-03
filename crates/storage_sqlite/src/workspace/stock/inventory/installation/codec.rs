@@ -240,29 +240,9 @@ async fn read_frame(
     }
     let mut movements = Vec::with_capacity(body.effects.len());
     for effect in &body.effects {
-        let row=sqlx::query("SELECT actor,grant_id,operation_id,pool_id,CASE WHEN length(protected) BETWEEN 1 AND 262144 THEN protected END FROM stock_movements WHERE movement_id=?").bind(effect.movement.as_slice()).fetch_optional(&mut *connection).await.map_err(|_|OperationError::RecoveryRequired)?.ok_or(OperationError::RecoveryRequired)?;
-        let expected = [
-            *header.actor.participant().as_bytes(),
-            *header
-                .actor
-                .grant_id()
-                .ok_or(OperationError::RecoveryRequired)?
-                .as_bytes(),
-            *header.operation.as_bytes(),
-            *effect.before.id().as_bytes(),
-        ];
-        for (index, wanted) in expected.into_iter().enumerate() {
-            let actual: Vec<u8> = row
-                .try_get(index)
-                .map_err(|_| OperationError::RecoveryRequired)?;
-            if actual != wanted {
-                return Err(OperationError::RecoveryRequired);
-            }
-        }
-        let protected: Vec<u8> = row
-            .try_get::<Option<Vec<u8>>, _>(4)
-            .map_err(|_| OperationError::RecoveryRequired)?
-            .ok_or(OperationError::RecoveryRequired)?;
+        let witness =
+            ledger::MovementWitness::read(connection, header, effect.movement, effect.before.id())
+                .await?;
         let clear = crypto
             .open_stock_record(
                 input,
@@ -272,7 +252,7 @@ async fn read_frame(
                     "installation_movement"
                 },
                 &effect.movement,
-                &protected,
+                &witness.protected,
             )
             .await?;
         let movement: Movement = clear
@@ -289,15 +269,7 @@ async fn read_frame(
         {
             return Err(OperationError::RecoveryRequired);
         }
-        movements.push(ledger::MovementWitness {
-            id: effect.movement,
-            pool: effect.before.id(),
-            grant: header
-                .actor
-                .grant_id()
-                .ok_or(OperationError::RecoveryRequired)?,
-            protected,
-        });
+        movements.push(witness);
     }
     movements.sort_by_key(|value| value.id);
     if movements.windows(2).any(|pair| pair[0].id >= pair[1].id) {

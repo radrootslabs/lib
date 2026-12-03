@@ -520,6 +520,40 @@ pub(super) struct MovementWitness {
     pub grant: GrantId,
     pub protected: Vec<u8>,
 }
+impl MovementWitness {
+    pub(super) async fn read(
+        connection: &mut SqliteConnection,
+        header: &Header,
+        id: [u8; 32],
+        pool: PoolId,
+    ) -> Result<Self, OperationError> {
+        let grant = header
+            .actor
+            .grant_id()
+            .ok_or(OperationError::RecoveryRequired)?;
+        let protected = sqlx::query_scalar(
+            "SELECT protected FROM stock_movements
+             WHERE movement_id=? AND actor=? AND grant_id=? AND operation_id=?
+             AND pool_id=? AND length(protected) BETWEEN 1 AND 262144",
+        )
+        .bind(id.as_slice())
+        .bind(header.actor.participant().as_bytes().as_slice())
+        .bind(grant.as_bytes().as_slice())
+        .bind(header.operation.as_bytes().as_slice())
+        .bind(pool.as_bytes().as_slice())
+        .fetch_optional(connection)
+        .await
+        .map_err(|_| OperationError::RecoveryRequired)?
+        .ok_or(OperationError::RecoveryRequired)?;
+        Ok(Self {
+            id,
+            pool,
+            grant,
+            protected,
+        })
+    }
+}
+
 /// A completely decoded original effect. Only the owning family decoder
 /// supplies its pool effects and movement witnesses; SQL indexes do not.
 pub(super) struct HistoryEntry {

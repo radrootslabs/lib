@@ -485,6 +485,8 @@ async fn retained_acceptance_metadata_matches_the_prepared_operation() {
 #[tokio::test]
 async fn retained_acceptance_confirmation_checks_each_movement_and_original_order() {
     use crate::workspace::stock::inventory::acceptance::codec;
+    use crate::workspace::stock::ledger::MovementWitness;
+    use radroots_domain::{ActorRef, GrantId};
 
     let r = Rig::new().await;
     seed(&r, "10").await;
@@ -494,13 +496,70 @@ async fn retained_acceptance_confirmation_checks_each_movement_and_original_orde
     let operation = captured.context().operation_id();
     let input = r.enrollment.input();
     let mut connection = database(&r).await;
-    let original = codec::read(&mut connection, input, &r.fixture.crypto(), operation)
+    let mut original = codec::read(&mut connection, input, &r.fixture.crypto(), operation)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(original.receipt.attempt(), receipt.attempt());
     assert_eq!(original.movements.len(), 2);
     original.confirm(&mut connection).await.unwrap();
+    let first = &original.movements[0];
+    let exact = MovementWitness::read(
+        &mut connection,
+        &original.frame.header,
+        first.id,
+        first.pool,
+    )
+    .await
+    .unwrap();
+    assert_eq!(exact.grant, first.grant);
+    assert_eq!(exact.protected, first.protected);
+    for (id, pool) in [
+        ([91; 32], first.pool),
+        (first.id, original.movements[1].pool),
+    ] {
+        assert!(matches!(
+            MovementWitness::read(&mut connection, &original.frame.header, id, pool).await,
+            Err(OperationError::RecoveryRequired)
+        ));
+    }
+    let owner = original.frame.header.actor;
+    let peer = *receipt
+        .rumor()
+        .recipients()
+        .iter()
+        .find(|recipient| **recipient != owner.participant())
+        .unwrap();
+    for (participant, grant) in [
+        (peer, owner.grant_id()),
+        (owner.participant(), Some(GrantId::from_bytes([91; 32]))),
+        (owner.participant(), None),
+    ] {
+        original.frame.header.actor = ActorRef::new(participant, owner.role(), None, grant);
+        assert!(matches!(
+            MovementWitness::read(
+                &mut connection,
+                &original.frame.header,
+                first.id,
+                first.pool
+            )
+            .await,
+            Err(OperationError::RecoveryRequired)
+        ));
+    }
+    original.frame.header.actor = owner;
+    original.frame.header.operation = OperationId::from_bytes([91; 32]);
+    assert!(matches!(
+        MovementWitness::read(
+            &mut connection,
+            &original.frame.header,
+            first.id,
+            first.pool
+        )
+        .await,
+        Err(OperationError::RecoveryRequired)
+    ));
+    original.frame.header.operation = operation;
     let actor = input.participant();
     let witness = codec::raw_preparation(&mut connection, actor.as_bytes(), operation.as_bytes())
         .await
