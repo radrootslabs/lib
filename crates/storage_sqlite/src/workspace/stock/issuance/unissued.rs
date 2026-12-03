@@ -273,10 +273,7 @@ pub(in crate::workspace::stock) async fn read_entry(
     if original.frame.header.transaction != TransactionId::from_bytes(array(40, 72)?)
         || original.frame.header.head != CheckpointDigest::from_bytes(array(72, 104)?)
         || frame.header.actor != original.frame.header.actor
-        || frame.header.related_operation != original.frame.header.related_operation
-        || frame.header.order != original.frame.header.order
-        || frame.header.digest != original.frame.header.digest
-        || frame.header.revision <= original.frame.header.revision
+        || !frame.header.continues_order(&original.frame.header)
         || head(&frame.header, raw) != frame.header.head
     {
         return Err(OperationError::RecoveryRequired);

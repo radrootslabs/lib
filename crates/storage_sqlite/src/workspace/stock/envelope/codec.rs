@@ -300,10 +300,7 @@ fn require_original_scope(
         || original.evidence.frame.header.head
             != CheckpointDigest::from_bytes(reference_word(body, 168)?)
         || h.actor != original.evidence.frame.header.actor
-        || h.digest != original.evidence.frame.header.digest
-        || h.related_operation != original.evidence.frame.header.related_operation
-        || h.order != original.evidence.frame.header.order
-        || h.revision <= original.evidence.frame.header.revision
+        || !h.continues_order(&original.evidence.frame.header)
         || h.revision <= original.installation.frame.header.revision
         || head(h, body) != h.head
     {

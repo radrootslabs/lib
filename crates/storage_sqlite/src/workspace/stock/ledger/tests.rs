@@ -84,6 +84,48 @@ async fn insert(connection: &mut SqliteConnection, input: &AttachmentInput, prep
     tx.commit().await.unwrap();
 }
 
+#[cfg(test)]
+#[test]
+fn retained_continuation_requires_exact_order_operation_digest_and_a_later_revision() {
+    let input = selection();
+    let original = Header {
+        related_operation: Some(OperationId::from_bytes([21; 32])),
+        revision: Sequence::new(2).unwrap(),
+        ..header(&input)
+    };
+    let matching = || Header {
+        operation: OperationId::from_bytes([22; 32]),
+        related_operation: original.related_operation,
+        revision: Sequence::new(3).unwrap(),
+        ..header(&input)
+    };
+    assert!(matching().continues_order(&original));
+    for changed in [
+        Header {
+            related_operation: Some(OperationId::from_bytes([23; 32])),
+            ..matching()
+        },
+        Header {
+            order: Some(OrderId::from_bytes([24; 32])),
+            ..matching()
+        },
+        Header {
+            digest: CommandDigest::from_bytes([25; 32]),
+            ..matching()
+        },
+        Header {
+            revision: original.revision,
+            ..matching()
+        },
+        Header {
+            revision: Sequence::new(1).unwrap(),
+            ..matching()
+        },
+    ] {
+        assert!(!changed.continues_order(&original));
+    }
+}
+
 #[tokio::test]
 async fn actual_protected_multipart_body_roundtrips_exact_boundaries_and_sql_witnesses() {
     let fixture = CryptoFixture::new();

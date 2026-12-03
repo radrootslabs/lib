@@ -125,10 +125,7 @@ async fn read_frame(
     if original.frame.header.transaction != transaction
         || original.frame.header.head != original_head
         || header.actor != original.frame.header.actor
-        || header.related_operation != original.frame.header.related_operation
-        || header.order != original.frame.header.order
-        || header.digest != original.frame.header.digest
-        || header.revision <= original.frame.header.revision
+        || !header.continues_order(&original.frame.header)
         || head(header, body) != header.head
     {
         return Err(OperationError::RecoveryRequired);

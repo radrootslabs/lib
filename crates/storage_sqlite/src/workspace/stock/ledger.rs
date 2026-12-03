@@ -60,6 +60,15 @@ pub(super) struct Header {
     pub body_digest: [u8; 32],
 }
 impl Header {
+    /// A later row in the same original operation and order. Each reader also
+    /// checks its own actor, grant and protected reference requirements.
+    pub fn continues_order(&self, original: &Self) -> bool {
+        self.related_operation == original.related_operation
+            && self.order == original.order
+            && self.digest == original.digest
+            && self.revision > original.revision
+    }
+
     pub fn validate(
         &self,
         input: &AttachmentInput,

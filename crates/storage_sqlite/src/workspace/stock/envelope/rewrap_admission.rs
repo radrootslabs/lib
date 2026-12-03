@@ -63,10 +63,7 @@ fn validate_scope(
         || consent.frame.header.head != CheckpointDigest::from_bytes(reference_word(body, 200)?)
         || h.actor.participant() != first.actor.participant()
         || h.actor.grant_id() != Some(consent.subject)
-        || h.digest != first.digest
-        || h.related_operation != first.related_operation
-        || h.order != first.order
-        || h.revision <= first.revision
+        || !h.continues_order(first)
         || h.revision <= consent.frame.header.revision
         || consent.command.context().operation_id()
             != first

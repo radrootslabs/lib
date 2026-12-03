@@ -122,10 +122,7 @@ pub(super) async fn decode_entry(
     if original_header.transaction != TransactionId::from_bytes(array(40, 72)?)
         || original_header.head != CheckpointDigest::from_bytes(array(72, 104)?)
         || h.actor != original_header.actor
-        || h.digest != original_header.digest
-        || h.related_operation != original_header.related_operation
-        || h.order != original_header.order
-        || h.revision <= original_header.revision
+        || !h.continues_order(original_header)
         || head(h, body) != h.head
     {
         return Err(OperationError::RecoveryRequired);

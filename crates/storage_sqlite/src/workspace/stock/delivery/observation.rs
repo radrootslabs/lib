@@ -91,12 +91,7 @@ async fn decode_entry(
     value.attempt.confirm(&attempt.frame.header)?;
     let h = &frame.header;
     let original = &attempt.frame.header;
-    if h.actor != original.actor
-        || h.digest != original.digest
-        || h.order != original.order
-        || h.related_operation != original.related_operation
-        || h.revision <= original.revision
-    {
+    if h.actor != original.actor || !h.continues_order(original) {
         return Err(OperationError::RecoveryRequired);
     }
     let observation =

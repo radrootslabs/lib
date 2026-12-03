@@ -228,10 +228,7 @@ pub(in crate::workspace::stock) async fn read_entry(
         || original.frame.header.head != CheckpointDigest::from_bytes(array(72, 104)?)
         || original.report.binding().digest() != &array(104, 136)?
         || frame.header.actor.participant() != original.frame.header.actor.participant()
-        || frame.header.related_operation != original.frame.header.related_operation
-        || frame.header.order != original.frame.header.order
-        || frame.header.digest != original.frame.header.digest
-        || frame.header.revision <= original.frame.header.revision
+        || !frame.header.continues_order(&original.frame.header)
         || original.report.bound_plan().plan().replay()
             != radroots_protocol::intent::SigningReplay::LocalReplaySafe
         || at < original.report.claimed_at()
