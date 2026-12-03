@@ -49,7 +49,7 @@ pub(in crate::workspace) struct Request {
     digest: CommandDigest,
     recipient: PublicKey,
     intent: [u8; 32],
-    reason: u8,
+    reason: RefusalReason,
 }
 impl Request {
     fn from_observation(
@@ -69,7 +69,7 @@ impl Request {
             digest: original.attempt().command_digest(),
             recipient: original.recipient(),
             intent: *original.binding().digest(),
-            reason: encode_reason(value.reason())?,
+            reason: RefusalReason::from_provider(value.reason())?,
         })
     }
     pub(in crate::workspace) fn attempt(&self) -> CommitAttempt {
@@ -81,41 +81,50 @@ impl Request {
         )
     }
 }
-fn encode_reason(reason: ProviderError) -> Result<u8, OperationError> {
-    Ok(match reason.as_str() {
-        "invalid_input" => 1,
-        "limit_exceeded" => 2,
-        "unsupported_version" => 3,
-        "capability_unavailable" => 4,
-        "identity_changed" => 5,
-        "authentication_failed" => 6,
-        "cancelled" => 7,
-        "deadline_exceeded" => 8,
-        "provider_failure" => 9,
-        _ => return Err(OperationError::UnsupportedOperation),
-    })
+#[derive(Clone, Copy)]
+struct RefusalReason {
+    code: u8,
+    provider: ProviderError,
 }
-fn decode_reason(reason: u8) -> Result<ProviderError, OperationError> {
-    Ok(match reason {
-        1 => ProviderError::InvalidInput,
-        2 => ProviderError::LimitExceeded,
-        3 => ProviderError::UnsupportedVersion,
-        4 => ProviderError::CapabilityUnavailable,
-        5 => ProviderError::IdentityChanged,
-        6 => ProviderError::AuthenticationFailed,
-        7 => ProviderError::Cancelled,
-        8 => ProviderError::DeadlineExceeded,
-        9 => ProviderError::ProviderFailure,
-        _ => return Err(OperationError::RecoveryRequired),
-    })
+impl RefusalReason {
+    const CODES: [(u8, ProviderError); 9] = [
+        (1, ProviderError::InvalidInput),
+        (2, ProviderError::LimitExceeded),
+        (3, ProviderError::UnsupportedVersion),
+        (4, ProviderError::CapabilityUnavailable),
+        (5, ProviderError::IdentityChanged),
+        (6, ProviderError::AuthenticationFailed),
+        (7, ProviderError::Cancelled),
+        (8, ProviderError::DeadlineExceeded),
+        (9, ProviderError::ProviderFailure),
+    ];
+
+    fn from_provider(provider: ProviderError) -> Result<Self, OperationError> {
+        Self::CODES
+            .iter()
+            .find_map(|&(code, candidate)| {
+                (candidate == provider).then_some(Self { code, provider })
+            })
+            .ok_or(OperationError::UnsupportedOperation)
+    }
+
+    fn from_wire(code: u8) -> Result<Self, OperationError> {
+        Self::CODES
+            .iter()
+            .find_map(|&(candidate, provider)| {
+                (candidate == code).then_some(Self { code, provider })
+            })
+            .ok_or(OperationError::RecoveryRequired)
+    }
 }
-fn body(original: &claim::codec::Retained, reason: u8) -> Zeroizing<Vec<u8>> {
+
+fn body(original: &claim::codec::Retained, reason: RefusalReason) -> Zeroizing<Vec<u8>> {
     let mut bytes = Zeroizing::new(Vec::with_capacity(BYTES));
     bytes.extend_from_slice(MAGIC);
     bytes.extend_from_slice(original.frame.header.operation.as_bytes());
     bytes.extend_from_slice(original.frame.header.transaction.as_bytes());
     bytes.extend_from_slice(original.frame.header.head.as_bytes());
-    bytes.push(reason);
+    bytes.push(reason.code);
     bytes
 }
 fn head(header: &ledger::Header, body: &[u8]) -> CheckpointDigest {
@@ -153,7 +162,7 @@ fn receipt(
     input: &AttachmentInput,
     header: &ledger::Header,
     original: &claim::codec::Retained,
-    reason: u8,
+    reason: RefusalReason,
 ) -> Result<StockUnissuedReceipt, OperationError> {
     Ok(StockUnissuedReceipt {
         attempt: CommitAttempt::new(
@@ -164,7 +173,7 @@ fn receipt(
         ),
         claim: original.report.attempt_id(),
         recipient: original.report.recipient(),
-        reason: decode_reason(reason)?,
+        reason: reason.provider,
         checkpoint: InventoryCheckpointRef::from_host_metadata(
             input.authority(),
             header.revision,
@@ -259,12 +268,11 @@ pub(in crate::workspace::stock) async fn read_entry(
     {
         return Err(OperationError::RecoveryRequired);
     }
-    let reason = raw[104];
-    decode_reason(reason)?;
+    let reason = RefusalReason::from_wire(raw[104])?;
     let projection = Projection {
         operation: original.report.attempt().operation_id(),
         recipient: original.report.recipient(),
-        kind: ProjectionKind::OriginalUnissued(reason),
+        kind: ProjectionKind::OriginalUnissued(reason.code),
     };
     let value = receipt(input, &frame.header, &original, reason)?;
     let retained = Retained {
@@ -338,7 +346,6 @@ pub(in crate::workspace) async fn capture(
     {
         return Err(OperationError::InvalidEvidence);
     }
-    decode_reason(request.reason)?;
     let before = authority
         .inventory
         .ok_or(OperationError::RecoveryRequired)?;
@@ -364,8 +371,7 @@ pub(in crate::workspace) async fn capture(
     ))
     .await?;
     let (frame, updated_root, value) = if let Some(retained) = &existing {
-        if retained.value.claim != request.claim
-            || retained.value.reason != decode_reason(request.reason)?
+        if retained.value.claim != request.claim || retained.value.reason != request.reason.provider
         {
             return Err(OperationError::RecoveryRequired);
         }
@@ -431,7 +437,7 @@ pub(in crate::workspace) async fn capture(
             frame.insert_record(&mut tx).await?;
             sqlx::query("INSERT INTO stock_original_unissued(actor,operation_id,recipient,reason,entry_id) VALUES(?,?,?,?,?)")
                 .bind(input.participant().as_bytes().as_slice()).bind(request.operation.as_bytes().as_slice())
-                .bind(request.recipient.as_bytes().as_slice()).bind(i64::from(request.reason))
+                .bind(request.recipient.as_bytes().as_slice()).bind(i64::from(request.reason.code))
                 .bind(frame.header.operation.as_bytes().as_slice()).execute(&mut *tx).await.map_err(|_|OperationError::StorageFailure)?;
             let updated=sqlx::query("UPDATE stock_authority SET protected=? WHERE singleton=1 AND protected=?")
                 .bind(updated_root.as_ref().ok_or(OperationError::RecoveryRequired)?).bind(&root)
@@ -562,5 +568,35 @@ impl super::super::NativeWorkspace {
                 proof.with_secret(|bytes| AttachmentProof::from_protected_input(bytes))?,
             )
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn original_refusal_reasons_preserve_the_retained_byte_mapping() {
+        let expected = [
+            ProviderError::InvalidInput,
+            ProviderError::LimitExceeded,
+            ProviderError::UnsupportedVersion,
+            ProviderError::CapabilityUnavailable,
+            ProviderError::IdentityChanged,
+            ProviderError::AuthenticationFailed,
+            ProviderError::Cancelled,
+            ProviderError::DeadlineExceeded,
+            ProviderError::ProviderFailure,
+        ];
+        for (code, provider) in (1..=9).zip(expected) {
+            assert_eq!(RefusalReason::from_provider(provider).unwrap().code, code);
+            assert_eq!(RefusalReason::from_wire(code).unwrap().provider, provider);
+        }
+        for code in [0, 10, u8::MAX] {
+            assert!(matches!(
+                RefusalReason::from_wire(code),
+                Err(OperationError::RecoveryRequired)
+            ));
+        }
     }
 }
