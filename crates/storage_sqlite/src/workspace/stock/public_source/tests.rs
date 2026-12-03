@@ -576,6 +576,38 @@ async fn retained_public_parts_and_head_must_match_the_original_observation() {
         record::parts_witness(&mut connection, event).await.unwrap(),
         (4, parts.witness)
     );
+    let mut different_bytes = parts.raw[..record::PART_BYTES].to_vec();
+    different_bytes[0] ^= 1;
+    for changed in [
+        &parts.raw[..record::PART_BYTES - 1],
+        different_bytes.as_slice(),
+    ] {
+        let protected = crypto
+            .seal_stock_record(input, "public_part", &record::part_id(event, 0), changed)
+            .await
+            .unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        assert_eq!(
+            sqlx::query("UPDATE stock_public_parts SET protected=? WHERE part=0")
+                .bind(protected)
+                .execute(&mut *transaction)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        assert!(matches!(
+            record::read_parts(&mut transaction, input, &crypto, &retained.header).await,
+            Err(OperationError::RecoveryRequired)
+        ));
+        transaction.rollback().await.unwrap();
+    }
+    let mut wrong_time = retained.header.clone();
+    wrong_time.manifest.created_at = (capture.created_at ^ 1).to_string();
+    assert!(matches!(
+        record::read_parts(&mut connection, input, &crypto, &wrong_time).await,
+        Err(OperationError::RecoveryRequired)
+    ));
     let head = record::read_head(&mut connection, input, &crypto, coordinate)
         .await
         .unwrap()
