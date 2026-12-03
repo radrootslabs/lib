@@ -108,6 +108,104 @@ async fn balances(r: &Rig, id: u8, available: u64, preparatory: u64, committed: 
     );
 }
 #[tokio::test]
+async fn retained_v19_reconstructs_original_deficits_after_multiple_losses_and_reopen() {
+    let mut r = Rig::with_catalog(19).await;
+    let receipt = ready(&r).await;
+    retain(&r, &receipt, peer(&r, &receipt)).await;
+    let original = installed(install(&r, &receipt).await.unwrap());
+    let selected = pool(81);
+    let proof = |r: &Rig| {
+        r.enrollment
+            .proof()
+            .with_secret(|bytes| AttachmentProof::from_protected_input(bytes))
+            .unwrap()
+    };
+    let before = r
+        .store
+        .inspect_stock(
+            r.binding.clone(),
+            original.checkpoint(),
+            selected,
+            proof(&r),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.installed_obligations().remaining().get(), 2);
+    assert_eq!(before.installed_obligations().deficit().get(), 0);
+    for (id, amount, version, deficit) in [(92, "9", "3", 1), (93, "1", "4", 2)] {
+        physical(
+            &r,
+            serde_json::json!({
+                "type": "stock.spoil",
+                "context": context(&r, id),
+                "input": {
+                    "pool_id": selected, "expected_version": version,
+                    "amount": amount, "reason": "retained catalog loss"
+                }
+            }),
+        )
+        .await;
+        let current = inventory_minimum(&r).await;
+        let observation = r
+            .store
+            .inspect_stock(r.binding.clone(), current, selected, proof(&r))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(observation.checkpoint(), current);
+        let obligations = observation.installed_obligations();
+        assert_eq!(obligations.remaining().get(), 2);
+        assert_eq!(obligations.backed().get(), 2 - deficit);
+        assert_eq!(obligations.deficit().get(), deficit);
+        let retained = r
+            .store
+            .inventory_operation(
+                r.binding.clone(),
+                current,
+                OperationId::from_bytes([id; 32]),
+                None,
+                proof(&r),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained.deficits().len(), 1);
+        assert_eq!(
+            retained.deficits()[0].acceptance(),
+            receipt.attempt().operation_id()
+        );
+        assert_eq!(retained.deficits()[0].pool(), selected);
+        assert_eq!(retained.deficits()[0].backing().deficit().get(), deficit);
+    }
+    let current = inventory_minimum(&r).await;
+    reopen_plain(&mut r).await;
+    for (id, remaining, backed, deficit) in [(80, 1, 1, 0), (81, 2, 0, 2)] {
+        let observed = r
+            .store
+            .inspect_stock(r.binding.clone(), current, pool(id), proof(&r))
+            .await
+            .unwrap()
+            .unwrap();
+        let obligations = observed.installed_obligations();
+        assert_eq!(obligations.remaining().get(), remaining);
+        assert_eq!(obligations.backed().get(), backed);
+        assert_eq!(obligations.deficit().get(), deficit);
+    }
+    assert_eq!(inventory_minimum(&r).await, current);
+    let mut db = database(&r).await;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("PRAGMA user_version")
+            .fetch_one(&mut db)
+            .await
+            .unwrap(),
+        19
+    );
+    db.close().await.unwrap();
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn current_inspection_filters_original_allocations_and_requires_both_read_permissions() {
     use radroots_storage::{
         inventory::InventoryStore,
