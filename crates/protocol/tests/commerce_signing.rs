@@ -2,9 +2,12 @@
 use radroots_domain::{CommandDigest, OperationId, PublicKey, RecordId, Sequence, UnixSeconds};
 use radroots_protocol::{
     command::CapturedOrderAcceptance,
-    commerce::{self, CommerceSeal},
+    commerce::{
+        self, CommerceSeal, CommerceSigningPlan, EncodedCommerceRumor, SIGNING_PLAN_MAX_BYTES,
+    },
+    intent::SigningReplay,
     nip01::{UnsignedEvent, WireError},
-    nip59::{PrivateEnvelopeBudget, SIGNED_MAX_BYTES},
+    nip59::{CapturedDmRoute, PrivateEnvelopeBudget, SIGNED_MAX_BYTES},
 };
 use serde_json::{Value, json};
 fn fixture() -> Value {
@@ -87,9 +90,6 @@ fn hex(bytes: &[u8]) -> String {
 
 #[test]
 fn complete_peer_self_plan_matches_independent_binary_bytes_and_refuses_changed_originals() {
-    use radroots_protocol::{
-        commerce::CommerceSigningPlan, intent::SigningReplay, nip59::CapturedDmRoute,
-    };
     let value = fixture();
     let command = command(&value);
     let request = commerce::decode(value["request_wire"].as_str().unwrap().as_bytes()).unwrap();
@@ -100,16 +100,18 @@ fn complete_peer_self_plan_matches_independent_binary_bytes_and_refuses_changed_
         UnixSeconds::new(451).unwrap(),
     )
     .unwrap();
-    let seals = || {
+    let operation = command.context().operation_id();
+    let digest = command.digest();
+    let seals = |operation, digest, source: &EncodedCommerceRumor| {
         value["seals"]
             .as_array()
             .unwrap()
             .iter()
             .map(|row| {
                 CommerceSeal::new(
-                    command.context().operation_id(),
-                    command.digest(),
-                    &rumor,
+                    operation,
+                    digest,
+                    source,
                     row["recipient"].as_str().unwrap().parse().unwrap(),
                     UnixSeconds::new(450).unwrap(),
                     row["ciphertext"].as_str().unwrap(),
@@ -147,7 +149,7 @@ fn complete_peer_self_plan_matches_independent_binary_bytes_and_refuses_changed_
             command.context().operation_id(),
             command.digest(),
             &rumor,
-            seals(),
+            seals(operation, digest, &rumor),
             routes(),
             replay,
         )
@@ -155,6 +157,7 @@ fn complete_peer_self_plan_matches_independent_binary_bytes_and_refuses_changed_
         if replay == SigningReplay::NonReplayable {
             assert_eq!(hex(plan.protected_wire()), value["plan_hex"]);
             assert_eq!(hex(plan.digest()), value["plan_digest"]);
+            assert_signing_plan_wire_refusals(&plan, &rumor);
         }
         let restored = CommerceSigningPlan::parse(
             command.context().operation_id(),
@@ -204,7 +207,46 @@ fn complete_peer_self_plan_matches_independent_binary_bytes_and_refuses_changed_
             .is_err()
         );
     }
-    let mut wrong = seals();
+    let changed = commerce::initial_commitment_rumor(
+        &command,
+        &request,
+        None,
+        UnixSeconds::new(452).unwrap(),
+    )
+    .unwrap();
+    for (seal_operation, seal_digest, source) in [
+        (OperationId::from_bytes([1; 32]), digest, &rumor),
+        (operation, CommandDigest::from_bytes([2; 32]), &rumor),
+        (operation, digest, &changed),
+    ] {
+        assert_eq!(
+            CommerceSigningPlan::new(
+                operation,
+                digest,
+                &rumor,
+                seals(seal_operation, seal_digest, source),
+                routes(),
+                SigningReplay::NonReplayable,
+            )
+            .err(),
+            Some(WireError::InvalidInput)
+        );
+    }
+    let mut wrong_routes = routes();
+    wrong_routes.swap(0, 1);
+    assert_eq!(
+        CommerceSigningPlan::new(
+            operation,
+            digest,
+            &rumor,
+            seals(operation, digest, &rumor),
+            wrong_routes,
+            SigningReplay::NonReplayable,
+        )
+        .err(),
+        Some(WireError::InvalidInput)
+    );
+    let mut wrong = seals(operation, digest, &rumor);
     wrong.swap(0, 1);
     assert!(
         CommerceSigningPlan::new(
@@ -216,6 +258,64 @@ fn complete_peer_self_plan_matches_independent_binary_bytes_and_refuses_changed_
             SigningReplay::NonReplayable
         )
         .is_err()
+    );
+}
+
+fn assert_signing_plan_wire_refusals(plan: &CommerceSigningPlan, rumor: &EncodedCommerceRumor) {
+    let parse = |wire: &[u8]| {
+        CommerceSigningPlan::parse(plan.operation_id(), plan.command_digest(), rumor, wire).err()
+    };
+    let operation = b"radroots.commerce.signing_plan.v1\0".len();
+    let command = operation + 32;
+    let record = command + 32;
+    let rumor_id = record + 32;
+    let created_at = rumor_id + 32;
+    let replay = created_at + 8;
+    let seal_count = replay + 1;
+    let recipient = seal_count + 1;
+    let author = recipient + 32;
+    let kind = author + 32;
+    let tags = kind + 4;
+    let flags = tags + 1;
+    let seal_id = flags + 1;
+    let ciphertext_size = seal_id + 32 + 8;
+    let ciphertext = ciphertext_size + 4;
+    let advertisement = ciphertext + plan.seals()[0].fields().content.len() + 32 + 4;
+    let relay_count = advertisement + plan.routes()[0].raw_json().len();
+    for (field, offset) in [
+        ("format", 0),
+        ("operation", operation),
+        ("command", command),
+        ("record", record),
+        ("rumor", rumor_id),
+        ("creation time", created_at),
+        ("seal count", seal_count),
+        ("recipient", recipient),
+        ("author", author),
+        ("event kind", kind),
+        ("tags", tags),
+        ("flags", flags),
+        ("seal identity", seal_id),
+    ] {
+        let mut wire = plan.protected_wire().to_vec();
+        wire[offset] ^= 1;
+        assert_eq!(parse(&wire), Some(WireError::InvalidInput), "{field}");
+    }
+    let mut wire = plan.protected_wire().to_vec();
+    wire[replay] = u8::MAX;
+    assert!(parse(&wire).is_some());
+    for invalid_count in [0, 17] {
+        let mut wire = plan.protected_wire().to_vec();
+        wire[relay_count] = invalid_count;
+        assert_eq!(parse(&wire), Some(WireError::InvalidInput));
+    }
+    let mut wire = plan.protected_wire().to_vec();
+    wire[ciphertext_size..ciphertext]
+        .copy_from_slice(&((SIGNED_MAX_BYTES as u32) + 1).to_be_bytes());
+    assert_eq!(parse(&wire), Some(WireError::LimitExceeded));
+    assert_eq!(
+        parse(&vec![0; SIGNING_PLAN_MAX_BYTES + 1]),
+        Some(WireError::LimitExceeded)
     );
 }
 
