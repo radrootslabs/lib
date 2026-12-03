@@ -3,7 +3,7 @@ use super::*;
 use crate::session::commerce::AcceptanceSelection;
 use alloc::boxed::Box;
 use core::num::NonZeroU64;
-use radroots_domain::PublicKey;
+use radroots_domain::{EnvelopeEventId, PublicKey};
 use radroots_storage::{command::PrivateEnvelopeCandidate, inventory::*};
 use radroots_transport::{DeliveryReceipt, SinkFailure};
 
@@ -36,6 +36,28 @@ impl DeliveryContext {
         self.proof
             .with_secret(|bytes| AttachmentProof::from_protected_input(bytes))
             .map_err(Into::into)
+    }
+    pub(in crate::session) fn require_envelope_receipt(
+        &self,
+        receipt: &StockEnvelopeReceipt,
+        event: EnvelopeEventId,
+        digest: &[u8; 32],
+    ) -> Result<(), OperationError> {
+        let anchor = receipt.attempt();
+        if anchor.workspace_id() != self.selection.binding.input().workspace_id()
+            || anchor.operation_id() != self.selection.operation
+            || anchor.command_digest() != self.selection.digest
+            || anchor.transaction_id().is_none()
+            || receipt.recipient() != self.recipient
+            || receipt.event_id() != event
+            || receipt.digest() != digest
+            || receipt.rewrap_admission_transaction_id()
+                != self.rewrap.map(|admission| admission.transaction_id())
+            || receipt.checkpoint().authority() != self.selection.minimum.authority()
+        {
+            return Err(OperationError::RecoveryRequired);
+        }
+        Ok(())
     }
 }
 pub(in crate::session) struct RetainedEnvelope {
@@ -119,20 +141,12 @@ impl Owner {
         let StockEnvelopeOutcome::Committed(receipt) = outcome else {
             return Err(c.error(OperationError::RecoveryRequired));
         };
-        let anchor = receipt.attempt();
-        if anchor.workspace_id() != c.selection.binding.input().workspace_id()
-            || anchor.operation_id() != c.selection.operation
-            || anchor.command_digest() != c.selection.digest
-            || anchor.transaction_id().is_none()
-            || receipt.recipient() != c.recipient
-            || receipt.event_id() != entry.candidate.event_id()
-            || receipt.digest() != entry.candidate.digest()
-            || receipt.rewrap_admission_transaction_id()
-                != c.rewrap.map(|admission| admission.transaction_id())
-            || receipt.checkpoint().authority() != c.selection.minimum.authority()
-        {
-            return Err(c.error(OperationError::RecoveryRequired));
-        }
+        c.require_envelope_receipt(
+            &receipt,
+            entry.candidate.event_id(),
+            entry.candidate.digest(),
+        )
+        .map_err(|error| c.error(error))?;
         *entry
             .receipt
             .lock()

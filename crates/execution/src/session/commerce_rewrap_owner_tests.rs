@@ -362,3 +362,111 @@ fn stock_rewrap_status_observes_only_requested_admission_and_selected_envelope()
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn obtained_envelope_confirmation_binds_original_coordinates_and_exact_carrier() {
+    let (selection, original) = original();
+    let recipient = original.recipient();
+    let context = DeliveryContext {
+        selection: selection.clone(),
+        recipient,
+        store: Shared::new(RewrapStore::default()),
+        proof: AttachmentProof::from_protected_input(&[23; 32]).unwrap(),
+        _lease: Shared::new(()),
+        rewrap: None,
+    };
+    let event = original.event_id();
+    let digest = original.digest();
+    assert_eq!(
+        context.require_envelope_receipt(&original, event, digest),
+        Ok(())
+    );
+    let make = |selected: &AcceptanceSelection, who| {
+        let original_attempt = original.attempt();
+        let attempt = CommitAttempt::new(
+            selected.binding.input().workspace_id(),
+            selected.operation,
+            selected.digest,
+            original_attempt.transaction_id(),
+        );
+        let evidence = original.evidence();
+        let evidence = StockEvidenceReceipt::from_committed_store(
+            attempt,
+            evidence.signing_attempt_id(),
+            who,
+            *evidence.digest(),
+            evidence.observed_at_unix_ms(),
+        )
+        .unwrap();
+        StockEnvelopeReceipt::from_committed_store(
+            &source(selected, who),
+            attempt,
+            evidence,
+            original.installation_transaction_id(),
+            event,
+            *digest,
+            selected.minimum,
+        )
+        .unwrap()
+    };
+    for receipt in [
+        make(
+            &AcceptanceSelection {
+                binding: binding(
+                    WorkspaceId::from_bytes([66; 32]),
+                    selection.binding.input().participant(),
+                ),
+                ..selection.clone()
+            },
+            recipient,
+        ),
+        make(
+            &AcceptanceSelection {
+                operation: OperationId::from_bytes([67; 32]),
+                ..selection.clone()
+            },
+            recipient,
+        ),
+        make(
+            &AcceptanceSelection {
+                digest: CommandDigest::from_bytes([68; 32]),
+                ..selection.clone()
+            },
+            recipient,
+        ),
+        make(&selection, selection.binding.input().participant()),
+    ] {
+        assert_eq!(
+            context.require_envelope_receipt(&receipt, event, digest),
+            Err(OperationError::RecoveryRequired)
+        );
+    }
+    assert_eq!(
+        context.require_envelope_receipt(&original, EnvelopeEventId::from_bytes([69; 32]), digest),
+        Err(OperationError::RecoveryRequired)
+    );
+    assert_eq!(
+        context.require_envelope_receipt(&original, event, &[70; 32]),
+        Err(OperationError::RecoveryRequired)
+    );
+    let mut rewrap = context;
+    rewrap.rewrap = Some(
+        StockRewrapAdmission::from_store_report(
+            &StockRewrapRequest::new(
+                source(&selection, recipient),
+                OperationId::from_bytes([27; 32]),
+            ),
+            original,
+            TransactionId::from_bytes([29; 32]),
+            UnixSeconds::new(150).unwrap(),
+            UnixSeconds::new(180).unwrap(),
+            next_checkpoint(&selection, 2),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        rewrap.require_envelope_receipt(&original, event, digest),
+        Err(OperationError::RecoveryRequired)
+    );
+}
