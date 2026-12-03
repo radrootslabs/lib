@@ -504,6 +504,128 @@ async fn retained_public_observation_requires_consistent_metadata_and_projection
 }
 
 #[tokio::test]
+async fn retained_public_event_requires_each_index_field_to_match() {
+    let r = Rig::new().await;
+    let capture = r.capture("listing_fixed");
+    let receipt = r.retain(&capture).await;
+    let event = capture.listing_revision().event_id();
+    let input = r.enrollment.input();
+    let crypto = r.fixture.crypto();
+    let mut connection = database(&r).await;
+    let retained = record::read(&mut connection, input, &crypto, input.grant_id(), event)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.header.receipt().unwrap(), receipt);
+
+    for change in [
+        "UPDATE stock_public_events SET listing_author=zeroblob(32)",
+        "UPDATE stock_public_events SET listing_d=zeroblob(16)",
+        "UPDATE stock_public_events SET created_at=zeroblob(8)",
+        "UPDATE stock_public_events SET transaction_id=zeroblob(32)",
+        "UPDATE stock_public_events SET revision=revision+1",
+        "UPDATE stock_public_events SET chain_head=zeroblob(32)",
+    ] {
+        let mut transaction = connection.begin().await.unwrap();
+        assert_eq!(
+            sqlx::query(change)
+                .execute(&mut *transaction)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        assert!(
+            matches!(
+                record::read(&mut transaction, input, &crypto, input.grant_id(), event).await,
+                Err(OperationError::RecoveryRequired)
+            ),
+            "{change}"
+        );
+        transaction.rollback().await.unwrap();
+    }
+    let recovered = record::read(&mut connection, input, &crypto, input.grant_id(), event)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.protected, retained.protected);
+    assert_eq!(recovered.header.receipt().unwrap(), receipt);
+    connection.close().await.unwrap();
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn retained_public_parts_and_head_must_match_the_original_observation() {
+    let r = Rig::new().await;
+    let capture = r.capture("listing_exact_event_bound");
+    r.retain(&capture).await;
+    let event = capture.listing_revision().event_id();
+    let coordinate = capture.listing_revision().coordinate();
+    let input = r.enrollment.input();
+    let crypto = r.fixture.crypto();
+    let mut connection = database(&r).await;
+    let retained = record::read(&mut connection, input, &crypto, input.grant_id(), event)
+        .await
+        .unwrap()
+        .unwrap();
+    let parts = record::read_parts(&mut connection, input, &crypto, &retained.header)
+        .await
+        .unwrap();
+    assert_eq!(parts.raw.as_slice(), capture.raw.as_slice());
+    assert_eq!(
+        record::parts_witness(&mut connection, event).await.unwrap(),
+        (4, parts.witness)
+    );
+    let head = record::read_head(&mut connection, input, &crypto, coordinate)
+        .await
+        .unwrap()
+        .unwrap();
+    record::confirm_head(&mut connection, coordinate, Some(&head))
+        .await
+        .unwrap();
+    assert!(matches!(
+        record::confirm_head(&mut connection, coordinate, None).await,
+        Err(OperationError::RecoveryRequired)
+    ));
+
+    let mut transaction = connection.begin().await.unwrap();
+    sqlx::query("DELETE FROM stock_public_parts WHERE part=1")
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    assert!(matches!(
+        record::parts_witness(&mut transaction, event).await,
+        Err(OperationError::RecoveryRequired)
+    ));
+    assert!(matches!(
+        record::read_parts(&mut transaction, input, &crypto, &retained.header).await,
+        Err(OperationError::RecoveryRequired)
+    ));
+    sqlx::query("DELETE FROM stock_public_heads")
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    assert!(matches!(
+        record::confirm_head(&mut transaction, coordinate, Some(&head)).await,
+        Err(OperationError::RecoveryRequired)
+    ));
+    record::confirm_head(&mut transaction, coordinate, None)
+        .await
+        .unwrap();
+    transaction.rollback().await.unwrap();
+
+    assert_eq!(
+        record::parts_witness(&mut connection, event).await.unwrap(),
+        (4, parts.witness)
+    );
+    record::confirm_head(&mut connection, coordinate, Some(&head))
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn every_public_write_window_rolls_back_exact_progress_and_retained_originals() {
     for (initial, trigger) in [
         (
