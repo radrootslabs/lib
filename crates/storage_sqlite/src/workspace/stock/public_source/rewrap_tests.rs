@@ -102,6 +102,186 @@ async fn retained_rewrap_admission_requires_exact_original_and_consent_relations
     r.store.close().await.unwrap();
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn ordinary_outbox_refuses_retained_stock_signing_installation_and_transport_jobs() {
+    use crate::workspace::{StockClaimRequest, StockInstallationRequest, StockSnapshotRequest};
+
+    let (r, original, installed, outer) = setup(18).await;
+    let first = committed_envelope(capture(&r, &original, &outer, None).await.unwrap());
+    let attempt = delivery_claim(&r, &original, &outer, 1).await;
+    let new = additional(&r, &original, first).await;
+    let minimum = inventory_minimum(&r).await;
+    let operation = original.attempt().operation_id();
+    let digest = original.attempt().command_digest();
+    let recipient = outer.recipient();
+    let (outbox, outbox_proof) = ordinary_outbox(&r).await;
+    let copy = || {
+        outbox_proof
+            .with_secret(|secret| AttachmentProof::from_protected_input(secret))
+            .unwrap()
+    };
+    let signing =
+        || StockClaimRequest::new(r.binding.clone(), minimum, operation, digest, recipient);
+    let envelope = || {
+        StockEnvelopeRequest::new(
+            r.binding.clone(),
+            minimum,
+            operation,
+            digest,
+            recipient,
+            None,
+        )
+        .unwrap()
+    };
+    let rewrap = || StockRewrapRequest::new(envelope(), new.id);
+    let read_installation =
+        || StockInstallationRequest::new(r.binding.clone(), minimum, operation, digest);
+    let observation = observed(&attempt, DeliveryOutcome::accepted(), None);
+    let refusals = [
+        (
+            "signing plan",
+            outbox
+                .stock_signing_plan(r.binding.clone(), minimum, operation, digest, &outbox_proof)
+                .await
+                .err(),
+        ),
+        (
+            "signing attempt",
+            outbox
+                .stock_signing_attempt(signing(), &outbox_proof)
+                .await
+                .err(),
+        ),
+        (
+            "signing evidence page",
+            outbox
+                .stock_signing_evidence_page(signing(), None, &outbox_proof)
+                .await
+                .err(),
+        ),
+        (
+            "signing evidence",
+            outbox
+                .stock_signing_evidence(signing(), *first.evidence().digest(), &outbox_proof)
+                .await
+                .err(),
+        ),
+        (
+            "unissued fact",
+            outbox
+                .stock_original_unissued(signing(), &outbox_proof)
+                .await
+                .err(),
+        ),
+        (
+            "installation",
+            outbox
+                .stock_agreement_installation(read_installation(), &outbox_proof)
+                .await
+                .err(),
+        ),
+        (
+            "snapshot",
+            outbox
+                .stock_operation_snapshot(
+                    StockSnapshotRequest::new(r.binding.clone(), minimum, operation, digest),
+                    &outbox_proof,
+                )
+                .await
+                .err(),
+        ),
+        (
+            "retained outer",
+            outbox.stock_envelope(envelope(), copy()).await.err(),
+        ),
+        (
+            "delivery attempt",
+            outbox
+                .stock_delivery_attempt(envelope(), attempt.intent().request_id().clone(), copy())
+                .await
+                .err(),
+        ),
+        (
+            "delivery summary",
+            outbox
+                .stock_delivery_summary(envelope(), copy())
+                .await
+                .err(),
+        ),
+        (
+            "delivery observations",
+            outbox
+                .stock_delivery_observations(envelope(), None, copy())
+                .await
+                .err(),
+        ),
+        (
+            "delivery observation append",
+            outbox
+                .record_stock_delivery_observation(&r.binding, &outbox_proof, &observation)
+                .await
+                .err(),
+        ),
+        (
+            "rewrap admission",
+            outbox.prepare_stock_rewrap(rewrap(), copy()).await.err(),
+        ),
+        (
+            "rewrap attempt",
+            outbox.stock_rewrap_attempt(rewrap(), copy()).await.err(),
+        ),
+        (
+            "rewrap page",
+            outbox.stock_rewraps(envelope(), None, copy()).await.err(),
+        ),
+        (
+            "rewrap capture",
+            outbox
+                .capture_stock_rewrap(capture_request(&r, &original, &new).await, copy(), &new)
+                .await
+                .err(),
+        ),
+    ];
+    for (job, result) in refusals {
+        assert_eq!(result, Some(OperationError::UnsupportedOperation), "{job}");
+    }
+
+    let owner_proof = r.enrollment.proof();
+    let retained = r
+        .store
+        .stock_signing_evidence_page(signing(), None, owner_proof)
+        .await
+        .unwrap();
+    assert_eq!(retained.receipts(), &[first.evidence()]);
+    let retained = r
+        .store
+        .stock_agreement_installation(read_installation(), owner_proof)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.attempt(), installed.attempt());
+    let retained = r
+        .store
+        .stock_rewrap_attempt(rewrap(), proof(&r))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.admission(), new.admission.unwrap());
+    assert!(retained.envelope().is_none());
+    let retained = r
+        .store
+        .stock_delivery_summary(envelope(), proof(&r))
+        .await
+        .unwrap();
+    assert_eq!(retained.source(), Some(first));
+    assert_eq!(retained.attempt_count(), 1);
+    assert!(!retained.acceptance_satisfied().unwrap());
+    assert_eq!(inventory_minimum(&r).await, minimum);
+    outbox.close().await.unwrap();
+    r.store.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn rewrapping_preserves_original_bytes_and_independent_transactions_across_reopen() {
     let (mut r, original, _, outer) = setup(18).await;

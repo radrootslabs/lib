@@ -174,19 +174,8 @@ async fn prepare(
     }
 }
 
-#[tokio::test]
-async fn ordinary_outbox_refuses_stock_inventory_and_source_jobs_without_owner_effects() {
-    use radroots_domain::{EnvelopeEventId, stock::OptionMappingKey};
-
-    let r = Rig::new().await;
-    seed(&r, "10").await;
-    let command = command(&r, 90, true).await;
-    let request = request(&r, &command).await;
-    let snapshot = inspect(&r).await;
-    let line = &snapshot.terms().lines()[0];
-    let mapping = OptionMappingKey::new(line.source().coordinate(), line.option_id());
-    let listing = r.capture("listing_fixed");
-    let revision = listing.listing_revision();
+#[cfg(test)]
+async fn ordinary_outbox(r: &Rig) -> (NativeWorkspace, AttachmentProof) {
     let (outbox, _, proof) = NativeWorkspace::initialize_local_outbox(
         &r.path.with_file_name("unsupported-acceptance-outbox"),
         crate::workspace::LocalOutboxConfig::seller(
@@ -201,6 +190,23 @@ async fn ordinary_outbox_refuses_stock_inventory_and_source_jobs_without_owner_e
     )
     .await
     .unwrap();
+    (outbox, proof)
+}
+
+#[tokio::test]
+async fn ordinary_outbox_refuses_stock_inventory_and_source_jobs_without_owner_effects() {
+    use radroots_domain::{EnvelopeEventId, stock::OptionMappingKey};
+
+    let r = Rig::new().await;
+    seed(&r, "10").await;
+    let command = command(&r, 90, true).await;
+    let request = request(&r, &command).await;
+    let snapshot = inspect(&r).await;
+    let line = &snapshot.terms().lines()[0];
+    let mapping = OptionMappingKey::new(line.source().coordinate(), line.option_id());
+    let listing = r.capture("listing_fixed");
+    let revision = listing.listing_revision();
+    let (outbox, proof) = ordinary_outbox(&r).await;
     let copy = || {
         proof
             .with_secret(|value| AttachmentProof::from_protected_input(value))
