@@ -281,6 +281,77 @@ async fn retained_acceptance_metadata_matches_the_prepared_operation() {
 }
 
 #[tokio::test]
+async fn retained_acceptance_confirmation_checks_each_movement_and_original_order() {
+    use crate::workspace::stock::inventory::acceptance::codec;
+
+    let r = Rig::new().await;
+    seed(&r, "10").await;
+    let captured = command(&r, 90, true).await;
+    consent(&r, &captured).await;
+    let receipt = prepare(&r, &captured).await.unwrap();
+    let operation = captured.context().operation_id();
+    let input = r.enrollment.input();
+    let mut connection = database(&r).await;
+    let original = codec::read(&mut connection, input, &r.fixture.crypto(), operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.receipt.attempt(), receipt.attempt());
+    assert_eq!(original.movements.len(), 2);
+    original.confirm(&mut connection).await.unwrap();
+    let actor = input.participant();
+    let witness = codec::raw_preparation(&mut connection, actor.as_bytes(), operation.as_bytes())
+        .await
+        .unwrap();
+    for (statement, id) in [
+        (
+            "DELETE FROM stock_movements WHERE movement_id=?",
+            &original.movements[0].id,
+        ),
+        (
+            "UPDATE stock_movements SET protected=X'01' WHERE movement_id=?",
+            &original.movements[0].id,
+        ),
+        (
+            "UPDATE stock_orders SET protected=X'01' WHERE operation_id=?",
+            operation.as_bytes(),
+        ),
+        (
+            "DELETE FROM stock_orders WHERE operation_id=?",
+            operation.as_bytes(),
+        ),
+    ] {
+        let mut transaction = connection.begin().await.unwrap();
+        assert_eq!(
+            sqlx::query(statement)
+                .bind(id.as_slice())
+                .execute(&mut *transaction)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        assert!(
+            matches!(
+                original.confirm(&mut transaction).await,
+                Err(OperationError::RecoveryRequired)
+            ),
+            "{statement}"
+        );
+        transaction.rollback().await.unwrap();
+    }
+    original.confirm(&mut connection).await.unwrap();
+    assert_eq!(
+        codec::raw_preparation(&mut connection, actor.as_bytes(), operation.as_bytes())
+            .await
+            .unwrap(),
+        witness
+    );
+    connection.close().await.unwrap();
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn actual_explicit_two_pool_hold_is_complete_and_second_decision_cannot_reuse_order() {
     let r = Rig::new().await;
     seed(&r, "10").await;
