@@ -417,6 +417,25 @@ async fn retained_catalog_acceptance_preserves_the_original_order_fence() {
         let competing = command(&r, 91, false).await;
         consent(&r, &original).await;
         consent(&r, &competing).await;
+        let before = inventory_minimum(&r).await;
+        let mut raw = database(&r).await;
+        sqlx::raw_sql(
+            "CREATE TRIGGER fault BEFORE INSERT ON stock_orders BEGIN SELECT RAISE(IGNORE); END",
+        )
+        .execute(&mut raw)
+        .await
+        .unwrap();
+        assert_eq!(
+            prepare(&r, &original).await.unwrap_err(),
+            OperationError::StorageFailure
+        );
+        assert_eq!(inventory_minimum(&r).await, before);
+        assert_pool(&r, 80, 10, 0, 1).await;
+        sqlx::raw_sql("DROP TRIGGER fault")
+            .execute(&mut raw)
+            .await
+            .unwrap();
+        raw.close().await.unwrap();
         let receipt = prepare(&r, &original).await.unwrap();
         assert_eq!(
             receipt.order_id(),
@@ -707,6 +726,14 @@ async fn each_actual_write_failure_rolls_back_all_pool_holds_and_order_fence() {
     ];
     let unchanged_rows = [
         (
+            "CREATE TRIGGER fault BEFORE INSERT ON stock_orders BEGIN SELECT RAISE(IGNORE); END",
+            "storage_failure",
+        ),
+        (
+            "CREATE TRIGGER fault BEFORE INSERT ON stock_movements WHEN (SELECT count(*) FROM stock_movements m JOIN stock_operations o ON o.actor=m.actor AND o.operation_id=m.operation_id WHERE o.family=2)=1 BEGIN SELECT RAISE(IGNORE); END",
+            "storage_failure",
+        ),
+        (
             "CREATE TRIGGER fault BEFORE UPDATE ON stock_pools WHEN OLD.pool_id=(SELECT max(pool_id) FROM stock_pools) BEGIN SELECT RAISE(IGNORE); END",
             "stale_state",
         ),
@@ -730,6 +757,10 @@ async fn each_actual_write_failure_rolls_back_all_pool_holds_and_order_fence() {
         consent(&r, &command).await;
         let before = inventory_minimum(&r).await;
         let mut raw = database(&r).await;
+        let movements_before = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM stock_movements")
+            .fetch_one(&mut raw)
+            .await
+            .unwrap();
         sqlx::raw_sql(statement).execute(&mut raw).await.unwrap();
         assert_eq!(prepare(&r, &command).await.unwrap_err().code(), expected);
         assert_eq!(inventory_minimum(&r).await, before);
@@ -741,6 +772,13 @@ async fn each_actual_write_failure_rolls_back_all_pool_holds_and_order_fence() {
                 .await
                 .unwrap(),
             0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM stock_movements")
+                .fetch_one(&mut raw)
+                .await
+                .unwrap(),
+            movements_before
         );
         sqlx::raw_sql("DROP TRIGGER fault")
             .execute(&mut raw)

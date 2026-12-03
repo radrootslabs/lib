@@ -823,23 +823,33 @@ pub(in crate::workspace) async fn admit(
             let count: i64 = sqlx::query_scalar("SELECT count(*) FROM stock_orders WHERE order_id=?").bind(fence.order.as_bytes().as_slice()).fetch_one(&mut *tx).await.map_err(|_| OperationError::StorageFailure)?;
             if count != 0 { return Err(OperationError::StaleState); }
         }
-        sqlx::query("INSERT INTO stock_operations(actor,grant_id,operation_id,command_digest,transaction_id,pool_id,revision,chain_head,protected,family,order_id,related_operation,subject_grant) VALUES(?,?,?,?,?,NULL,?,?,?,2,?,NULL,NULL)")
-            .bind(header.actor.participant().as_bytes().as_slice()).bind(access.current.input().grant_id().as_bytes().as_slice()).bind(operation.as_bytes().as_slice()).bind(header.digest.as_bytes().as_slice()).bind(transaction.as_bytes().as_slice()).bind(revision.get() as i64).bind(header.head.as_bytes().as_slice()).bind(&framed.protected).bind(fence.order.as_bytes().as_slice()).execute(&mut *tx).await.map_err(|_| OperationError::StorageFailure)?;
-        framed.insert_parts(&mut tx, header.actor, operation).await?;
+        framed.insert_record(&mut tx).await?;
         for (index, effect) in body.effects.iter().enumerate() {
             let original = &pool_reads[&effect.before().id()];
             let updated = sqlx::query("UPDATE stock_pools SET revision=?,protected=? WHERE pool_id=? AND revision=? AND protected=?").bind(effect.after().version().get() as i64).bind(&changed_pools[index]).bind(effect.before().id().as_bytes().as_slice()).bind(effect.before().version().get() as i64).bind(&original.protected).execute(&mut *tx).await.map_err(|_| OperationError::StorageFailure)?;
             if updated.rows_affected() != 1 { return Err(OperationError::StaleState); }
-            sqlx::query("INSERT INTO stock_movements(movement_id,actor,grant_id,operation_id,pool_id,protected) VALUES(?,?,?,?,?,?)").bind(body.movements[index].as_slice()).bind(header.actor.participant().as_bytes().as_slice()).bind(access.current.input().grant_id().as_bytes().as_slice()).bind(operation.as_bytes().as_slice()).bind(effect.before().id().as_bytes().as_slice()).bind(&changed_movements[index]).execute(&mut *tx).await.map_err(|_| OperationError::StorageFailure)?;
+            let movement = sqlx::query("INSERT INTO stock_movements(movement_id,actor,grant_id,operation_id,pool_id,protected) VALUES(?,?,?,?,?,?)")
+                .bind(body.movements[index].as_slice())
+                .bind(header.actor.participant().as_bytes().as_slice())
+                .bind(access.current.input().grant_id().as_bytes().as_slice())
+                .bind(operation.as_bytes().as_slice())
+                .bind(effect.before().id().as_bytes().as_slice())
+                .bind(&changed_movements[index])
+                .execute(&mut *tx).await;
+            ledger::require_single_insert(movement)?;
         }
         if let Some(current_order) = &current_order {
-            sqlx::query("INSERT INTO stock_orders(actor,operation_id,order_id,revision,protected) VALUES(?,?,?,?,?)")
+            let order = sqlx::query("INSERT INTO stock_orders(actor,operation_id,order_id,revision,protected) VALUES(?,?,?,?,?)")
                 .bind(header.actor.participant().as_bytes().as_slice()).bind(operation.as_bytes().as_slice())
                 .bind(fence.order.as_bytes().as_slice()).bind(fence.revision.get() as i64).bind(order_cipher)
-                .execute(&mut *tx).await.map_err(|_| OperationError::StorageFailure)?;
+                .execute(&mut *tx).await;
+            ledger::require_single_insert(order)?;
             current_order.advance(&mut tx, super::super::order_state::Marker::from_header(&framed.header, super::super::order_state::Phase::Prepared)?).await?;
         } else {
-            sqlx::query("INSERT INTO stock_orders(order_id,revision,protected) VALUES(?,?,?)").bind(fence.order.as_bytes().as_slice()).bind(fence.revision.get() as i64).bind(order_cipher).execute(&mut *tx).await.map_err(|_| OperationError::StorageFailure)?;
+            let order = sqlx::query("INSERT INTO stock_orders(order_id,revision,protected) VALUES(?,?,?)")
+                .bind(fence.order.as_bytes().as_slice()).bind(fence.revision.get() as i64).bind(order_cipher)
+                .execute(&mut *tx).await;
+            ledger::require_single_insert(order)?;
         }
         let updated = sqlx::query("UPDATE stock_authority SET protected=? WHERE singleton=1 AND protected=?").bind(root).bind(&access.root).execute(&mut *tx).await.map_err(|_| OperationError::StorageFailure)?;
         if updated.rows_affected() != 1 { return Err(OperationError::RecoveryRequired); }
