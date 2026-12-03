@@ -7,6 +7,8 @@ mod codec;
 mod projection;
 mod proof;
 pub(in crate::workspace::stock) use codec::read_entry;
+#[cfg(test)]
+pub(in crate::workspace::stock) use codec::verify_retained_abort;
 pub(in crate::workspace::stock) use projection::{Projection, raw_projection};
 
 #[derive(Clone, Copy, Serialize, Deserialize, Eq, PartialEq)]

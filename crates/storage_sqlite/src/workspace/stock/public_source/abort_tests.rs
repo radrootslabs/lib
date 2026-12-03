@@ -201,6 +201,15 @@ async fn abort_releases_only_own_quantities_after_another_order_commits_and_stoc
     let replay = released(abort(&r, &first).await.unwrap());
     assert_eq!(replay.released_pools()[0].balances().introduced().get(), 15);
     assert_eq!(inventory_minimum(&r).await, before);
+    let mut db = database(&r).await;
+    crate::workspace::stock::inventory::abort::verify_retained_abort(
+        &mut db,
+        r.enrollment.input(),
+        &r.fixture.crypto(),
+        &replay,
+    )
+    .await;
+    db.close().await.unwrap();
     r.store.close().await.unwrap();
 }
 

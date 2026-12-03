@@ -100,6 +100,38 @@ async fn plan_selector(
     }
     Ok(())
 }
+
+fn require_frame(
+    header: &ledger::Header,
+    body: &Body,
+    body_bytes: &[u8],
+) -> Result<(), OperationError> {
+    if !matches!((body.version, body.proofs.legacy()), (1, true) | (2, false))
+        || header.related_operation != Some(body.operation)
+        || head(header, body_bytes, body.version)? != header.head
+        || body.effects.len() > 64
+    {
+        return Err(OperationError::RecoveryRequired);
+    }
+    Ok(())
+}
+
+fn require_original(
+    header: &ledger::Header,
+    body: &Body,
+    original: &acceptance::codec::Retained,
+) -> Result<(), OperationError> {
+    if original.frame.header.head != body.original_head
+        || original.frame.header.digest != header.digest
+        || original.frame.header.order != header.order
+        || original.frame.header.revision >= header.revision
+        || body.aborted_at < original.receipt.prepared_at()
+    {
+        return Err(OperationError::RecoveryRequired);
+    }
+    Ok(())
+}
+
 pub(in crate::workspace::stock) async fn read_entry(
     connection: &mut SqliteConnection,
     input: &AttachmentInput,
@@ -115,13 +147,7 @@ pub(in crate::workspace::stock) async fn read_entry(
     }
     let body: Body = super::super::super::closed_record(&frame.body)
         .map_err(|_| OperationError::RecoveryRequired)?;
-    if !matches!((body.version, body.proofs.legacy()), (1, true) | (2, false))
-        || header.related_operation != Some(body.operation)
-        || head(header, &frame.body, body.version)? != header.head
-        || body.effects.len() > 64
-    {
-        return Err(OperationError::RecoveryRequired);
-    }
+    require_frame(header, &body, &frame.body)?;
     let original = Box::pin(acceptance::codec::read(
         connection,
         input,
@@ -130,14 +156,7 @@ pub(in crate::workspace::stock) async fn read_entry(
     ))
     .await?
     .ok_or(OperationError::RecoveryRequired)?;
-    if original.frame.header.head != body.original_head
-        || original.frame.header.digest != header.digest
-        || original.frame.header.order != header.order
-        || original.frame.header.revision >= header.revision
-        || body.aborted_at < original.receipt.prepared_at()
-    {
-        return Err(OperationError::RecoveryRequired);
-    }
+    require_original(header, &body, &original)?;
     plan_selector(
         connection,
         input.participant(),
@@ -270,5 +289,110 @@ impl Retained {
             mapping: None,
             movements: self.movements,
         }
+    }
+}
+
+#[cfg(test)]
+pub(in crate::workspace::stock) async fn verify_retained_abort(
+    connection: &mut SqliteConnection,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+    expected: &StockAbortReceipt,
+) {
+    let transaction = expected.attempt().transaction_id().unwrap();
+    let entry: Vec<u8> = sqlx::query_scalar(
+        "SELECT operation_id FROM stock_operations WHERE actor=? AND transaction_id=? AND family=?",
+    )
+    .bind(input.participant().as_bytes().as_slice())
+    .bind(transaction.as_bytes().as_slice())
+    .bind(ledger::Family::AbortedPreparation.code())
+    .fetch_one(&mut *connection)
+    .await
+    .unwrap();
+    let retained = Box::pin(read_entry(
+        connection,
+        input,
+        crypto,
+        OperationId::from_bytes(entry.try_into().unwrap()),
+    ))
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(retained.receipt.attempt(), expected.attempt());
+    assert_eq!(retained.receipt.released_pools(), expected.released_pools());
+
+    let body_bytes = retained.frame.body.as_slice();
+    let header = &retained.frame.header;
+    let encoded_header = serde_json::to_vec(header).unwrap();
+    let decode_header = || serde_json::from_slice::<ledger::Header>(&encoded_header).unwrap();
+    let decode_body = || super::super::super::closed_record::<Body>(body_bytes).unwrap();
+    let body = decode_body();
+    let original = Box::pin(acceptance::codec::read(
+        connection,
+        input,
+        crypto,
+        body.operation,
+    ))
+    .await
+    .unwrap()
+    .unwrap();
+    let invalid = Err(OperationError::RecoveryRequired);
+    require_frame(header, &body, body_bytes).unwrap();
+    require_original(header, &body, &original).unwrap();
+
+    let mut wrong_version = decode_body();
+    wrong_version.version = 0;
+    assert_eq!(require_frame(header, &wrong_version, body_bytes), invalid);
+    assert_eq!(
+        head(header, body_bytes, wrong_version.version),
+        Err(OperationError::RecoveryRequired)
+    );
+
+    for changed in [
+        ledger::Header {
+            related_operation: None,
+            ..decode_header()
+        },
+        ledger::Header {
+            head: CheckpointDigest::from_bytes([0x81; 32]),
+            ..decode_header()
+        },
+    ] {
+        assert_eq!(require_frame(&changed, &body, body_bytes), invalid);
+    }
+    let mut oversized = decode_body();
+    oversized.effects = vec![oversized.effects[0]; 65];
+    let bytes = serde_json::to_vec(&oversized).unwrap();
+    let mut oversized_header = decode_header();
+    oversized_header.head = head(&oversized_header, &bytes, oversized.version).unwrap();
+    assert_eq!(
+        require_frame(&oversized_header, &oversized, &bytes),
+        invalid
+    );
+
+    let mut different_origin = decode_body();
+    different_origin.original_head = CheckpointDigest::from_bytes([0x82; 32]);
+    assert_eq!(
+        require_original(header, &different_origin, &original),
+        invalid
+    );
+    let mut early = decode_body();
+    early.aborted_at = UnixSeconds::new(0).unwrap();
+    assert_eq!(require_original(header, &early, &original), invalid);
+    for changed in [
+        ledger::Header {
+            digest: CommandDigest::from_bytes([0x83; 32]),
+            ..decode_header()
+        },
+        ledger::Header {
+            order: None,
+            ..decode_header()
+        },
+        ledger::Header {
+            revision: original.frame.header.revision,
+            ..decode_header()
+        },
+    ] {
+        assert_eq!(require_original(&changed, &body, &original), invalid);
     }
 }
