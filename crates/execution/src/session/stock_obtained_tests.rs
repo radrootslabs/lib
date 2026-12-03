@@ -1,12 +1,12 @@
-//! Conversion refusal must retain actual verified original bytes without IO.
+//! Controlled capture, retry and conversion of verified original bytes.
 use super::*;
 use crate::session::commerce::{AcceptanceClaim, AcceptanceSelection};
-use alloc::vec;
+use alloc::{boxed::Box, vec};
 use futures::executor::block_on;
 use radroots_domain::{
     ActorRef, ActorRole, AuthorityRef, CheckpointDigest, CheckpointRef, CommandDigest, Coverage,
     ExecutorId, Generation, GrantId, OperationId, PoolId, RouteDigest, Sequence, SigningAttemptId,
-    UnixSeconds, WorkspaceId,
+    TransactionId, UnixSeconds, WorkspaceId,
     stock::{OptionMappingKey, OptionPoolMapping, PoolView},
 };
 use radroots_protocol::{
@@ -25,12 +25,72 @@ use radroots_storage::{
         AttachmentInput, WorkspaceBinding, WorkspaceError, WorkspaceScope, WorkspaceStore,
     },
 };
-use std::num::NonZeroU64;
+use std::{collections::VecDeque, num::NonZeroU64};
 #[path = "stock_unissued_tests.rs"]
 mod unissued;
 
-struct NoIo;
-impl WorkspaceStore for NoIo {
+#[cfg(test)]
+enum Reply {
+    Unknown,
+    ChangedClaim,
+    Committed,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct EvidencePort {
+    replies: Mutex<VecDeque<Reply>>,
+    reconciliations: Mutex<Vec<bool>>,
+}
+
+#[cfg(test)]
+impl EvidencePort {
+    fn append(
+        &self,
+        request: &StockEvidenceRequest,
+        proof: &AttachmentProof,
+        reconcile: bool,
+    ) -> Result<StockEvidenceOutcome, OperationError> {
+        use radroots_storage::command::CommitAttempt;
+
+        assert_eq!(proof.with_secret(|bytes| *bytes), [7; 32]);
+        request.with_json(|raw| {
+            assert_eq!(
+                raw,
+                include_str!("../../tests/fixtures/commerce_verification/seal_signed.json")
+            );
+        });
+        self.reconciliations.lock().unwrap().push(reconcile);
+        let reply = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected append");
+        let attempt = CommitAttempt::new(
+            request.binding().input().workspace_id(),
+            request.operation_id(),
+            request.command_digest(),
+            Some(TransactionId::from_bytes([8; 32])),
+        );
+        let claim = match reply {
+            Reply::Unknown => return Ok(StockEvidenceOutcome::Unknown(attempt)),
+            Reply::ChangedClaim => SigningAttemptId::from_bytes([9; 32]),
+            Reply::Committed => request.signing_attempt_id(),
+        };
+        StockEvidenceReceipt::from_committed_store(
+            attempt,
+            claim,
+            request.recipient(),
+            request.evidence_digest(),
+            request.observed_at_unix_ms(),
+        )
+        .map(StockEvidenceOutcome::Committed)
+    }
+}
+
+#[cfg(test)]
+impl WorkspaceStore for EvidencePort {
     fn authenticate(
         &self,
         _: AttachmentInput,
@@ -42,7 +102,22 @@ impl WorkspaceStore for NoIo {
         panic!("mapping refusal must execute no host IO")
     }
 }
-impl InventoryStore for NoIo {
+#[cfg(test)]
+impl InventoryStore for EvidencePort {
+    fn capture_stock_evidence<'a>(
+        &'a self,
+        request: &'a StockEvidenceRequest,
+        proof: &'a AttachmentProof,
+    ) -> BoxFuture<'a, Result<StockEvidenceOutcome, OperationError>> {
+        Box::pin(async move { self.append(request, proof, false) })
+    }
+    fn reconcile_stock_evidence<'a>(
+        &'a self,
+        request: &'a StockEvidenceRequest,
+        proof: &'a AttachmentProof,
+    ) -> BoxFuture<'a, Result<StockEvidenceOutcome, OperationError>> {
+        Box::pin(async move { self.append(request, proof, true) })
+    }
     fn option_mapping(
         &self,
         _: WorkspaceBinding,
@@ -79,11 +154,24 @@ impl InventoryStore for NoIo {
         panic!("unexpected IO")
     }
 }
-fn fixture() -> (
+#[cfg(test)]
+type ObservedFixture = (
     ObtainedContext,
     radroots_signing::issuance::SignedArtifact,
     std::sync::Weak<()>,
-) {
+);
+
+#[cfg(test)]
+fn fixture() -> ObservedFixture {
+    // A non-stock descriptor must refuse conversion before any host call.
+    fixture_with(
+        WorkspaceScope::NewSellerOutbox,
+        Shared::new(EvidencePort::default()),
+    )
+}
+
+#[cfg(test)]
+fn fixture_with(scope: WorkspaceScope, port: Shared<EvidencePort>) -> ObservedFixture {
     let command = CapturedOrderAcceptance::parse(include_bytes!(
         "../../tests/fixtures/commerce_verification/command_wire.json"
     ))
@@ -116,8 +204,6 @@ fn fixture() -> (
     else {
         panic!("fixture must verify as the exact original signed artifact")
     };
-    // A deliberately wrong non-stock descriptor forces conversion to fail.
-    // Neither the fake host nor this descriptor has transaction authority.
     let authority = AuthorityRef::new(ExecutorId::from_bytes([2; 32]), Generation::new(1).unwrap());
     let input = AttachmentInput::new(
         WorkspaceId::from_bytes([1; 32]),
@@ -138,7 +224,7 @@ fn fixture() -> (
     .unwrap();
     let binding = WorkspaceBinding::from_authenticated_host(
         input.clone(),
-        WorkspaceScope::NewSellerOutbox,
+        scope,
         ActorRef::new(
             rumor.author(),
             ActorRole::Seller,
@@ -170,7 +256,7 @@ fn fixture() -> (
             binding: intent.binding(),
         },
         recipient: seal.recipient(),
-        store: Shared::new(NoIo),
+        store: port,
         proof: AttachmentProof::from_protected_input(&[7; 32]).unwrap(),
         lease: lease.clone(),
     };
@@ -199,4 +285,55 @@ fn mapping_refusal_keeps_verified_artifact_credentials_and_lease_before_any_stor
     assert_eq!(retained[0].context.proof.with_secret(|b| *b), [7; 32]);
     retained[0].artifact.with_json(|raw| assert_eq!(raw, wire));
     assert!(owner.pending.lock().unwrap().is_empty());
+}
+
+#[test]
+fn checked_retry_reuses_the_confirmed_capture_without_another_append() {
+    let port = Shared::new(EvidencePort {
+        replies: Mutex::new(VecDeque::from([
+            Reply::Unknown,
+            Reply::ChangedClaim,
+            Reply::Unknown,
+            Reply::Committed,
+        ])),
+        ..EvidencePort::default()
+    });
+    let (context, artifact, weak) = fixture_with(WorkspaceScope::SellerStockOwner, port.clone());
+    let operation = context.selection.operation;
+    let claim = context.claim.id;
+    let owner = Owner::default();
+    let entry = owner.retain_obtained(context, artifact);
+    let StockEvidenceOutcome::Unknown(anchor) = block_on(owner.capture_obtained(&entry)).unwrap()
+    else {
+        panic!("uncertain append must preserve its original anchor");
+    };
+    assert_eq!(anchor.operation_id(), operation);
+    assert!(owner.unmapped.lock().unwrap().is_empty());
+    assert_eq!(owner.pending.lock().unwrap().len(), 1);
+    assert_eq!(
+        block_on(owner.capture_obtained(&entry)).unwrap_err().code(),
+        crate::Code::RecoveryRequired
+    );
+    assert_eq!(
+        block_on(owner.drain()).unwrap_err().code(),
+        crate::Code::RecoveryRequired
+    );
+    assert!(owner.ensure_ready().is_err());
+    assert!(weak.upgrade().is_some());
+    block_on(owner.drain()).unwrap();
+    assert!(owner.ensure_ready().is_ok());
+    let StockEvidenceOutcome::Committed(confirmed) =
+        block_on(owner.capture_obtained(&entry)).unwrap()
+    else {
+        panic!("a retry must use the confirmed append");
+    };
+    assert_eq!(confirmed.attempt(), anchor);
+    assert_eq!(confirmed.signing_attempt_id(), claim);
+    assert_eq!(
+        *port.reconciliations.lock().unwrap(),
+        [false, false, true, true]
+    );
+    assert!(port.replies.lock().unwrap().is_empty());
+    drop(entry);
+    assert!(weak.upgrade().is_none());
 }
