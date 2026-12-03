@@ -117,23 +117,59 @@ mod tests {
             .unwrap();
         validate_contract(root).unwrap();
         for (pointer, replacement) in [
+            ("/schema_version", json!(2)),
+            ("/contract_id", json!("radroots.shared_sdk.protocol.v2")),
+            ("/state", json!("qualified")),
             ("/commerce/kind", json!(14)),
             ("/commerce/kind", json!(65536)),
             ("/commerce/kind", json!(18890)),
+            ("/commerce/class", json!("replaceable")),
             ("/capabilities/kind", json!(38990)),
             ("/capabilities/class", json!("addressable")),
+            ("/capabilities/profile", json!("radroots.commerce")),
             ("/commerce/profile", json!("radroots.capabilities")),
             ("/profile_version", json!(2)),
             ("/structured_authoring_qualified", json!(true)),
             ("/collision_review/known_collisions", json!([8890])),
             ("/collision_review/registry_schema_sha256", json!("changed")),
             ("/rules", json!([])),
+            ("/rules/0", json!("")),
         ] {
             let mut value: Value = serde_json::from_slice(SOURCE).unwrap();
             *value.pointer_mut(pointer).unwrap() = replacement;
             assert_eq!(
                 validate_bytes(&serde_json::to_vec(&value).unwrap()),
                 Err(INVALID)
+            );
+        }
+    }
+
+    #[test]
+    fn collision_review_evidence_cannot_change_independently() {
+        for (field, replacement) in [
+            ("reviewed_at", json!("2026-10-21")),
+            ("nips_repository", json!("https://example.invalid/nips")),
+            ("nips_revision", json!("0".repeat(40))),
+            ("nips_readme_sha256", json!("0".repeat(64))),
+            (
+                "registry_repository",
+                json!("https://example.invalid/kinds"),
+            ),
+            ("registry_revision", json!("0".repeat(40))),
+            ("registry_numeric_entries", json!(280)),
+            ("nips_source_files_scanned", json!(100)),
+            ("coordination", json!("")),
+            ("proposal_search", json!("")),
+            ("limits", json!("")),
+        ] {
+            let mut value: Value = serde_json::from_slice(SOURCE).unwrap();
+            let review = value["collision_review"].get_mut(field).unwrap();
+            assert_ne!(*review, replacement, "{field}");
+            *review = replacement;
+            assert_eq!(
+                validate_bytes(&serde_json::to_vec(&value).unwrap()),
+                Err(INVALID),
+                "{field}"
             );
         }
     }

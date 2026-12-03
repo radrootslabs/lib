@@ -141,3 +141,53 @@ fn copy_tree(source: &camino::Utf8Path, output: &camino::Utf8Path) -> Result<()>
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_tree_preserves_generated_files_and_nested_packages() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let root = camino::Utf8Path::from_path(workspace.path()).expect("UTF-8 test directory");
+        let stage = root.join("stage");
+        let output = root.join("output");
+        fs::create_dir_all(stage.join("uniffi/workspace"))?;
+        fs::write(stage.join("workspace.swift"), b"Swift fixture\n")?;
+        fs::write(
+            stage.join("uniffi/workspace/workspace.kt"),
+            b"Kotlin fixture\n",
+        )?;
+
+        copy_tree(&stage, &output)?;
+        assert_eq!(
+            fs::read(output.join("workspace.swift"))?,
+            b"Swift fixture\n"
+        );
+        assert_eq!(
+            fs::read(output.join("uniffi/workspace/workspace.kt"))?,
+            b"Kotlin fixture\n"
+        );
+        assert!(copy_tree(&stage, &output).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_tree_rejects_links_in_generated_output() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let root = camino::Utf8Path::from_path(workspace.path()).expect("UTF-8 test directory");
+        let stage = root.join("stage");
+        let output = root.join("output");
+        let outside = root.join("outside");
+        fs::create_dir(&stage)?;
+        fs::write(&outside, b"outside the generated tree")?;
+        std::os::unix::fs::symlink(&outside, stage.join("linked.swift"))?;
+
+        let error = copy_tree(&stage, &output).expect_err("reject a staged symbolic link");
+        assert_eq!(error.to_string(), "unexpected generated entry type");
+        assert!(!output.join("linked.swift").exists());
+        assert_eq!(fs::read(outside)?, b"outside the generated tree");
+        Ok(())
+    }
+}

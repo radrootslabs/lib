@@ -582,6 +582,111 @@ provider = 5
         }
     }
 
+    fn assert_invalid_lock_fields(fields: &[(&str, toml::Value)]) {
+        let valid: toml::Value = toml::from_str(std::str::from_utf8(MYC_LOCK).unwrap()).unwrap();
+        for (field, replacement) in fields {
+            let mut document = valid.clone();
+            let value = field.split('.').fold(&mut document, |value, key| {
+                value
+                    .get_mut(key)
+                    .expect("field exists in the canonical lock")
+            });
+            assert_ne!(&*value, replacement, "{field}");
+            *value = replacement.clone();
+            let bytes = toml::to_string(&document).unwrap();
+            assert_eq!(
+                ServiceSourceLockV4::from_canonical_bytes(bytes.as_bytes()),
+                Err(ServiceSourceLockV4Error::Invalid),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn v4_lock_refuses_changes_to_provider_and_archive_bindings() {
+        assert_invalid_lock_fields(&[
+            ("schema", "radroots.service.source_lock.v5".into()),
+            ("contract_version", 5.into()),
+            ("repository", "https://example.invalid/lib".into()),
+            ("revision", "not-a-revision".into()),
+            ("architecture", "radroots.crates.release.v1".into()),
+            ("workspace_catalog_sha256", "incomplete-digest".into()),
+            ("version", "0.1.0".into()),
+            ("source_archive_sha256", "incomplete-digest".into()),
+            ("cargo_lock_sha256", "incomplete-digest".into()),
+            ("host_feature_profile", "default".into()),
+            ("source_archive_contract.binding", "symbolic_git_tag".into()),
+            ("source_archive_contract.format", "pax".into()),
+            ("source_archive_contract.compression", "gzip".into()),
+            (
+                "source_archive_contract.compression_timestamp",
+                "current_time".into(),
+            ),
+            (
+                "source_archive_contract.entry_order",
+                "filesystem_iteration".into(),
+            ),
+            ("source_archive_contract.path_prefix", "lib".into()),
+            (
+                "source_archive_contract.file_mode",
+                "working_tree_mode".into(),
+            ),
+            ("source_archive_contract.uid", 501.into()),
+            ("source_archive_contract.gid", 20.into()),
+            ("source_archive_contract.uname", "builder".into()),
+            ("source_archive_contract.gname", "build".into()),
+            (
+                "source_archive_contract.mtime",
+                "working_tree_timestamp".into(),
+            ),
+            ("source_archive_contract.pax_headers", "permitted".into()),
+            (
+                "source_archive_contract.directory_entries",
+                "included".into(),
+            ),
+            ("source_archive_contract.symlinks", "permitted".into()),
+            ("source_archive_contract.hardlinks", "permitted".into()),
+            ("source_archive_contract.submodules", "permitted".into()),
+        ]);
+    }
+
+    #[test]
+    fn v4_lock_refuses_changes_to_nix_artifact_and_service_bindings() {
+        assert_invalid_lock_fields(&[
+            (
+                "nix.supported_systems",
+                toml::Value::Array(vec!["aarch64-darwin".into()]),
+            ),
+            ("nix.public_input_lock.path", "alternate.lock".into()),
+            ("nix.public_input_lock.sha256", "incomplete-digest".into()),
+            ("nix.public_input_lock.binding", "symbolic_reference".into()),
+            (
+                "nix.public_input_lock.mutable_reference",
+                "permitted".into(),
+            ),
+            ("nix.public_input_lock.lib_input", "other".into()),
+            (
+                "nix.parent_result.embedded_in_public_input_lock",
+                true.into(),
+            ),
+            ("nix.parent_result.embedded_in_source_lock", true.into()),
+            ("nix.parent_result.storage", "public_input_lock".into()),
+            ("artifact_contract.sha256", "incomplete-digest".into()),
+            ("artifact_contract.binding", "separate_revision".into()),
+            ("sqlite.high_level_authority", "shared".into()),
+            (
+                "sqlite.second_pool_connection_query_transaction_migration_authority",
+                "permitted".into(),
+            ),
+            ("sqlite.incremental_backup_adapter", "external".into()),
+            ("contract_versions.config", 0.into()),
+            ("contract_versions.state", 0.into()),
+            ("contract_versions.admin", 0.into()),
+            ("contract_versions.status", 0.into()),
+            ("contract_versions.provider", 0.into()),
+        ]);
+    }
+
     #[test]
     fn current_constructor_and_json_schema_agree_for_both_services() {
         let original = ServiceSourceLockV4::from_canonical_bytes(MYC_LOCK).expect("input");
@@ -677,6 +782,32 @@ provider = 5
         for compiler in ["stable", "nightly", "1.99.1", "1.100.0"] {
             assert!(
                 validate_toolchain_bytes(toolchain.replace("1.99.0", compiler).as_bytes()).is_err()
+            );
+        }
+        for (input, from, to) in [
+            (0, "0.1.0-alpha", "0.1.0"),
+            (
+                2,
+                "radroots.workspace.catalog.v2",
+                "radroots.workspace.catalog.v1",
+            ),
+            (
+                2,
+                "radroots.crates.release.v2",
+                "radroots.crates.release.v1",
+            ),
+            (2, "0.1.0-alpha", "0.1.0"),
+            (2, "2024", "2021"),
+        ] {
+            let originals = [manifest, toolchain, catalog];
+            let drifted = originals[input].replace(from, to);
+            assert_ne!(drifted, originals[input]);
+            let mut inputs = originals.map(str::as_bytes);
+            inputs[input] = drifted.as_bytes();
+            assert_eq!(
+                validate_lib_compiler_inputs(inputs[0], inputs[1], inputs[2]),
+                Err(ServiceSourceLockV4Error::Invalid),
+                "{from}"
             );
         }
         assert!(
