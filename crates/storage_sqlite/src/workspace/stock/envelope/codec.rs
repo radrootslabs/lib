@@ -3,8 +3,10 @@ use super::*;
 use nostr::JsonUtil;
 use std::num::NonZeroU64;
 const MAGIC: &[u8; 8] = b"RDSTE01\0";
-const PREFIX: usize = 213;
-const MAX_RAW: usize = 65536;
+const REFERENCES_END: usize = 200;
+pub(super) const WIRE_PREFIX: usize = 13;
+const PREFIX: usize = REFERENCES_END + WIRE_PREFIX;
+pub(super) const MAX_RAW: usize = 65536;
 
 pub(super) struct Original {
     pub installation: inventory::installation::Retained,
@@ -93,11 +95,18 @@ impl Original {
         Ok(())
     }
 }
-fn reference(out: &mut Vec<u8>, header: &ledger::Header) {
+pub(super) fn reference(out: &mut Vec<u8>, header: &ledger::Header) {
     out.extend_from_slice(header.operation.as_bytes());
     out.extend_from_slice(header.transaction.as_bytes());
     out.extend_from_slice(header.head.as_bytes());
 }
+pub(super) fn append_wire(out: &mut Vec<u8>, observed: Option<NonZeroU64>, raw: &str) {
+    out.push(u8::from(observed.is_some()));
+    out.extend_from_slice(&observed.map(NonZeroU64::get).unwrap_or(0).to_be_bytes());
+    out.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+    out.extend_from_slice(raw.as_bytes());
+}
+
 pub(super) fn encode(
     original: &Original,
     request: &StockEnvelopeRequest,
@@ -107,16 +116,11 @@ pub(super) fn encode(
     bytes.extend_from_slice(MAGIC);
     reference(&mut bytes, &original.installation.frame.header);
     reference(&mut bytes, &original.evidence.frame.header);
-    bytes.push(u8::from(request.observed_at_unix_ms().is_some()));
-    bytes.extend_from_slice(
-        &request
-            .observed_at_unix_ms()
-            .map(NonZeroU64::get)
-            .unwrap_or(0)
-            .to_be_bytes(),
+    append_wire(
+        &mut bytes,
+        request.observed_at_unix_ms(),
+        candidate.raw_json(),
     );
-    bytes.extend_from_slice(&(candidate.raw_json().len() as u32).to_be_bytes());
-    bytes.extend_from_slice(candidate.raw_json().as_bytes());
     bytes
 }
 pub(super) fn head(header: &ledger::Header, body: &[u8]) -> CheckpointDigest {
@@ -290,26 +294,29 @@ fn require_original_scope(
     Ok(())
 }
 
-fn retained_wire(body: &[u8]) -> Result<(Option<NonZeroU64>, &str), OperationError> {
+pub(super) fn retained_wire(bytes: &[u8]) -> Result<(Option<NonZeroU64>, &str), OperationError> {
+    let (fields, raw) = bytes
+        .split_first_chunk::<WIRE_PREFIX>()
+        .ok_or(OperationError::RecoveryRequired)?;
     let at = u64::from_be_bytes(
-        body[201..209]
+        fields[1..9]
             .try_into()
             .map_err(|_| OperationError::RecoveryRequired)?,
     );
-    let observed = match (body[200], at) {
+    let observed = match (fields[0], at) {
         (0, 0) => None,
         (1, n) if n > 0 => NonZeroU64::new(n),
         _ => return Err(OperationError::RecoveryRequired),
     };
     let length = u32::from_be_bytes(
-        body[209..213]
+        fields[9..]
             .try_into()
             .map_err(|_| OperationError::RecoveryRequired)?,
     ) as usize;
-    if length != body.len() - PREFIX {
+    if length != raw.len() {
         return Err(OperationError::RecoveryRequired);
     }
-    let raw = std::str::from_utf8(&body[PREFIX..]).map_err(|_| OperationError::RecoveryRequired)?;
+    let raw = std::str::from_utf8(raw).map_err(|_| OperationError::RecoveryRequired)?;
     Ok((observed, raw))
 }
 
@@ -325,7 +332,7 @@ async fn decode_entry(
     require_frame(h.family, body)?;
     let original = Box::pin(load_original_sources(connection, input, crypto, body)).await?;
     require_original_scope(h, body, &original)?;
-    let (observed, raw) = retained_wire(body)?;
+    let (observed, raw) = retained_wire(&body[REFERENCES_END..])?;
     let event = nostr::Event::from_json(raw).map_err(|_| OperationError::RecoveryRequired)?;
     let evidence = original.evidence.value.receipt();
     let operation = h

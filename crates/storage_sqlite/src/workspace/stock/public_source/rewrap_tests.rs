@@ -296,12 +296,20 @@ async fn rewrapping_preserves_original_bytes_and_independent_transactions_across
     let new = additional(&r, &original, first).await;
     assert_ne!(new.event_id(), first.event_id());
     let before = inventory_minimum(&r).await;
+    let observed = NonZeroU64::new(150_002);
+    let request = StockRewrapRequest::new(
+        envelope_request(&r, &original, new.recipient(), observed).await,
+        new.id,
+    )
+    .with_envelope(new.event_id());
     let saved = committed_envelope(
         r.store
-            .capture_stock_rewrap(capture_request(&r, &original, &new).await, proof(&r), &new)
+            .capture_stock_rewrap(request, proof(&r), &new)
             .await
             .unwrap(),
     );
+    assert_eq!(first.observed_at_unix_ms(), None);
+    assert_eq!(saved.observed_at_unix_ms(), observed);
     assert_eq!(saved.evidence(), first.evidence());
     assert_eq!(
         saved.installation_transaction_id(),

@@ -35,7 +35,8 @@ pub(in crate::workspace::stock) async fn verify_original_envelope_fixture(
         .await
         .unwrap();
     require_original_scope(h, body, &original).unwrap();
-    let (observed, raw) = retained_wire(body).unwrap();
+    let originals = &body[REFERENCES_END..];
+    let (observed, raw) = retained_wire(originals).unwrap();
     assert_eq!(observed, receipt.observed_at_unix_ms());
     retained.source.with_json(|signed| assert_eq!(raw, signed));
 
@@ -147,21 +148,27 @@ pub(in crate::workspace::stock) async fn verify_original_envelope_fixture(
         changed[200] = flag;
         changed[201..209].copy_from_slice(&time.to_be_bytes());
         assert_eq!(
-            retained_wire(&changed),
+            retained_wire(&changed[REFERENCES_END..]),
             Err(OperationError::RecoveryRequired)
         );
     }
     let mut changed = body.to_vec();
     changed[209..213].fill(0);
     assert_eq!(
-        retained_wire(&changed),
+        retained_wire(&changed[REFERENCES_END..]),
         Err(OperationError::RecoveryRequired)
     );
     let mut changed = body.to_vec();
     changed[PREFIX] = 0xff;
     assert_eq!(
-        retained_wire(&changed),
+        retained_wire(&changed[REFERENCES_END..]),
         Err(OperationError::RecoveryRequired)
     );
-    assert_eq!(retained_wire(body).unwrap(), (observed, raw));
+    assert_eq!(
+        retained_wire(&originals[..WIRE_PREFIX - 1]),
+        Err(OperationError::RecoveryRequired)
+    );
+    let mut encoded = Vec::new();
+    append_wire(&mut encoded, observed, raw);
+    assert_eq!(encoded, originals);
 }

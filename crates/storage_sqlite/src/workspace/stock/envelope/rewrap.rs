@@ -2,7 +2,6 @@
 use super::*;
 use nostr::JsonUtil;
 use radroots_storage::inventory::{StockRewrapPage, StockRewrapRequest, StockRewrapState};
-use std::num::NonZeroU64;
 #[path = "rewrap_capture.rs"]
 mod capture;
 #[path = "rewrap_selection.rs"]
@@ -10,7 +9,8 @@ pub(super) mod selection;
 pub(super) use capture::capture;
 use selection::SelectionWitness;
 const MAGIC: &[u8; 8] = b"RDSTRW1\0";
-const PREFIX: usize = 117;
+const REFERENCES_END: usize = 104;
+const PREFIX: usize = REFERENCES_END + codec::WIRE_PREFIX;
 const COUNT_MAX: i64 = 192;
 
 fn head(header: &ledger::Header, body: &[u8]) -> CheckpointDigest {
@@ -27,19 +27,8 @@ fn encode(
 ) -> Zeroizing<Vec<u8>> {
     let mut body = Zeroizing::new(Vec::with_capacity(PREFIX + raw.len()));
     body.extend_from_slice(MAGIC);
-    body.extend_from_slice(original.frame.header.operation.as_bytes());
-    body.extend_from_slice(original.frame.header.transaction.as_bytes());
-    body.extend_from_slice(original.frame.header.head.as_bytes());
-    body.push(u8::from(request.observed_at_unix_ms().is_some()));
-    body.extend_from_slice(
-        &request
-            .observed_at_unix_ms()
-            .map(NonZeroU64::get)
-            .unwrap_or(0)
-            .to_be_bytes(),
-    );
-    body.extend_from_slice(&(raw.len() as u32).to_be_bytes());
-    body.extend_from_slice(raw.as_bytes());
+    codec::reference(&mut body, &original.frame.header);
+    codec::append_wire(&mut body, request.observed_at_unix_ms(), raw);
     body
 }
 pub(super) async fn lookup(
@@ -98,54 +87,31 @@ pub(super) async fn decode_entry(
     let body = frame.body.as_slice();
     if !schema::has_rewrap_tables(catalog)
         || frame.header.family != ledger::Family::RewrappedEnvelope
-        || !(PREFIX..=PREFIX + 65536).contains(&body.len())
+        || !(PREFIX..=PREFIX + codec::MAX_RAW).contains(&body.len())
         || &body[..8] != MAGIC
     {
         return Err(OperationError::RecoveryRequired);
     }
-    let array = |start, end| -> Result<[u8; 32], OperationError> {
-        body[start..end]
-            .try_into()
-            .map_err(|_| OperationError::RecoveryRequired)
-    };
     // F14 references a strict F13, whose strict F10 link cannot recurse.
     let admission = Box::pin(rewrap_admission::read_entry(
         connection,
         input,
         crypto,
         binding,
-        OperationId::from_bytes(array(8, 40)?),
+        OperationId::from_bytes(reference_word(body, 8)?),
     ))
     .await?;
     let h = &frame.header;
     let original_header = &admission.frame.header;
-    if original_header.transaction != TransactionId::from_bytes(array(40, 72)?)
-        || original_header.head != CheckpointDigest::from_bytes(array(72, 104)?)
+    if original_header.transaction != TransactionId::from_bytes(reference_word(body, 40)?)
+        || original_header.head != CheckpointDigest::from_bytes(reference_word(body, 72)?)
         || h.actor != original_header.actor
         || !h.continues_order(original_header)
         || head(h, body) != h.head
     {
         return Err(OperationError::RecoveryRequired);
     }
-    let at = u64::from_be_bytes(
-        body[105..113]
-            .try_into()
-            .map_err(|_| OperationError::RecoveryRequired)?,
-    );
-    let observed = match (body[104], at) {
-        (0, 0) => None,
-        (1, value) if value > 0 => NonZeroU64::new(value),
-        _ => return Err(OperationError::RecoveryRequired),
-    };
-    let length = u32::from_be_bytes(
-        body[113..117]
-            .try_into()
-            .map_err(|_| OperationError::RecoveryRequired)?,
-    ) as usize;
-    if length != body.len() - PREFIX {
-        return Err(OperationError::RecoveryRequired);
-    }
-    let raw = std::str::from_utf8(&body[PREFIX..]).map_err(|_| OperationError::RecoveryRequired)?;
+    let (observed, raw) = codec::retained_wire(&body[REFERENCES_END..])?;
     let event = nostr::Event::from_json(raw).map_err(|_| OperationError::RecoveryRequired)?;
     let event = EnvelopeEventId::from_bytes(event.id.to_bytes());
     let first = admission.report.original();
