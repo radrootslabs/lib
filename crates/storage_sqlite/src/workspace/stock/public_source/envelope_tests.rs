@@ -86,6 +86,26 @@ async fn capture(
         )
         .await
 }
+#[cfg(test)]
+#[tokio::test]
+async fn original_envelope_requires_exact_framing_source_references_and_observation() {
+    let (r, original, _, outer) = setup(17).await;
+    let observed = NonZeroU64::new(150_000);
+    let receipt = committed_envelope(capture(&r, &original, &outer, observed).await.unwrap());
+    assert_eq!(receipt.observed_at_unix_ms(), observed);
+    let mut connection = database(&r).await;
+    crate::workspace::stock::envelope::verify_original_envelope_fixture(
+        &mut connection,
+        r.enrollment.input(),
+        &r.fixture.crypto(),
+        &r.binding,
+        receipt,
+    )
+    .await;
+    connection.close().await.unwrap();
+    r.store.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn original_peer_and_self_outers_retain_exact_bytes_once_and_reopen_without_new_stock_effects()
  {

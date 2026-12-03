@@ -38,6 +38,14 @@ pub(in crate::workspace::stock) async fn admission_history(
 }
 pub(in crate::workspace) use rewrap::{attempt as rewrap_attempt, page};
 pub(in crate::workspace) use rewrap_admission::reconcile as reconcile_rewrap_admission;
+
+fn reference_word(body: &[u8], offset: usize) -> Result<[u8; 32], OperationError> {
+    body.get(offset..)
+        .and_then(|bytes| bytes.first_chunk::<32>())
+        .copied()
+        .ok_or(OperationError::RecoveryRequired)
+}
+
 pub(in crate::workspace) enum CaptureRequest {
     Original(Box<StockEnvelopeRequest>),
     Rewrap(Box<radroots_storage::inventory::StockRewrapRequest>),
@@ -428,5 +436,7 @@ pub(in crate::workspace) async fn read(
     Ok(retained.map(|value| value.source))
 }
 
+#[cfg(test)]
+pub(in crate::workspace::stock) use codec::verify_original_envelope_fixture;
 #[cfg(test)]
 pub(in crate::workspace::stock) use rewrap_admission::verify_admission_scope_fixture;

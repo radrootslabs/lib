@@ -49,12 +49,6 @@ fn require_frame(catalog: i64, family: ledger::Family, body: &[u8]) -> Result<()
     Ok(())
 }
 
-fn word(body: &[u8], start: usize) -> Result<[u8; 32], OperationError> {
-    body[start..start + 32]
-        .try_into()
-        .map_err(|_| OperationError::RecoveryRequired)
-}
-
 fn validate_scope(
     h: &ledger::Header,
     body: &[u8],
@@ -63,10 +57,10 @@ fn validate_scope(
     at: UnixSeconds,
     expires: UnixSeconds,
 ) -> Result<(), OperationError> {
-    if first.transaction != TransactionId::from_bytes(word(body, 72)?)
-        || first.head != CheckpointDigest::from_bytes(word(body, 104)?)
-        || consent.frame.header.transaction != TransactionId::from_bytes(word(body, 168)?)
-        || consent.frame.header.head != CheckpointDigest::from_bytes(word(body, 200)?)
+    if first.transaction != TransactionId::from_bytes(reference_word(body, 72)?)
+        || first.head != CheckpointDigest::from_bytes(reference_word(body, 104)?)
+        || consent.frame.header.transaction != TransactionId::from_bytes(reference_word(body, 168)?)
+        || consent.frame.header.head != CheckpointDigest::from_bytes(reference_word(body, 200)?)
         || h.actor.participant() != first.actor.participant()
         || h.actor.grant_id() != Some(consent.subject)
         || h.digest != first.digest
@@ -139,13 +133,13 @@ pub(super) async fn read_entry(
     let (authority, _, _, _) = super::super::read(connection, input, crypto).await?;
     let body = frame.body.as_slice();
     require_frame(catalog, frame.header.family, body)?;
-    let id = OperationId::from_bytes(word(body, 8)?);
+    let id = OperationId::from_bytes(reference_word(body, 8)?);
     let original = Box::pin(codec::read_original_entry(
         connection,
         input,
         crypto,
         binding,
-        OperationId::from_bytes(word(body, 40)?),
+        OperationId::from_bytes(reference_word(body, 40)?),
     ))
     .await?;
     let consent = Box::pin(super::super::consent::read(
@@ -153,7 +147,7 @@ pub(super) async fn read_entry(
         input,
         crypto,
         authority.input.grant_id(),
-        OperationId::from_bytes(word(body, 136)?),
+        OperationId::from_bytes(reference_word(body, 136)?),
     ))
     .await?
     .ok_or(OperationError::RecoveryRequired)?;

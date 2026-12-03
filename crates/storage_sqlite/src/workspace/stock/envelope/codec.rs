@@ -246,30 +246,27 @@ pub(super) async fn read_original_entry(
         .ok_or(OperationError::RecoveryRequired)?;
     Box::pin(decode_entry(connection, input, crypto, binding, frame)).await
 }
-async fn decode_entry(
-    connection: &mut SqliteConnection,
-    input: &AttachmentInput,
-    crypto: &WorkspaceCrypto,
-    binding: &WorkspaceBinding,
-    frame: ledger::Retained,
-) -> Result<Retained, OperationError> {
-    let body = frame.body.as_slice();
-    if frame.header.family != ledger::Family::Envelope
+fn require_frame(family: ledger::Family, body: &[u8]) -> Result<(), OperationError> {
+    if family != ledger::Family::Envelope
         || !(PREFIX..=PREFIX + MAX_RAW).contains(&body.len())
         || &body[..8] != MAGIC
     {
         return Err(OperationError::RecoveryRequired);
     }
-    let array = |start, end| {
-        body[start..end]
-            .try_into()
-            .map_err(|_| OperationError::RecoveryRequired)
-    };
+    Ok(())
+}
+
+async fn load_original_sources(
+    connection: &mut SqliteConnection,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+    body: &[u8],
+) -> Result<Original, OperationError> {
     let installation = Box::pin(inventory::installation::read_entry(
         connection,
         input,
         crypto,
-        OperationId::from_bytes(array(8, 40)?),
+        OperationId::from_bytes(reference_word(body, 8)?),
     ))
     .await?
     .ok_or(OperationError::RecoveryRequired)?;
@@ -277,7 +274,7 @@ async fn decode_entry(
         connection,
         input,
         crypto,
-        OperationId::from_bytes(array(104, 136)?),
+        OperationId::from_bytes(reference_word(body, 104)?),
     ))
     .await?
     .ok_or(OperationError::RecoveryRequired)?;
@@ -286,11 +283,22 @@ async fn decode_entry(
         evidence,
     };
     original.validate()?;
-    let h = &frame.header;
-    if original.installation.frame.header.transaction != TransactionId::from_bytes(array(40, 72)?)
-        || original.installation.frame.header.head != CheckpointDigest::from_bytes(array(72, 104)?)
-        || original.evidence.frame.header.transaction != TransactionId::from_bytes(array(136, 168)?)
-        || original.evidence.frame.header.head != CheckpointDigest::from_bytes(array(168, 200)?)
+    Ok(original)
+}
+
+fn require_original_scope(
+    h: &ledger::Header,
+    body: &[u8],
+    original: &Original,
+) -> Result<(), OperationError> {
+    if original.installation.frame.header.transaction
+        != TransactionId::from_bytes(reference_word(body, 40)?)
+        || original.installation.frame.header.head
+            != CheckpointDigest::from_bytes(reference_word(body, 72)?)
+        || original.evidence.frame.header.transaction
+            != TransactionId::from_bytes(reference_word(body, 136)?)
+        || original.evidence.frame.header.head
+            != CheckpointDigest::from_bytes(reference_word(body, 168)?)
         || h.actor != original.evidence.frame.header.actor
         || h.digest != original.evidence.frame.header.digest
         || h.related_operation != original.evidence.frame.header.related_operation
@@ -301,6 +309,10 @@ async fn decode_entry(
     {
         return Err(OperationError::RecoveryRequired);
     }
+    Ok(())
+}
+
+fn retained_wire(body: &[u8]) -> Result<(Option<NonZeroU64>, &str), OperationError> {
     let at = u64::from_be_bytes(
         body[201..209]
             .try_into()
@@ -320,6 +332,22 @@ async fn decode_entry(
         return Err(OperationError::RecoveryRequired);
     }
     let raw = std::str::from_utf8(&body[PREFIX..]).map_err(|_| OperationError::RecoveryRequired)?;
+    Ok((observed, raw))
+}
+
+async fn decode_entry(
+    connection: &mut SqliteConnection,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+    binding: &WorkspaceBinding,
+    frame: ledger::Retained,
+) -> Result<Retained, OperationError> {
+    let body = frame.body.as_slice();
+    let h = &frame.header;
+    require_frame(h.family, body)?;
+    let original = Box::pin(load_original_sources(connection, input, crypto, body)).await?;
+    require_original_scope(h, body, &original)?;
+    let (observed, raw) = retained_wire(body)?;
     let event = nostr::Event::from_json(raw).map_err(|_| OperationError::RecoveryRequired)?;
     let evidence = original.evidence.value.receipt();
     let operation = h
@@ -367,3 +395,9 @@ async fn decode_entry(
     retained.confirm(connection).await?;
     Ok(retained)
 }
+
+#[cfg(test)]
+#[path = "tests/original_envelope.rs"]
+mod tests;
+#[cfg(test)]
+pub(in crate::workspace::stock) use tests::verify_original_envelope_fixture;

@@ -33,7 +33,7 @@ pub(in crate::workspace::stock) async fn verify_admission_scope_fixture(
         input,
         crypto,
         input.grant_id(),
-        OperationId::from_bytes(word(body, 136).unwrap()),
+        OperationId::from_bytes(reference_word(body, 136).unwrap()),
     )
     .await
     .unwrap()
