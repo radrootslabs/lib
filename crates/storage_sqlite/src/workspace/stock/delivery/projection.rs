@@ -59,17 +59,23 @@ impl Projection {
         actor: PublicKey,
         entry: OperationId,
     ) -> Result<(), OperationError> {
-        match self {
+        let inserted = match self {
             Self::Attempt {
                 operation,
                 recipient,
                 request,
             } => {
-                sqlx::query("INSERT INTO stock_delivery_attempts(actor,operation_id,recipient,request_key,entry_id) VALUES(?,?,?,?,?)")
-                    .bind(actor.as_bytes().as_slice()).bind(operation.as_bytes().as_slice())
-                    .bind(recipient.as_bytes().as_slice()).bind(request.as_slice())
-                    .bind(entry.as_bytes().as_slice()).execute(connection).await
-                    .map_err(|_|OperationError::StorageFailure)?;
+                sqlx::query(
+                    "INSERT INTO stock_delivery_attempts(actor,operation_id,recipient,request_key,entry_id)
+                     VALUES(?,?,?,?,?)",
+                )
+                .bind(actor.as_bytes().as_slice())
+                .bind(operation.as_bytes().as_slice())
+                .bind(recipient.as_bytes().as_slice())
+                .bind(request.as_slice())
+                .bind(entry.as_bytes().as_slice())
+                .execute(connection)
+                .await
             }
             Self::Observation {
                 operation,
@@ -78,14 +84,23 @@ impl Projection {
                 target,
                 kind,
             } => {
-                sqlx::query("INSERT INTO stock_delivery_observations(actor,operation_id,recipient,request_key,target_key,kind,entry_id) VALUES(?,?,?,?,?,?,?)")
-                    .bind(actor.as_bytes().as_slice()).bind(operation.as_bytes().as_slice())
-                    .bind(recipient.as_bytes().as_slice()).bind(request.as_slice()).bind(target.as_slice())
-                    .bind(i64::from(kind)).bind(entry.as_bytes().as_slice()).execute(connection).await
-                    .map_err(|_|OperationError::StorageFailure)?;
+                sqlx::query(
+                    "INSERT INTO stock_delivery_observations(
+                        actor,operation_id,recipient,request_key,target_key,kind,entry_id
+                     ) VALUES(?,?,?,?,?,?,?)",
+                )
+                .bind(actor.as_bytes().as_slice())
+                .bind(operation.as_bytes().as_slice())
+                .bind(recipient.as_bytes().as_slice())
+                .bind(request.as_slice())
+                .bind(target.as_slice())
+                .bind(i64::from(kind))
+                .bind(entry.as_bytes().as_slice())
+                .execute(connection)
+                .await
             }
-        }
-        Ok(())
+        };
+        ledger::require_single_insert(inserted)
     }
     pub(super) async fn confirm(
         self,

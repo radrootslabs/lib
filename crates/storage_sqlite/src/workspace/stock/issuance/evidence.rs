@@ -364,7 +364,15 @@ pub(in crate::workspace) async fn capture(
         if let Some(existing)=&existing {existing.confirm(&mut tx).await?;}
         if let Some(frame)=&frame {
             frame.insert_record(&mut tx).await?;
-            sqlx::query("INSERT INTO stock_signing_evidence(actor,operation_id,recipient,evidence_digest,entry_id) VALUES(?,?,?,?,?)").bind(input.participant().as_bytes().as_slice()).bind(receipt.attempt().operation_id().as_bytes().as_slice()).bind(receipt.recipient().as_bytes().as_slice()).bind(digest.as_slice()).bind(frame.header.operation.as_bytes().as_slice()).execute(&mut *tx).await.map_err(|_|OperationError::StorageFailure)?;
+            let inserted = sqlx::query("INSERT INTO stock_signing_evidence(actor,operation_id,recipient,evidence_digest,entry_id) VALUES(?,?,?,?,?)")
+                .bind(input.participant().as_bytes().as_slice())
+                .bind(receipt.attempt().operation_id().as_bytes().as_slice())
+                .bind(receipt.recipient().as_bytes().as_slice())
+                .bind(digest.as_slice())
+                .bind(frame.header.operation.as_bytes().as_slice())
+                .execute(&mut *tx)
+                .await;
+            ledger::require_single_insert(inserted)?;
             let result=sqlx::query("UPDATE stock_authority SET protected=? WHERE singleton=1 AND protected=?").bind(updated_root.as_ref().ok_or(OperationError::RecoveryRequired)?).bind(&root).execute(&mut *tx).await.map_err(|_|OperationError::StorageFailure)?;
             if result.rows_affected()!=1 {return Err(OperationError::RecoveryRequired);}
         }

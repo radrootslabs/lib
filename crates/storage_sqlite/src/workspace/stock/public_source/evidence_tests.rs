@@ -343,6 +343,7 @@ async fn capture_refuses_wrong_recipient_bad_signature_and_wrong_original_creden
 #[tokio::test]
 async fn every_capture_write_failure_preserves_caller_bytes_and_original_holds() {
     let errors = [
+        "CREATE TRIGGER fault BEFORE INSERT ON stock_signing_evidence BEGIN SELECT RAISE(IGNORE); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operations WHEN NEW.family=5 BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_signing_evidence BEGIN SELECT RAISE(ABORT,'fixture'); END",

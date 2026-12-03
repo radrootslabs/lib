@@ -410,7 +410,14 @@ pub(in crate::workspace) async fn claim(
         if let Some(current_order) = &current_order {current_order.confirm(&mut tx).await?;}
         if current.observed_at()<at {return Err(WorkspaceError::Unavailable.into());}
         framed.insert_record(&mut tx).await?;
-        sqlx::query("INSERT INTO stock_signing_claims(actor,operation_id,recipient,entry_id) VALUES(?,?,?,?)").bind(turn.selected.participant().as_bytes().as_slice()).bind(request.operation.as_bytes().as_slice()).bind(request.recipient.as_bytes().as_slice()).bind(entry.as_bytes().as_slice()).execute(&mut *tx).await.map_err(|_|OperationError::StorageFailure)?;
+        let inserted = sqlx::query("INSERT INTO stock_signing_claims(actor,operation_id,recipient,entry_id) VALUES(?,?,?,?)")
+            .bind(turn.selected.participant().as_bytes().as_slice())
+            .bind(request.operation.as_bytes().as_slice())
+            .bind(request.recipient.as_bytes().as_slice())
+            .bind(entry.as_bytes().as_slice())
+            .execute(&mut *tx)
+            .await;
+        ledger::require_single_insert(inserted)?;
         let updated=sqlx::query("UPDATE stock_authority SET protected=? WHERE singleton=1 AND protected=?").bind(root).bind(&auth.access.root).execute(&mut *tx).await.map_err(|_|OperationError::StorageFailure)?;
         if updated.rows_affected()!=1 {return Err(OperationError::RecoveryRequired);} turn.namespace.validate()?;Ok(())
     }.await;

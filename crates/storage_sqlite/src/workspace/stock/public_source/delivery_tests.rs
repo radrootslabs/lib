@@ -359,6 +359,14 @@ async fn wrong_route_event_request_and_target_cannot_create_delivery_or_outcome_
 async fn failed_attempt_and_observation_writes_roll_back_before_same_request_can_be_confirmed() {
     for (attempt_fault, observation_fault) in [
         (
+            "CREATE TRIGGER fault BEFORE INSERT ON stock_delivery_attempts BEGIN SELECT RAISE(ABORT,'fixture'); END",
+            "CREATE TRIGGER fault BEFORE INSERT ON stock_delivery_observations BEGIN SELECT RAISE(IGNORE); END",
+        ),
+        (
+            "CREATE TRIGGER fault BEFORE INSERT ON stock_delivery_attempts BEGIN SELECT RAISE(IGNORE); END",
+            "CREATE TRIGGER fault BEFORE INSERT ON stock_delivery_observations BEGIN SELECT RAISE(ABORT,'fixture'); END",
+        ),
+        (
             "CREATE TRIGGER fault BEFORE INSERT ON stock_operations BEGIN SELECT RAISE(ABORT,'fixture'); END",
             "CREATE TRIGGER fault BEFORE INSERT ON stock_operations BEGIN SELECT RAISE(ABORT,'fixture'); END",
         ),
@@ -389,6 +397,13 @@ async fn failed_attempt_and_observation_writes_roll_back_before_same_request_can
             "storage_failure"
         );
         assert_eq!(inventory_minimum(&r).await, before);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM stock_delivery_attempts")
+                .fetch_one(&mut db)
+                .await
+                .unwrap(),
+            0
+        );
         sqlx::raw_sql("DROP TRIGGER fault")
             .execute(&mut db)
             .await
@@ -409,6 +424,13 @@ async fn failed_attempt_and_observation_writes_roll_back_before_same_request_can
             "storage_failure"
         );
         assert_eq!(inventory_minimum(&r).await, before);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM stock_delivery_observations")
+                .fetch_one(&mut db)
+                .await
+                .unwrap(),
+            0
+        );
         sqlx::raw_sql("DROP TRIGGER fault")
             .execute(&mut db)
             .await

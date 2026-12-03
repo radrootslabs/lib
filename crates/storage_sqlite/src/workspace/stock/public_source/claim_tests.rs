@@ -294,6 +294,7 @@ async fn claim_requires_original_t1_and_refuses_wrong_identity_digest_recipient_
 #[tokio::test]
 async fn each_actual_claim_write_failure_rolls_back_without_dispatch_permission() {
     let errors = [
+        "CREATE TRIGGER fault BEFORE INSERT ON stock_signing_claims BEGIN SELECT RAISE(IGNORE); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operations WHEN NEW.family=4 BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_signing_claims BEGIN SELECT RAISE(ABORT,'fixture'); END",
