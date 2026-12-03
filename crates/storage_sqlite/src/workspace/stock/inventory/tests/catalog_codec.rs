@@ -13,6 +13,54 @@ impl WorkspaceClock for Clock {
     }
 }
 
+#[test]
+fn retained_inventory_losses_require_distinct_positive_conserved_allocations() {
+    use super::super::deficit::{Loss, MAX_LOSSES, quantity};
+
+    let tick = StockTicks::new(1).unwrap();
+    let loss = |line, backed| {
+        let before = ObligationBacking::new(backed, backed, StockTicks::ZERO).unwrap();
+        Loss {
+            acceptance: OperationId::from_bytes([38; 32]),
+            installation: OperationId::from_bytes([39; 32]),
+            line: AgreementLineId::from_bytes([line; 32]),
+            before,
+            after: before.lose_backing(backed).unwrap(),
+        }
+    };
+    let admitted: Vec<_> = (0..MAX_LOSSES)
+        .map(|line| loss(u8::try_from(line).unwrap(), tick))
+        .collect();
+    assert_eq!(quantity(&[]).unwrap(), StockTicks::ZERO);
+    assert_eq!(quantity(&admitted).unwrap().get(), MAX_LOSSES as u64);
+    let mut oversized = admitted;
+    oversized.push(loss(255, tick));
+    assert!(matches!(
+        quantity(&oversized),
+        Err(OperationError::Workspace(WorkspaceError::Capacity))
+    ));
+    assert!(matches!(
+        quantity(&[loss(1, tick), loss(1, tick)]),
+        Err(OperationError::RecoveryRequired)
+    ));
+    assert!(matches!(
+        quantity(&[loss(1, StockTicks::MAX), loss(2, tick)]),
+        Err(OperationError::RecoveryRequired)
+    ));
+    let original = loss(1, tick);
+    let larger = loss(2, StockTicks::new(2).unwrap());
+    let reduced =
+        ObligationBacking::new(StockTicks::ZERO, StockTicks::ZERO, StockTicks::ZERO).unwrap();
+    for invalid_after in [original.before, larger.before, reduced] {
+        let mut invalid = original.clone();
+        invalid.after = invalid_after;
+        assert!(matches!(
+            quantity(&[invalid]),
+            Err(OperationError::RecoveryRequired)
+        ));
+    }
+}
+
 #[tokio::test]
 async fn inventory_operation_catalogs_preserve_their_exact_retained_shape() {
     let fixture = CryptoFixture::new();
