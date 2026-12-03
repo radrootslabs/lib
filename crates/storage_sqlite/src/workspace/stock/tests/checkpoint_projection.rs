@@ -117,7 +117,8 @@ async fn empty_stock_projections_require_matching_inventory_and_source_checkpoin
 
 #[tokio::test]
 async fn legacy_inventory_reconstructs_its_index_and_original_movement() {
-    use radroots_storage::inventory::InventoryOutcome;
+    use inventory::checkpoint::authenticate_minimum;
+    use radroots_storage::inventory::{InventoryCheckpointRef, InventoryOutcome};
 
     let catalog = 5;
     let fixture = CryptoFixture::new();
@@ -181,6 +182,48 @@ async fn legacy_inventory_reconstructs_its_index_and_original_movement() {
         .unwrap()
         .unwrap();
     assert_eq!(original.receipt, *receipt);
+    let (authority, _, _, _) = read(&mut connection, &input, &crypto).await.unwrap();
+    let ancestry = authenticate_minimum(
+        &mut connection,
+        &input,
+        &crypto,
+        &binding,
+        &authority,
+        minimum,
+    )
+    .await
+    .unwrap();
+    ancestry.confirm(&mut connection).await.unwrap();
+    let retained = receipt.checkpoint();
+    let exact = authenticate_minimum(
+        &mut connection,
+        &input,
+        &crypto,
+        &binding,
+        &authority,
+        retained,
+    )
+    .await
+    .unwrap();
+    exact.confirm(&mut connection).await.unwrap();
+    let alternate_head = InventoryCheckpointRef::from_host_metadata(
+        retained.authority(),
+        retained.revision(),
+        Some(CheckpointDigest::from_bytes([91; 32])),
+    )
+    .unwrap();
+    assert!(matches!(
+        authenticate_minimum(
+            &mut connection,
+            &input,
+            &crypto,
+            &binding,
+            &authority,
+            alternate_head
+        )
+        .await,
+        Err(OperationError::Workspace(WorkspaceError::StaleCheckpoint))
+    ));
 
     for statement in [
         "UPDATE stock_operations SET grant_id=zeroblob(32)",
@@ -207,6 +250,11 @@ async fn legacy_inventory_reconstructs_its_index_and_original_movement() {
                     .await,
                 Err(OperationError::RecoveryRequired)
             ),
+            "{statement}"
+        );
+        assert_eq!(
+            ancestry.confirm(&mut transaction).await,
+            Err(OperationError::RecoveryRequired),
             "{statement}"
         );
         transaction.rollback().await.unwrap();
@@ -270,6 +318,7 @@ async fn legacy_inventory_reconstructs_its_index_and_original_movement() {
         .unwrap();
     assert_eq!(restored.receipt, original.receipt);
     assert_eq!(restored.movement_protected, original.movement_protected);
+    ancestry.confirm(&mut connection).await.unwrap();
     connection.close().await.unwrap();
     store.close().await.unwrap();
 }

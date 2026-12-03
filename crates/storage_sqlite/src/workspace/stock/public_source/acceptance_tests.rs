@@ -257,6 +257,56 @@ async fn actual_automatic_hold_retains_one_original_and_reopens_before_fresh_wit
     r.store.close().await.unwrap();
 }
 #[tokio::test]
+async fn retained_catalog_acceptance_preserves_the_original_order_fence() {
+    for catalog in [9, 12] {
+        let mut r = Rig::with_catalog(catalog).await;
+        seed(&r, "10").await;
+        let original = command(&r, 90, false).await;
+        let competing = command(&r, 91, false).await;
+        consent(&r, &original).await;
+        consent(&r, &competing).await;
+        let receipt = prepare(&r, &original).await.unwrap();
+        assert_eq!(
+            receipt.order_id(),
+            original.context().expected().unwrap().order_id()
+        );
+        assert_pool(&r, 80, 7, 3, 2).await;
+        assert_eq!(
+            prepare(&r, &competing).await.unwrap_err(),
+            OperationError::StaleState
+        );
+        assert_eq!(
+            prepare(&r, &original).await.unwrap().attempt(),
+            receipt.attempt()
+        );
+        r.store.close().await.unwrap();
+        r.store = NativeWorkspace::open_seller_stock(
+            &r.path,
+            r.enrollment.input().clone(),
+            r.fixture.crypto(),
+            r.clock.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            prepare(&r, &original).await.unwrap().checkpoint(),
+            receipt.checkpoint()
+        );
+        assert_eq!(
+            prepare(&r, &competing).await.unwrap_err(),
+            OperationError::StaleState
+        );
+        assert_pool(&r, 80, 7, 3, 2).await;
+        let retained: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut database(&r).await)
+            .await
+            .unwrap();
+        assert_eq!(retained, catalog);
+        r.store.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn retained_acceptance_metadata_matches_the_prepared_operation() {
     use crate::workspace::stock::{inventory::acceptance::codec, ledger};
 
