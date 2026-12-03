@@ -139,6 +139,16 @@ impl Access {
         proof: &AttachmentProof,
     ) -> Result<WorkspaceBinding, OperationError> {
         namespace.validate()?;
+        self.confirm_checkpoint(connection).await?;
+        let current = self.reauthenticate(clock, proof)?;
+        namespace.validate()?;
+        Ok(current)
+    }
+
+    async fn confirm_checkpoint(
+        &self,
+        connection: &mut SqliteConnection,
+    ) -> Result<(), OperationError> {
         super::unchanged(
             connection,
             self.current.input(),
@@ -161,6 +171,25 @@ impl Access {
         if let Some(identity) = &self.identity_proof {
             identity.confirm(connection).await?;
         }
+        Ok(())
+    }
+
+    async fn confirm_inventory_checkpoint(
+        &self,
+        connection: &mut SqliteConnection,
+    ) -> Result<(), OperationError> {
+        self.confirm_checkpoint(connection).await?;
+        if let Some(projection) = &self.projection_proof {
+            projection.confirm(connection).await?;
+        }
+        Ok(())
+    }
+
+    fn reauthenticate(
+        &self,
+        clock: &dyn WorkspaceClock,
+        proof: &AttachmentProof,
+    ) -> Result<WorkspaceBinding, OperationError> {
         let current = self
             .record
             .authenticate(self.current.input(), proof, clock.now()?)?;
@@ -168,7 +197,6 @@ impl Access {
         if current.observed_at() < self.current.observed_at() {
             return Err(WorkspaceError::Unavailable.into());
         }
-        namespace.validate()?;
         Ok(current)
     }
 }
@@ -557,7 +585,8 @@ impl Turn<'_> {
                 )
                 .await?
         };
-        access.authority.inventory = Some(InventoryCheckpoint {
+        let mut next = access.authority.clone();
+        next.inventory = Some(InventoryCheckpoint {
             orders: checkpoint.orders,
             mappings: checkpoint
                 .mappings
@@ -596,7 +625,7 @@ impl Turn<'_> {
         });
         let root = self
             .crypto
-            .seal_stock_root(self.selected, catalog, &access.authority.encode()?)
+            .seal_stock_root(self.selected, catalog, &next.encode()?)
             .await?;
         self.namespace.validate()?;
         let mut tx = self
@@ -605,15 +634,8 @@ impl Turn<'_> {
             .await
             .map_err(|_| OperationError::StorageFailure)?;
         let changed:Result<(),OperationError>=async {
-            super::unchanged(&mut tx,access.current.input(),access.authority.version(),&access.root,&access.grant).await?;
-            if let Some(state)=access.authority.authorization { grants::check_state(&mut tx,state).await?; }
-            check_head(&mut tx,checkpoint).await?;
-            access.minimum_proof.confirm(&mut tx).await?;
-            if let Some(identity)=&access.identity_proof {identity.confirm(&mut tx).await?;}
-            if let Some(proof)=&access.projection_proof {proof.confirm(&mut tx).await?;}
-            let current=access.record.authenticate(request.binding().input(),&proof,self.clock.now()?)?;
-            same_binding(request.binding(),&current)?;
-            if current.observed_at()<access.current.observed_at() {return Err(WorkspaceError::Unavailable.into());}
+            access.confirm_inventory_checkpoint(&mut tx).await?;
+            let current = access.reauthenticate(self.clock, &proof)?;
             if current.observed_at()>=context.not_after() {return Err(OperationError::DeadlineExceeded);}
             self.namespace.validate()?;
             let absent:i64=sqlx::query_scalar("SELECT count(*) FROM stock_operations WHERE actor=? AND operation_id=?").bind(request.binding().actor().participant().as_bytes().as_slice()).bind(operation.as_bytes().as_slice()).fetch_one(&mut *tx).await.map_err(|_|OperationError::StorageFailure)?;
@@ -681,16 +703,9 @@ impl Turn<'_> {
             .map_err(|_| OperationError::StorageFailure)?;
         let checked:Result<(),OperationError>=async {
             self.namespace.validate()?;
-            super::unchanged(&mut tx,access.current.input(),access.authority.version(),&access.root,&access.grant).await?;
-            if let Some(state)=access.authority.authorization { grants::check_state(&mut tx,state).await?; }
-            check_head(&mut tx,access.authority.inventory.ok_or(OperationError::UnsupportedOperation)?).await?;
-            access.minimum_proof.confirm(&mut tx).await?;
-            if let Some(identity)=&access.identity_proof {identity.confirm(&mut tx).await?;}
-            if let Some(proof)=&access.projection_proof {proof.confirm(&mut tx).await?;}
+            access.confirm_inventory_checkpoint(&mut tx).await?;
             if let Some(mapping)=&access.mapping_read {mapping.confirm(&mut tx).await?;}
-            let current=access.record.authenticate(access.current.input(),proof,self.clock.now()?)?;
-            same_binding(&access.current,&current)?;
-            if current.observed_at()<access.current.observed_at() {return Err(WorkspaceError::Unavailable.into());}
+            let current = access.reauthenticate(self.clock, proof)?;
             if let Some(operation)=absent_operation {let count:i64=sqlx::query_scalar("SELECT count(*) FROM stock_operations WHERE actor=? AND operation_id=?").bind(current.actor().participant().as_bytes().as_slice()).bind(operation.as_bytes().as_slice()).fetch_one(&mut *tx).await.map_err(|_|OperationError::StorageFailure)?;if count!=0 {return Err(OperationError::RecoveryRequired);}}
             if let Some(id)=absent_pool {let count:i64=sqlx::query_scalar("SELECT count(*) FROM stock_pools WHERE pool_id=?").bind(id.as_bytes().as_slice()).fetch_one(&mut *tx).await.map_err(|_|OperationError::StorageFailure)?;if count!=0 {return Err(OperationError::RecoveryRequired);}}
             if let Some(retained)=operation {
