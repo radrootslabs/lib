@@ -237,6 +237,8 @@ async fn zero_payload_continuation_frames_consume_work_before_message_decoding()
     let (listener, url) = listener().await;
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
+        // Keep tiny frames moving between acknowledgement barriers on loopback.
+        stream.set_nodelay(true).unwrap();
         let mut socket = accept_async(stream).await.unwrap();
         while let Some(message) = socket.next().await {
             let text = match message {
