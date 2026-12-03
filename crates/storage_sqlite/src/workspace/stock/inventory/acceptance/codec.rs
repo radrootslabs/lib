@@ -317,6 +317,160 @@ pub(super) fn receipt(
         rumor,
     )
 }
+fn validate_retained_metadata(
+    body: &Body<'_>,
+    command: &CapturedStockCommitment,
+    terms: &radroots_domain::Terms,
+    terms_digest: TermsDigest,
+    header: &ledger::Header,
+    input: &AttachmentInput,
+) -> Result<(), OperationError> {
+    let expected = command
+        .context()
+        .expected()
+        .ok_or(OperationError::RecoveryRequired)?;
+    if !matches!(body.version, 1 | 2)
+        || (body.seller_author_sequence.get() == 0) != body.seller_author_head.is_none()
+        || body.minimum_revision >= header.revision
+        || (body.minimum_revision.get() == 0) != body.minimum_head.is_none()
+        || header.operation != command.context().operation_id()
+        || header.actor != command.context().actor()
+        || header.digest != command.digest()
+        || command.context().workspace_id() != input.workspace_id()
+        || command.context().authority() != input.authority()
+        || command.context().route_digest() != input.route_digest()
+        || header.order != Some(expected.order_id())
+        || (body.version == 1
+            && (expected.agreement().is_some() || expected.seller_sequence().get() != 0))
+        || expected.checkpoint() != &body.coverage
+        || expected.buyer_head() != body.buyer_head
+        || terms_digest != command.terms_digest()
+        || terms.seller() != header.actor.participant()
+        || body.observed_at.get() == 0
+        || body.expires <= body.observed_at
+        || body.issue_before <= body.observed_at
+        || body.issue_before > body.expires
+        || body.issue_before.get() - body.observed_at.get() > 120
+        || body.expires > command.context().not_after()
+        || command.context().approval().is_none_or(|approval| {
+            approval.scope() != command.command_name()
+                || approval.intent_digest() != command.approval_intent_digest()
+                || body.expires > approval.expires_at()
+        })
+        || body.source_minimum.authorization != body.authorization
+        || body.listing_minimum.authorization != body.authorization
+        || body.source_minimum.authority != input.authority()
+        || body.listing_minimum.authority != input.authority()
+        || (body.source_minimum.revision.get() == 0) != body.source_minimum.head.is_none()
+        || (body.listing_minimum.revision.get() == 0) != body.listing_minimum.head.is_none()
+        || body.movements.len() != body.effects.len()
+        || body
+            .movements
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .len()
+            != body.movements.len()
+        || body.effects.len() > 64
+        || body.allocations.len() > 64
+        || body.mappings.len() > 32
+        || body.pools.len() > 96
+    {
+        return Err(OperationError::RecoveryRequired);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(in crate::workspace::stock) fn verify_retained_metadata_regressions(
+    frame: &ledger::Retained,
+    input: &AttachmentInput,
+) {
+    let decode = || super::super::super::closed_record::<Body<'_>>(&frame.body).unwrap();
+    let original = decode();
+    let command = CapturedStockCommitment::parse(original.command.get().as_bytes()).unwrap();
+    let terms = radroots_protocol::terms::decode(original.terms.get().as_bytes()).unwrap();
+    let terms_digest = radroots_protocol::terms::EncodedTerms::capture(&terms)
+        .unwrap()
+        .digest();
+    let validate = |body: &Body<'_>| {
+        validate_retained_metadata(body, &command, &terms, terms_digest, &frame.header, input)
+    };
+    validate(&original).unwrap();
+    assert!(!original.movements.is_empty());
+
+    type MetadataChange = fn(&mut Body<'_>);
+    let changes: &[(&str, MetadataChange)] = &[
+        ("seller history", |body| {
+            body.seller_author_head = if body.seller_author_head.is_some() {
+                None
+            } else {
+                Some(RecordId::from_bytes([122; 32]))
+            };
+        }),
+        ("minimum revision", |body| {
+            body.minimum_revision = Sequence::new(999).unwrap();
+        }),
+        ("minimum head", |body| {
+            body.minimum_head = if body.minimum_head.is_some() {
+                None
+            } else {
+                Some(CheckpointDigest::from_bytes([123; 32]))
+            };
+        }),
+        ("buyer history", |body| {
+            body.buyer_head = if body.buyer_head.is_some() {
+                None
+            } else {
+                Some(RecordId::from_bytes([124; 32]))
+            };
+        }),
+        ("observation time", |body| {
+            body.observed_at = UnixSeconds::new(0).unwrap();
+        }),
+        ("expiry at observation", |body| {
+            body.expires = body.observed_at;
+        }),
+        ("issuance limit at observation", |body| {
+            body.issue_before = body.observed_at;
+        }),
+        ("issuance limit after expiry", |body| {
+            body.issue_before = UnixSeconds::new(body.expires.get() + 1).unwrap();
+        }),
+        ("source checkpoint shape", |body| {
+            body.source_minimum.head = if body.source_minimum.head.is_some() {
+                None
+            } else {
+                Some(CheckpointDigest::from_bytes([125; 32]))
+            };
+        }),
+        ("listing checkpoint shape", |body| {
+            body.listing_minimum.head = if body.listing_minimum.head.is_some() {
+                None
+            } else {
+                Some(CheckpointDigest::from_bytes([126; 32]))
+            };
+        }),
+        ("missing movement", |body| body.movements.clear()),
+        ("duplicate movement", |body| {
+            body.movements.push(body.movements[0]);
+            body.effects.push(body.effects[0]);
+        }),
+        ("too many movements", |body| {
+            body.effects.resize(65, body.effects[0]);
+            body.movements = (0..65).map(|index| [index; 32]).collect();
+        }),
+    ];
+    for (field, change) in changes {
+        let mut body = decode();
+        change(&mut body);
+        assert!(
+            matches!(validate(&body), Err(OperationError::RecoveryRequired)),
+            "{field}"
+        );
+    }
+}
+
 pub(in crate::workspace::stock) async fn read(
     connection: &mut SqliteConnection,
     input: &AttachmentInput,
@@ -384,59 +538,9 @@ pub(in crate::workspace::stock) async fn read(
     } else {
         replacement::validate(&body, &command)?;
     }
-    let expected = command
-        .context()
-        .expected()
-        .ok_or(OperationError::RecoveryRequired)?;
     let header = &frame.header;
-    if !matches!(body.version, 1 | 2)
-        || (body.seller_author_sequence.get() == 0) != body.seller_author_head.is_none()
-        || body.minimum_revision >= header.revision
-        || (body.minimum_revision.get() == 0) != body.minimum_head.is_none()
-        || header.operation != command.context().operation_id()
-        || header.actor != command.context().actor()
-        || header.digest != command.digest()
-        || command.context().workspace_id() != input.workspace_id()
-        || command.context().authority() != input.authority()
-        || command.context().route_digest() != input.route_digest()
-        || header.order != Some(expected.order_id())
-        || (body.version == 1
-            && (expected.agreement().is_some() || expected.seller_sequence().get() != 0))
-        || expected.checkpoint() != &body.coverage
-        || expected.buyer_head() != body.buyer_head
-        || encoded.digest() != command.terms_digest()
-        || terms.seller() != header.actor.participant()
-        || body.observed_at.get() == 0
-        || body.expires <= body.observed_at
-        || body.issue_before <= body.observed_at
-        || body.issue_before > body.expires
-        || body.issue_before.get() - body.observed_at.get() > 120
-        || body.expires > command.context().not_after()
-        || command.context().approval().is_none_or(|approval| {
-            approval.scope() != command.command_name()
-                || approval.intent_digest() != command.approval_intent_digest()
-                || body.expires > approval.expires_at()
-        })
-        || body.source_minimum.authorization != body.authorization
-        || body.listing_minimum.authorization != body.authorization
-        || body.source_minimum.authority != input.authority()
-        || body.listing_minimum.authority != input.authority()
-        || (body.source_minimum.revision.get() == 0) != body.source_minimum.head.is_none()
-        || (body.listing_minimum.revision.get() == 0) != body.listing_minimum.head.is_none()
-        || body.movements.len() != body.effects.len()
-        || body
-            .movements
-            .iter()
-            .copied()
-            .collect::<BTreeSet<_>>()
-            .len()
-            != body.movements.len()
-        || body.effects.len() > 64
-        || body.allocations.len() > 64
-        || body.mappings.len() > 32
-        || body.pools.len() > 96
-        || head(header, &frame.body) != header.head
-    {
+    validate_retained_metadata(&body, &command, &terms, encoded.digest(), header, input)?;
+    if head(header, &frame.body) != header.head {
         return Err(OperationError::RecoveryRequired);
     }
     if body.version == 1 {

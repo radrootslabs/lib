@@ -257,6 +257,30 @@ async fn actual_automatic_hold_retains_one_original_and_reopens_before_fresh_wit
     r.store.close().await.unwrap();
 }
 #[tokio::test]
+async fn retained_acceptance_metadata_matches_the_prepared_operation() {
+    use crate::workspace::stock::{inventory::acceptance::codec, ledger};
+
+    let r = Rig::new().await;
+    seed(&r, "10").await;
+    let captured = command(&r, 90, false).await;
+    consent(&r, &captured).await;
+    let receipt = prepare(&r, &captured).await.unwrap();
+    assert_eq!(receipt.held_pools().len(), 1);
+    let input = r.enrollment.input();
+    let frame = ledger::read(
+        &mut database(&r).await,
+        input,
+        &r.fixture.crypto(),
+        captured.context().operation_id(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    codec::verify_retained_metadata_regressions(&frame, input);
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn actual_explicit_two_pool_hold_is_complete_and_second_decision_cannot_reuse_order() {
     let r = Rig::new().await;
     seed(&r, "10").await;
