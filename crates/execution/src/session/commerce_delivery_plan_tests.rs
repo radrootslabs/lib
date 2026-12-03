@@ -1,67 +1,17 @@
 //! Verify delivery policy continuity and the original per-target attempt budget.
-use super::{super::observe_tests::installed_delivery_fixture, *};
-use crate::session::{HostFuture, command::CommandIo};
-use alloc::{string::String, vec};
-use radroots_domain::PublicKey;
-use radroots_protocol::nip59::CapturedDmRoute;
+use super::{
+    super::observe_tests::{installed_delivery_fixture, runtime_io::FixedRoute},
+    *,
+};
+use alloc::vec;
 use radroots_storage::{
-    command::{DeliveryObservationKind, PrivateEnvelopeCandidate},
+    command::DeliveryObservationKind,
     inventory::{StockDeliverySummary, StockDeliveryTargetProgress},
 };
 use radroots_transport::{
-    DeliveryReceipt, SinkFailure,
     policy::{SatisfactionClass, SatisfactionPolicy, TargetPolicy},
-    sink::DeliveryRequest,
     target::Target,
 };
-
-struct FixedRoute {
-    recipient: PublicKey,
-    allowed: TargetSet,
-}
-
-impl CommandIo for FixedRoute {
-    fn enabled(&self) -> bool {
-        true
-    }
-    fn now(&self) -> Result<UnixSeconds, OperationError> {
-        panic!("planning cannot consult the clock")
-    }
-    fn seal_time(&self, _: UnixSeconds) -> Result<UnixSeconds, OperationError> {
-        panic!("planning cannot seal a new record")
-    }
-    fn route(
-        &self,
-        _: PublicKey,
-        _: NonZeroU64,
-    ) -> HostFuture<'_, Result<CapturedDmRoute, OperationError>> {
-        panic!("planning must use the original captured route")
-    }
-    fn targets(&self, route: &CapturedDmRoute) -> Result<TargetSet, OperationError> {
-        assert_eq!(route.participant(), self.recipient);
-        Ok(self.allowed.clone())
-    }
-    fn publication_policy(&self) -> SatisfactionPolicy {
-        SatisfactionPolicy::new(SatisfactionClass::Accepted, TargetPolicy::any())
-    }
-    fn private_envelope(
-        &self,
-        _: PublicKey,
-        _: &str,
-    ) -> Result<PrivateEnvelopeCandidate, OperationError> {
-        panic!("planning cannot wrap a record")
-    }
-    fn delivery_id(&self) -> Result<String, OperationError> {
-        panic!("planning cannot allocate an attempt")
-    }
-    fn publish(
-        &self,
-        _: DeliveryRequest,
-        _: TargetSet,
-    ) -> HostFuture<'_, Result<DeliveryReceipt, SinkFailure>> {
-        panic!("planning cannot dispatch a record")
-    }
-}
 
 #[test]
 fn original_stock_delivery_plan_keeps_criterion_and_excludes_accepted_or_exhausted_targets() {
@@ -78,6 +28,7 @@ fn original_stock_delivery_plan_keeps_criterion_and_excludes_accepted_or_exhaust
     ])
     .unwrap();
     let runtime = CommandRuntime::new(Shared::new(FixedRoute {
+        online: true,
         recipient: source.recipient(),
         allowed: targets.clone(),
     }));
@@ -164,6 +115,7 @@ fn original_stock_delivery_plan_keeps_criterion_and_excludes_accepted_or_exhaust
     }
 
     let narrowed = CommandRuntime::new(Shared::new(FixedRoute {
+        online: true,
         recipient: source.recipient(),
         allowed: TargetSet::new(targets.targets()[1..].to_vec()).unwrap(),
     }));

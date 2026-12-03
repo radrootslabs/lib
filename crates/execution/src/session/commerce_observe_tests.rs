@@ -15,6 +15,10 @@ use radroots_storage::{
 
 #[path = "commerce_rewrap_owner_tests.rs"]
 mod rewrap_owner;
+#[path = "commerce_runtime_test_io.rs"]
+pub(super) mod runtime_io;
+#[path = "commerce_acceptance_runtime_tests.rs"]
+mod runtime_tests;
 
 struct Snapshot {
     original: StockAcceptanceReceipt,

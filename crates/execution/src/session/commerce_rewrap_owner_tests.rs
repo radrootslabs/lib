@@ -17,7 +17,7 @@ use radroots_storage::{
 use std::sync::Mutex;
 
 #[derive(Default)]
-struct RewrapStore {
+pub(super) struct RewrapStore {
     reply: Mutex<Option<StockRewrapOutcome>>,
     repaired: Mutex<Vec<OperationId>>,
     state: Option<StockRewrapState>,
