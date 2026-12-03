@@ -1,6 +1,8 @@
 use super::*;
 #[path = "authority_codec_tests.rs"]
 mod authority_codec_tests;
+#[path = "tests/checkpoint_projection.rs"]
+mod checkpoint_projection;
 pub(in crate::workspace::stock) fn catalog_authority_schema(catalog: i64) -> &'static str {
     match catalog {
         1 => "radroots.seller_stock.authority.v1",
