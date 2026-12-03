@@ -527,14 +527,17 @@ pub(in crate::workspace) async fn change(
                 return Err(WorkspaceError::RecoveryRequired);
             }
         } else {
-            sqlx::query("INSERT INTO stock_grants(grant_id,protected) VALUES(?,?)")
+            let inserted = sqlx::query("INSERT INTO stock_grants(grant_id,protected) VALUES(?,?)")
                 .bind(change.target.as_bytes().as_slice())
                 .bind(&protected)
                 .execute(&mut *tx)
                 .await
                 .map_err(|_| WorkspaceError::StorageFailure)?;
+            if inserted.rows_affected() != 1 {
+                return Err(WorkspaceError::StorageFailure);
+            }
         }
-        sqlx::query(
+        let inserted = sqlx::query(
             "INSERT INTO stock_grant_changes(transaction_id,revision,protected) VALUES(?,?,?)",
         )
         .bind(change.transaction.as_bytes().as_slice())
@@ -543,6 +546,9 @@ pub(in crate::workspace) async fn change(
         .execute(&mut *tx)
         .await
         .map_err(|_| WorkspaceError::StorageFailure)?;
+        if inserted.rows_affected() != 1 {
+            return Err(WorkspaceError::StorageFailure);
+        }
         let result =
             sqlx::query("UPDATE stock_authority SET protected=? WHERE singleton=1 AND protected=?")
                 .bind(root)
