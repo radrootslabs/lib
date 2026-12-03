@@ -1,7 +1,12 @@
 //! Controlled accepted-task ownership, not native consent/stock qualification.
 use super::*;
 use radroots_domain::{ExpectedOrder, OrderId, RecordId, TermsDigest};
-use radroots_protocol::command::{AcceptOrderInput, AllocationSelection};
+use radroots_execution::session::commerce::{
+    AcceptanceClaimOutcome, AcceptanceInstallationOutcome, AcceptancePlanOutcome,
+    AcceptanceSelection, AcceptanceSnapshot, AcceptanceStatus, AcceptanceStore,
+};
+use radroots_protocol::command::{AcceptOrderInput, AllocationSelection, InstallTermsInput};
+use radroots_signing::commerce::VerifiedCommerceSigningPlan;
 use radroots_storage::workspace::seller_stock::{
     StockListingCheckpointRef, StockSourceCheckpointRef,
 };
@@ -58,6 +63,179 @@ fn acceptance() -> AcceptOrderInput {
         TermsDigest::from_bytes([86; 32]),
         AllocationSelection::automatic(),
     )
+}
+
+struct NoAfterAdmission;
+impl AcceptanceStore for NoAfterAdmission {
+    fn snapshot<'a>(
+        &'a self,
+        _: AcceptanceSelection,
+        _: &'a AttachmentProof,
+    ) -> HostFuture<'a, Result<Box<dyn AcceptanceSnapshot>, OperationError>> {
+        panic!("the pending admission must return before the owned continuation")
+    }
+    fn bind<'a>(
+        &'a self,
+        _: AcceptanceSelection,
+        _: VerifiedCommerceSigningPlan,
+        _: &'a AttachmentProof,
+    ) -> HostFuture<'a, Result<AcceptancePlanOutcome, OperationError>> {
+        panic!("the pending admission must return before binding")
+    }
+    fn claim<'a>(
+        &'a self,
+        _: AcceptanceSelection,
+        _: PublicKey,
+        _: &'a AttachmentProof,
+    ) -> HostFuture<'a, Result<AcceptanceClaimOutcome, OperationError>> {
+        panic!("the pending admission must return before dispatch")
+    }
+    fn install<'a>(
+        &'a self,
+        _: AcceptanceSelection,
+        _: &'a AttachmentProof,
+    ) -> HostFuture<'a, Result<AcceptanceInstallationOutcome, OperationError>> {
+        panic!("the pending admission must return before installation")
+    }
+}
+
+async fn settle_unknown(
+    tasks: &Tasks,
+    answer: impl std::future::Future<Output = radroots_execution::ExecutionResult<AcceptanceStatus>>,
+) {
+    let mut answer = Box::pin(answer);
+    assert!(futures::poll!(answer.as_mut()).is_pending());
+    let task = tasks.queued.lock().unwrap().pop().unwrap();
+    task.await;
+    let error = answer.await.unwrap_err();
+    assert_eq!(error.code(), Code::CommitUnknown);
+    assert_eq!(
+        error.context().admission(),
+        radroots_execution::Admission::Unknown
+    );
+    assert_eq!(error.context().operation_id(), Some(operation()));
+    assert_eq!(error.retry(), RetryClass::ManualReconciliation);
+}
+
+#[test]
+fn commerce_entrypoints_preserve_uncertain_original_admission_without_dispatch() {
+    block_on(async {
+        let store = selected_store();
+        let tasks = Shared::new(Tasks::default());
+        let client = ClientSession::new_with_task_host(
+            Host,
+            core::num::NonZeroU16::new(8).unwrap(),
+            tasks.clone(),
+        );
+        let scope = client
+            .attach_workspace(store.clone(), input(5), proof())
+            .await
+            .unwrap();
+        let foreign = WorkspaceSession::attach(store.clone(), input(5), proof())
+            .await
+            .unwrap();
+        let executor = Shared::new(NoAfterAdmission);
+        let terms = || {
+            InstallTermsInput::new(
+                RecordId::from_bytes([87; 32]),
+                RecordId::from_bytes([88; 32]),
+                TermsDigest::from_bytes([89; 32]),
+                AllocationSelection::automatic(),
+            )
+        };
+        client.start().await.unwrap();
+        assert_eq!(
+            client
+                .accept_stock_order(
+                    store.clone(),
+                    executor.clone(),
+                    &scope,
+                    context(&foreign),
+                    minimum(&scope),
+                    source(&scope),
+                    listing(&scope),
+                    acceptance(),
+                )
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Unauthorized
+        );
+        assert_eq!(
+            client
+                .install_stock_terms(
+                    store.clone(),
+                    executor.clone(),
+                    &scope,
+                    context(&foreign),
+                    minimum(&scope),
+                    source(&scope),
+                    listing(&scope),
+                    terms(),
+                )
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Unauthorized
+        );
+        let without_order = scope
+            .command_context(operation(), None, None, UnixSeconds::new(150).unwrap())
+            .unwrap();
+        assert_eq!(
+            client
+                .install_stock_terms(
+                    store.clone(),
+                    executor.clone(),
+                    &scope,
+                    without_order,
+                    minimum(&scope),
+                    source(&scope),
+                    listing(&scope),
+                    terms(),
+                )
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidInput
+        );
+        assert!(tasks.queued.lock().unwrap().is_empty());
+        assert!(store.calls.lock().unwrap().is_empty());
+
+        settle_unknown(
+            &tasks,
+            client.accept_stock_order(
+                store.clone(),
+                executor.clone(),
+                &scope,
+                context(&scope),
+                minimum(&scope),
+                source(&scope),
+                listing(&scope),
+                acceptance(),
+            ),
+        )
+        .await;
+        settle_unknown(
+            &tasks,
+            client.install_stock_terms(
+                store.clone(),
+                executor,
+                &scope,
+                context(&scope),
+                minimum(&scope),
+                source(&scope),
+                listing(&scope),
+                terms(),
+            ),
+        )
+        .await;
+        let calls = store.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, operation());
+        assert_eq!(calls[1].0, operation());
+        assert_ne!(calls[0].1, calls[1].1);
+        client.close().await.unwrap();
+    });
 }
 
 #[test]
