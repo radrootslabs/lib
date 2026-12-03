@@ -226,3 +226,129 @@ async fn substituted_family_scope_and_missing_or_reordered_body_parts_refuse() {
         Err(OperationError::RecoveryRequired)
     ));
 }
+
+#[tokio::test]
+async fn stock_ledger_header_checks_each_scope_and_framing_field() {
+    use serde_json::{Value, json};
+    let fixture = CryptoFixture::new();
+    let input = selection();
+    let crypto = fixture.crypto();
+    let accepted = prepare(&crypto, &input, header(&input), b"frame")
+        .await
+        .unwrap();
+    let operation = accepted.header.operation;
+    accepted.header.validate(&input, operation).unwrap();
+    let original = serde_json::to_value(&accepted.header).unwrap();
+    let other_key = "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+    for (field, value) in [
+        ("/version", json!(4)),
+        ("/namespace/workspace_id", json!("11".repeat(32))),
+        ("/actor/participant", json!(other_key)),
+        ("/actor/role", json!("buyer")),
+        ("/actor/organization", json!(other_key)),
+        ("/actor/grant_id", Value::Null),
+        ("/operation", json!("12".repeat(32))),
+        ("/revision", json!("0")),
+        ("/previous", json!("13".repeat(32))),
+        ("/pool", json!("14".repeat(32))),
+        ("/order", Value::Null),
+        ("/subject_grant", json!("15".repeat(32))),
+        ("/bytes", json!(0)),
+        ("/bytes", json!(BODY_MAX_BYTES + 1)),
+        ("/parts", json!(2)),
+    ] {
+        let mut changed = original.clone();
+        *changed.pointer_mut(field).unwrap() = value;
+        let header: Header = serde_json::from_value(changed).unwrap();
+        assert_eq!(
+            header.validate(&input, operation),
+            Err(OperationError::RecoveryRequired),
+            "{field}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stock_ledger_rows_must_agree_with_their_exact_protected_header() {
+    let fixture = CryptoFixture::new();
+    let input = selection();
+    let crypto = fixture.crypto();
+    let prepared = prepare(&crypto, &input, header(&input), b"original stock frame")
+        .await
+        .unwrap();
+    let operation = prepared.header.operation;
+    let mut connection = database(&input).await;
+    insert(&mut connection, &input, &prepared).await;
+    // Model an already-damaged main database, including damage a current
+    // SQLite writer would reject before the owner could reopen the record.
+    sqlx::raw_sql("PRAGMA foreign_keys=OFF; PRAGMA ignore_check_constraints=ON")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    for statement in [
+        "UPDATE stock_operations SET grant_id=zeroblob(32)",
+        "UPDATE stock_operations SET pool_id=randomblob(32)",
+        "UPDATE stock_operations SET revision=0",
+        "UPDATE stock_operations SET revision=2",
+        "UPDATE stock_operations SET chain_head=zeroblob(32)",
+        "UPDATE stock_operations SET family=1",
+        "UPDATE stock_operations SET subject_grant=randomblob(32)",
+        "UPDATE stock_operations SET related_operation=randomblob(32)",
+    ] {
+        let mut tx = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let result = sqlx::raw_sql(statement).execute(&mut *tx).await.unwrap();
+        assert_eq!(result.rows_affected(), 1);
+        assert_eq!(
+            read(&mut tx, &input, &crypto, operation).await.err(),
+            Some(OperationError::RecoveryRequired),
+            "{statement}"
+        );
+        tx.rollback().await.unwrap();
+    }
+    let unchanged = read(&mut connection, &input, &crypto, operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged.protected, prepared.protected);
+    assert_eq!(unchanged.body.as_slice(), b"original stock frame");
+}
+
+#[tokio::test]
+async fn authenticated_body_parts_still_require_the_exact_length_and_digest() {
+    let fixture = CryptoFixture::new();
+    let input = selection();
+    let crypto = fixture.crypto();
+    let original = b"stock frame";
+    let header = header(&input);
+    let operation = header.operation;
+    let part = part_id(header.actor, operation, 0);
+    let prepared = prepare(&crypto, &input, header, original).await.unwrap();
+    let mut connection = database(&input).await;
+    insert(&mut connection, &input, &prepared).await;
+    for bytes in [b"short".as_slice(), b"other frame".as_slice()] {
+        let changed = crypto
+            .seal_stock_record(&input, "operation_part", &part, bytes)
+            .await
+            .unwrap();
+        let mut tx = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        assert_eq!(
+            sqlx::query("UPDATE stock_operation_parts SET protected=? WHERE part=0")
+                .bind(changed)
+                .execute(&mut *tx)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        assert_eq!(
+            read(&mut tx, &input, &crypto, operation).await.err(),
+            Some(OperationError::RecoveryRequired)
+        );
+        tx.rollback().await.unwrap();
+    }
+    let verified = read(&mut connection, &input, &crypto, operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(verified.body.as_slice(), original);
+}
