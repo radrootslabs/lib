@@ -93,10 +93,8 @@ async fn obtained_outer_is_retained_through_statement_and_commit_failure_and_clo
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_delivers_original_stock_outers_through_actual_loopback_transport() {
+    use super::{acknowledge_loopback_subscription, connect_stock_loopback_relays};
     use futures::{SinkExt, StreamExt};
-    use radroots_transport::{
-        EventSource, FetchRequest, TargetSet, outcome::FetchTargetState, source::FetchBounds,
-    };
     use radroots_transport_nostr::{
         Config, RelayAccess, RelayEndpoint, RelayProfile, RelayProfileKind, RelayUrlPolicy,
     };
@@ -112,19 +110,7 @@ async fn recovery_delivers_original_stock_outers_through_actual_loopback_transpo
         let (tcp, _) = listener.accept().await.unwrap();
         tcp.set_nodelay(true).unwrap();
         let mut socket = accept_async(tcp).await.unwrap();
-        let subscription = loop {
-            if let Message::Text(raw) = socket.next().await.unwrap().unwrap() {
-                let frame: serde_json::Value = serde_json::from_str(&raw).unwrap();
-                assert_eq!(frame[0], "REQ");
-                break frame[1].as_str().unwrap().to_owned();
-            }
-        };
-        socket
-            .send(Message::Text(
-                serde_json::json!(["EOSE", subscription]).to_string().into(),
-            ))
-            .await
-            .unwrap();
+        let subscription = acknowledge_loopback_subscription(&mut socket).await;
         for index in 0..(2 + misses) {
             let raw = tokio::time::timeout(Duration::from_secs(300), async {
                 loop {
@@ -271,38 +257,7 @@ async fn recovery_delivers_original_stock_outers_through_actual_loopback_transpo
         .unwrap();
     // Prove both loopback connections ready before the first recovery attempt.
     // The cold connection cases are exercised in the transport's own tests.
-    let targets = TargetSet::new(
-        config
-            .read_relays()
-            .map(|relay| relay.to_target().unwrap())
-            .collect(),
-    )
-    .unwrap();
-    let transport = Arc::new(radroots_transport_nostr_native::create_transport(config));
-    let ready_until = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
-        + 1000;
-    let ready = transport
-        .fetch(
-            FetchRequest::new(
-                "stock-recovery-relay-ready",
-                targets,
-                FetchBounds::new(1, ready_until).unwrap(),
-            )
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert!(ready.events().is_empty());
-    assert_eq!(ready.target_outcomes().len(), 2);
-    assert!(
-        ready
-            .target_outcomes()
-            .iter()
-            .all(|outcome| outcome.state() == FetchTargetState::Complete)
-    );
+    let transport = connect_stock_loopback_relays(config).await;
     *r.io.transport.lock().unwrap() = Some(transport.clone());
     let incomplete = r
         .client

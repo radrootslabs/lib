@@ -917,6 +917,71 @@ async fn lost_observer_cannot_discard_actual_peer_artifact_and_close_installs_be
     reopened.close().await.unwrap();
 }
 
+async fn acknowledge_loopback_subscription(
+    socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+) -> String {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let subscription = loop {
+        if let Message::Text(raw) = socket.next().await.unwrap().unwrap() {
+            let frame: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(frame[0], "REQ");
+            break frame[1].as_str().unwrap().to_owned();
+        }
+    };
+    socket
+        .send(Message::Text(
+            serde_json::json!(["EOSE", subscription]).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    subscription
+}
+
+async fn connect_stock_loopback_relays(
+    config: radroots_transport_nostr::Config,
+) -> Arc<radroots_transport_nostr::NostrTransport> {
+    use radroots_transport::{
+        EventSource, FetchRequest, outcome::FetchTargetState, source::FetchBounds,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let targets = TargetSet::new(
+        config
+            .read_relays()
+            .map(|relay| relay.to_target().unwrap())
+            .collect(),
+    )
+    .unwrap();
+    let ready_until = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + config.request_timeout_ms();
+    let transport = Arc::new(radroots_transport_nostr_native::create_transport(config));
+    let ready = transport
+        .fetch(
+            FetchRequest::new(
+                "stock-recovery-relay-ready",
+                targets,
+                FetchBounds::new(1, ready_until).unwrap(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(ready.events().is_empty());
+    assert_eq!(ready.target_outcomes().len(), 2);
+    assert!(
+        ready
+            .target_outcomes()
+            .iter()
+            .all(|outcome| outcome.state() == FetchTargetState::Complete)
+    );
+    transport
+}
+
 #[path = "native_stock_delivery_tests.rs"]
 mod delivery;
 #[path = "native_refusal_tests.rs"]
