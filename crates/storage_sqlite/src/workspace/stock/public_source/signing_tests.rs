@@ -144,6 +144,28 @@ async fn prepared(r: &Rig) -> (CapturedOrderAcceptance, StockAcceptanceReceipt) 
 }
 
 #[tokio::test]
+async fn signing_codec_preserves_the_original_issuance_window() {
+    use crate::workspace::stock::{inventory::acceptance, signing_plan::codec};
+
+    let r = Rig::new().await;
+    let (_, receipt) = prepared(&r).await;
+    let plan = candidate(&r, &receipt, 42).await;
+    let mut connection = database(&r).await;
+    let original = acceptance::codec::read(
+        &mut connection,
+        r.enrollment.input(),
+        &r.fixture.crypto(),
+        receipt.attempt().operation_id(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    codec::verify_issuance_bounds(&original, plan.plan());
+    connection.close().await.unwrap();
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn fresh_t1_refuses_damaged_current_pool_backing() {
     let r = Rig::new().await;
     let (_, receipt) = prepared(&r).await;

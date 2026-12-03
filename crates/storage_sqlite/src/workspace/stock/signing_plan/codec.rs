@@ -31,6 +31,32 @@ pub(super) fn encode(
     body.extend_from_slice(plan.protected_wire());
     Ok(body)
 }
+
+#[cfg(test)]
+pub(in crate::workspace::stock) fn verify_issuance_bounds(
+    original: &acceptance::codec::Retained,
+    plan: &CommerceSigningPlan,
+) {
+    let prepared = original.receipt.prepared_at();
+    let deadline = original.receipt.first_issue_deadline();
+    let just_before_preparation = UnixSeconds::new(prepared.get() - 1).unwrap();
+    let last_valid_second = UnixSeconds::new(deadline.get() - 1).unwrap();
+
+    assert!(encode(original, plan, prepared).is_ok());
+    assert!(encode(original, plan, last_valid_second).is_ok());
+    for at in [just_before_preparation, deadline] {
+        assert!(matches!(
+            encode(original, plan, at),
+            Err(OperationError::DeadlineExceeded)
+        ));
+    }
+    assert!(intents(plan, deadline).is_ok());
+    assert!(matches!(
+        intents(plan, UnixSeconds::new(0).unwrap()),
+        Err(OperationError::RecoveryRequired)
+    ));
+}
+
 pub(super) fn head(header: &ledger::Header, body: &[u8]) -> CheckpointDigest {
     let mut hash = Sha256::new();
     hash.update(b"radroots.seller_stock.signing_plan_chain.v1\0");
