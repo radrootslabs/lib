@@ -466,3 +466,54 @@ async fn retained_part_witness_refuses_incomplete_or_out_of_bounds_sql_rows() {
     assert_eq!(original.parts_witness, witness);
     original.confirm_frame(&mut connection).await.unwrap();
 }
+
+#[test]
+fn retained_history_family_preserves_each_catalog_boundary() {
+    let families = [
+        (Family::Inventory, 7),
+        (Family::Consent, 7),
+        (Family::Acceptance, 9),
+        (Family::SigningPlan, 10),
+        (Family::SigningClaim, 11),
+        (Family::SigningEvidence, 11),
+        (Family::Installation, 12),
+        (Family::AbortedPreparation, 13),
+        (Family::OriginalUnissued, 14),
+        (Family::ReplayAdmission, 15),
+        (Family::Envelope, 16),
+        (Family::DeliveryAttempt, 17),
+        (Family::DeliveryObservation, 17),
+        (Family::RewrapAdmission, 18),
+        (Family::RewrappedEnvelope, 18),
+    ];
+    for (code, (family, first_catalog)) in families.into_iter().enumerate() {
+        let code = code as i64;
+        assert_eq!(family.code(), code);
+        for catalog in 7..=20 {
+            let selected = history_family(code, catalog);
+            if catalog >= first_catalog {
+                assert!(
+                    selected.is_ok_and(|actual| actual == family),
+                    "catalog {catalog} should admit family {code}"
+                );
+            } else {
+                let expected = if family == Family::Acceptance {
+                    OperationError::UnsupportedOperation
+                } else {
+                    OperationError::RecoveryRequired
+                };
+                assert_eq!(
+                    selected.err(),
+                    Some(expected),
+                    "catalog {catalog}, family {code}"
+                );
+            }
+        }
+    }
+    for code in [-1, 15, i64::MAX] {
+        assert_eq!(
+            history_family(code, 20).err(),
+            Some(OperationError::RecoveryRequired),
+        );
+    }
+}
