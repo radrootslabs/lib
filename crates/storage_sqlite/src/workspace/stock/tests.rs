@@ -1264,3 +1264,91 @@ async fn retained_v19_preserves_deficit_catalog_without_obligation_transition_ta
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='stock_obligation_changes'").fetch_one(&mut raw).await.unwrap(),0);
     raw.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn stock_enrollment_rechecks_time_before_writing_its_first_catalog() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct EnrollmentClock {
+        readings: &'static [u64],
+        called: AtomicUsize,
+    }
+    impl WorkspaceClock for EnrollmentClock {
+        fn now(&self) -> Result<UnixSeconds, WorkspaceError> {
+            let index = self.called.fetch_add(1, Ordering::SeqCst);
+            UnixSeconds::new(self.readings[index]).map_err(|_| WorkspaceError::Unavailable)
+        }
+    }
+
+    let cases: &[(&[u64], WorkspaceError)] = &[
+        (&[100, 0], WorkspaceError::Unavailable),
+        (&[100, 200], WorkspaceError::GrantExpired),
+        (&[100, 100, 0], WorkspaceError::Unavailable),
+        (&[100, 100, 200], WorkspaceError::GrantExpired),
+    ];
+    for &(readings, expected) in cases {
+        let fixture = CryptoFixture::new();
+        let path = fixture.root().join("enrollment-clock");
+        let enrollment = StockEnrollment::prepare(
+            SellerStockConfig::new(
+                participant(),
+                participant(),
+                "enrollment clock",
+                UnixSeconds::new(200).unwrap(),
+            )
+            .unwrap(),
+            &Clock,
+        )
+        .unwrap();
+        let clock = Arc::new(EnrollmentClock {
+            readings,
+            called: AtomicUsize::new(0),
+        });
+        assert_eq!(
+            NativeWorkspace::initialize_seller_stock(
+                &path,
+                &enrollment,
+                fixture.crypto(),
+                clock.clone()
+            )
+            .await
+            .err(),
+            Some(expected),
+            "{readings:?}",
+        );
+        assert_eq!(clock.called.load(Ordering::SeqCst), readings.len());
+
+        let mut reader = SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(path.join("stock_execution_v1.sqlite"))
+                .read_only(true),
+        )
+        .await
+        .unwrap();
+        let catalog: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut reader)
+            .await
+            .unwrap();
+        let stock_tables: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_master WHERE name IN ('stock_authority','stock_grants')",
+        )
+        .fetch_one(&mut reader)
+        .await
+        .unwrap();
+        assert_eq!(catalog, 0);
+        assert_eq!(stock_tables, 0);
+        reader.close().await.unwrap();
+
+        assert_eq!(
+            NativeWorkspace::initialize_seller_stock(
+                &path,
+                &enrollment,
+                fixture.crypto(),
+                Arc::new(Clock)
+            )
+            .await
+            .err(),
+            Some(WorkspaceError::RecoveryRequired),
+        );
+    }
+}

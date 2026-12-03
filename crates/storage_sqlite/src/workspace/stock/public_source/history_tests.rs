@@ -603,3 +603,174 @@ async fn observer_loss_does_not_abandon_admitted_history_work_or_release_the_own
     assert_eq!(minima(&r).await, (private, public, inventory));
     r.store.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn private_source_ancestry_distinguishes_observed_targets_from_absence() {
+    use crate::workspace::stock::{
+        self,
+        source::checkpoint::{Target, authenticate},
+    };
+    use sha2::{Digest, Sha256};
+
+    let r = Rig::new().await;
+    let initial = minima(&r).await.0;
+    let request = capture_source(&r, "request").await;
+    retain(&r, "request").await;
+    let first = minima(&r).await.0;
+    let chat = capture_source(&r, "chat").await;
+    retain(&r, "chat").await;
+    let second = minima(&r).await.0;
+    retain(&r, "quote").await;
+    let current = minima(&r).await.0;
+    let request = r
+        .store
+        .stock_source(
+            r.binding.clone(),
+            current,
+            request.envelope_id(),
+            r.enrollment.proof(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let record = request.receipt().record_id().unwrap();
+    let record_digest = Sha256::digest(request.protected_canonical_record().unwrap()).into();
+    let mut raw = database(&r).await;
+    let input = r.enrollment.input();
+    let crypto = r.fixture.crypto();
+    let (authority, _, _, _) = stock::read(&mut raw, input, &crypto).await.unwrap();
+    let checkpoint = authority.sources.unwrap();
+    assert_eq!(checkpoint.revision, current.revision());
+
+    let protected: Vec<u8> =
+        sqlx::query_scalar("SELECT protected FROM stock_source_evidence WHERE revision=?")
+            .bind(i64::try_from(second.revision().get()).unwrap())
+            .fetch_one(&mut raw)
+            .await
+            .unwrap();
+    let observed_chat = (
+        second.revision(),
+        second.head().unwrap(),
+        Sha256::digest(&protected).into(),
+    );
+    let absent_envelope = EnvelopeEventId::from_bytes([0; 32]);
+    let absent_record = RecordId::from_bytes([0; 32]);
+    for target in [
+        Target::Minimum(initial),
+        Target::Minimum(first),
+        Target::Minimum(current),
+        Target::Envelope(chat.envelope_id(), Some(observed_chat)),
+        Target::Record(record, Some(record_digest)),
+        Target::Envelope(absent_envelope, None),
+        Target::Record(absent_record, None),
+    ] {
+        authenticate(&mut raw, input, &crypto, checkpoint, target)
+            .await
+            .unwrap()
+            .confirm(&mut raw)
+            .await
+            .unwrap();
+    }
+
+    for target in [
+        Target::Envelope(chat.envelope_id(), None),
+        Target::Record(record, None),
+        Target::Envelope(absent_envelope, Some(observed_chat)),
+        Target::Record(absent_record, Some(record_digest)),
+    ] {
+        assert!(matches!(
+            authenticate(&mut raw, input, &crypto, checkpoint, target).await,
+            Err(OperationError::RecoveryRequired)
+        ));
+    }
+
+    let future = StockSourceCheckpointRef::from_host_metadata(
+        current.authority(),
+        Sequence::new(current.revision().get() + 1).unwrap(),
+        current.head(),
+    )
+    .unwrap();
+    assert!(matches!(
+        authenticate(
+            &mut raw,
+            input,
+            &crypto,
+            checkpoint,
+            Target::Minimum(future)
+        )
+        .await,
+        Err(OperationError::Workspace(WorkspaceError::StaleCheckpoint))
+    ));
+    raw.close().await.unwrap();
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn private_source_ancestry_confirmation_requires_all_original_rows_and_fields() {
+    use crate::workspace::stock::{
+        self,
+        source::checkpoint::{Target, authenticate},
+    };
+
+    let r = Rig::new().await;
+    let initial = minima(&r).await.0;
+    retain(&r, "request").await;
+    retain(&r, "chat").await;
+    retain(&r, "quote").await;
+    let mut raw = database(&r).await;
+    let input = r.enrollment.input();
+    let crypto = r.fixture.crypto();
+    let (authority, _, _, _) = stock::read(&mut raw, input, &crypto).await.unwrap();
+    let witness = authenticate(
+        &mut raw,
+        input,
+        &crypto,
+        authority.sources.unwrap(),
+        Target::Minimum(initial),
+    )
+    .await
+    .unwrap();
+    witness.confirm(&mut raw).await.unwrap();
+
+    sqlx::query("PRAGMA ignore_check_constraints=ON")
+        .execute(&mut raw)
+        .await
+        .unwrap();
+    for change in [
+        "DELETE FROM stock_source_evidence WHERE revision=1",
+        "UPDATE stock_source_evidence SET envelope_id=zeroblob(31) WHERE revision=1",
+        "UPDATE stock_source_evidence SET record_id=zeroblob(31) WHERE revision=1",
+        "UPDATE stock_source_evidence SET transaction_id=zeroblob(31) WHERE revision=1",
+        "UPDATE stock_source_evidence SET chain_head=zeroblob(31) WHERE revision=1",
+        "UPDATE stock_source_evidence SET protected=zeroblob(0) WHERE revision=1",
+        "UPDATE stock_source_evidence SET transaction_id=zeroblob(32) WHERE revision=1",
+    ] {
+        sqlx::query("SAVEPOINT changed_source")
+            .execute(&mut raw)
+            .await
+            .unwrap();
+        assert_eq!(
+            sqlx::query(change)
+                .execute(&mut raw)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        assert_eq!(
+            witness.confirm(&mut raw).await,
+            Err(OperationError::RecoveryRequired)
+        );
+        sqlx::raw_sql("ROLLBACK TO changed_source; RELEASE changed_source")
+            .execute(&mut raw)
+            .await
+            .unwrap();
+        witness.confirm(&mut raw).await.unwrap();
+    }
+    sqlx::query("PRAGMA ignore_check_constraints=OFF")
+        .execute(&mut raw)
+        .await
+        .unwrap();
+    raw.close().await.unwrap();
+    r.store.close().await.unwrap();
+}

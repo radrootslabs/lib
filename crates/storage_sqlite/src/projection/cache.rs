@@ -274,7 +274,17 @@ pub(super) async fn collect_in(
         for row in rows {
             let key: String = row.try_get("document_key").map_err(map_corrupt)?;
             let bytes = u64_from_i64(row.try_get("bytes").map_err(map_corrupt)?)?;
-            sqlx::query("DELETE FROM radroots_runtime_projection_documents WHERE projection_id=? AND generation=? AND document_key=?").bind(scope.projection_id().as_str()).bind(scope.generation().as_bytes().as_slice()).bind(key).execute(&mut **transaction).await.map_err(map)?;
+            let deleted = sqlx::query(
+                "DELETE FROM radroots_runtime_projection_documents
+                 WHERE projection_id=? AND generation=? AND document_key=?",
+            )
+            .bind(scope.projection_id().as_str())
+            .bind(scope.generation().as_bytes().as_slice())
+            .bind(key)
+            .execute(&mut **transaction)
+            .await
+            .map_err(map)?;
+            require_deleted_row(deleted)?;
             removed += 1;
             freed = freed
                 .checked_add(bytes)
@@ -345,7 +355,15 @@ pub(super) async fn collect_in(
         && phase.is_some()
         && removed < PROJECTION_CACHE_COLLECTION_ROWS_MAX as u64
     {
-        sqlx::query("DELETE FROM radroots_runtime_projection_generations WHERE projection_id=? AND generation=?").bind(scope.projection_id().as_str()).bind(scope.generation().as_bytes().as_slice()).execute(&mut **transaction).await.map_err(map)?;
+        let deleted = sqlx::query(
+            "DELETE FROM radroots_runtime_projection_generations WHERE projection_id=? AND generation=?",
+        )
+        .bind(scope.projection_id().as_str())
+        .bind(scope.generation().as_bytes().as_slice())
+        .execute(&mut **transaction)
+        .await
+        .map_err(map)?;
+        require_deleted_row(deleted)?;
         removed += 1;
         registration_more = false;
     }
@@ -357,12 +375,19 @@ pub(super) async fn collect_in(
     };
     Ok(result)
 }
+fn require_deleted_row(deleted: sqlx::sqlite::SqliteQueryResult) -> Result<(), Error> {
+    if deleted.rows_affected() != 1 {
+        return Err(Error::CorruptProjectionRecord);
+    }
+    Ok(())
+}
+
 async fn delete_snapshot(
     transaction: &mut Transaction<'_, Sqlite>,
     id: &ProjectionId,
     snapshot: &[u8],
 ) -> Result<(), Error> {
-    sqlx::query(
+    let deleted = sqlx::query(
         "DELETE FROM radroots_runtime_projection_snapshots WHERE projection_id=? AND snapshot_id=?",
     )
     .bind(id.as_str())
@@ -370,7 +395,7 @@ async fn delete_snapshot(
     .execute(&mut **transaction)
     .await
     .map_err(map)?;
-    Ok(())
+    require_deleted_row(deleted)
 }
 async fn load_snapshot(
     transaction: &mut Transaction<'_, Sqlite>,

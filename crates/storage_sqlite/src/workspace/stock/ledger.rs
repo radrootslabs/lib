@@ -603,6 +603,28 @@ pub(super) struct HistoryEntry {
     /// Derived only by the independently verified obtained-evidence decoder.
     pub local_record: Option<Box<radroots_protocol::commerce::DecodedRecord>>,
 }
+fn history_family(code: i64, catalog: i64) -> Result<Family, OperationError> {
+    match code {
+        0 => Ok(Family::Inventory),
+        1 => Ok(Family::Consent),
+        2 if matches!(catalog, 9..=20) => Ok(Family::Acceptance),
+        2 => Err(OperationError::UnsupportedOperation),
+        3 if matches!(catalog, 10..=20) => Ok(Family::SigningPlan),
+        4 if catalog >= 11 => Ok(Family::SigningClaim),
+        5 if catalog >= 11 => Ok(Family::SigningEvidence),
+        6 if matches!(catalog, 12..=20) => Ok(Family::Installation),
+        7 if catalog >= 13 => Ok(Family::AbortedPreparation),
+        8 if catalog >= 14 => Ok(Family::OriginalUnissued),
+        9 if catalog >= 15 => Ok(Family::ReplayAdmission),
+        10 if catalog >= 16 => Ok(Family::Envelope),
+        11 if catalog >= 17 => Ok(Family::DeliveryAttempt),
+        12 if catalog >= 17 => Ok(Family::DeliveryObservation),
+        13 if catalog >= 18 => Ok(Family::RewrapAdmission),
+        14 if catalog >= 18 => Ok(Family::RewrappedEnvelope),
+        _ => Err(OperationError::RecoveryRequired),
+    }
+}
+
 pub(super) async fn history(
     connection: &mut SqliteConnection,
     input: &AttachmentInput,
@@ -618,94 +640,89 @@ pub(super) async fn history(
             .fetch_optional(&mut *connection)
             .await
             .map_err(|_| OperationError::RecoveryRequired)?;
-    if matches!(family, Some(11 | 12)) && authority.catalog >= 17 {
-        return Box::pin(delivery_history(
-            connection, input, crypto, binding, authority, operation, family,
-        ))
-        .await;
-    }
+    let Some(code) = family else {
+        return Ok(None);
+    };
+    let family = history_family(code, authority.catalog)?;
     match family {
-        None => Ok(None),
-        Some(0) => {
+        Family::Inventory => {
             Box::pin(history_family_0(
                 connection, input, crypto, binding, authority, operation,
             ))
             .await
         }
-        Some(1) => {
+        Family::Consent => {
             Box::pin(history_family_1(
                 connection, input, crypto, binding, authority, operation,
             ))
             .await
         }
-        Some(2) if matches!(authority.catalog, 9..=20) => {
+        Family::Acceptance => {
             Box::pin(history_family_2(
                 connection, input, crypto, binding, authority, operation,
             ))
             .await
         }
-        Some(2) => Err(OperationError::UnsupportedOperation),
-        Some(3) if matches!(authority.catalog, 10..=20) => {
+        Family::SigningPlan => {
             Box::pin(history_family_3(
                 connection, input, crypto, binding, authority, operation,
             ))
             .await
         }
-        Some(4) if authority.catalog >= 11 => {
+        Family::SigningClaim => {
             Box::pin(history_family_4(
                 connection, input, crypto, binding, authority, operation,
             ))
             .await
         }
-        Some(5) if authority.catalog >= 11 => {
+        Family::SigningEvidence => {
             Box::pin(history_family_5(
                 connection, input, crypto, binding, authority, operation,
             ))
             .await
         }
-        Some(6) if matches!(authority.catalog, 12..=20) => {
+        Family::Installation => {
             Box::pin(history_family_6(
                 connection, input, crypto, binding, authority, operation,
             ))
             .await
         }
-        Some(7) if authority.catalog >= 13 => {
+        Family::AbortedPreparation => {
             Box::pin(history_family_7(
                 connection, input, crypto, binding, authority, operation,
             ))
             .await
         }
-        Some(8) if authority.catalog >= 14 => {
+        Family::OriginalUnissued => {
             Box::pin(history_family_8(
                 connection, input, crypto, binding, authority, operation,
             ))
             .await
         }
-        Some(9) if authority.catalog >= 15 => {
+        Family::ReplayAdmission => {
             Box::pin(history_family_9(
                 connection, input, crypto, binding, authority, operation,
             ))
             .await
         }
-        Some(10) if authority.catalog >= 16 => {
+        Family::Envelope | Family::RewrappedEnvelope => {
             Box::pin(history_family_10(
                 connection, input, crypto, binding, authority, operation,
             ))
             .await
         }
-        Some(13) if authority.catalog >= 18 => Ok(Some(
+        Family::DeliveryAttempt | Family::DeliveryObservation => {
+            Box::pin(delivery_history(
+                connection, input, crypto, binding, authority, operation, family,
+            ))
+            .await
+        }
+        Family::RewrapAdmission => Ok(Some(
             Box::pin(super::envelope::admission_history(
                 connection, input, crypto, binding, operation,
             ))
             .await?,
         )),
-        Some(14) if authority.catalog >= 18 => {
-            Box::pin(history_family_10(
-                connection, input, crypto, binding, authority, operation,
-            ))
-            .await
-        }
-        Some(_) => Err(OperationError::RecoveryRequired),
     }
 }
 // Isolate each authenticated family decoder from the dispatch polling frame.
@@ -961,10 +978,10 @@ async fn delivery_history(
     binding: &WorkspaceBinding,
     authority: &Authority,
     operation: OperationId,
-    family: Option<i64>,
+    family: Family,
 ) -> Result<Option<HistoryEntry>, OperationError> {
     match family {
-        Some(11) => Ok(Some(
+        Family::DeliveryAttempt => Ok(Some(
             Box::pin(super::delivery::attempt::read_entry(
                 connection,
                 input,
@@ -977,7 +994,7 @@ async fn delivery_history(
             .ok_or(OperationError::RecoveryRequired)?
             .into_history(),
         )),
-        Some(12) => Ok(Some(
+        Family::DeliveryObservation => Ok(Some(
             Box::pin(super::delivery::observation::read_entry(
                 connection,
                 input,
