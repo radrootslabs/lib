@@ -183,6 +183,37 @@ fn history_hash(multipart: bool) -> Sha256 {
     hash.update([u8::from(multipart)]);
     hash
 }
+
+async fn operation_at_revision(
+    connection: &mut SqliteConnection,
+    revision: u64,
+) -> Result<OperationId, OperationError> {
+    let id: Vec<u8> = sqlx::query_scalar(
+        "SELECT operation_id FROM stock_operations WHERE revision=? AND length(operation_id)=32",
+    )
+    .bind(revision as i64)
+    .fetch_optional(connection)
+    .await
+    .map_err(|_| OperationError::RecoveryRequired)?
+    .ok_or(OperationError::RecoveryRequired)?;
+    Ok(OperationId::from_bytes(
+        id.try_into()
+            .map_err(|_| OperationError::RecoveryRequired)?,
+    ))
+}
+
+fn require_chain_position(
+    revision: u64,
+    head: Option<CheckpointDigest>,
+    observed_revision: Sequence,
+    observed_head: Option<CheckpointDigest>,
+) -> Result<(), OperationError> {
+    if observed_revision.get() != revision || observed_head != head {
+        return Err(OperationError::RecoveryRequired);
+    }
+    Ok(())
+}
+
 /// Authenticate current order cache data from the complete protected chain.
 /// The caller must retain this proof through the final SQL transaction.
 pub(in crate::workspace::stock) async fn authenticate_order_state(
@@ -203,25 +234,18 @@ pub(in crate::workspace::stock) async fn authenticate_order_state(
     let mut hash = history_hash(true);
     let mut chain = super::super::order_state::Chain::new(authority.catalog);
     for revision in (1..=current.revision.get()).rev() {
-        let id: Vec<u8> = sqlx::query_scalar("SELECT operation_id FROM stock_operations WHERE revision=? AND length(operation_id)=32")
-            .bind(revision as i64).fetch_optional(&mut *connection).await
-            .map_err(|_| OperationError::RecoveryRequired)?.ok_or(OperationError::RecoveryRequired)?;
+        let operation = operation_at_revision(connection, revision).await?;
         let entry = Box::pin(super::super::ledger::history(
-            connection,
-            input,
-            crypto,
-            binding,
-            authority,
-            OperationId::from_bytes(
-                id.try_into()
-                    .map_err(|_| OperationError::RecoveryRequired)?,
-            ),
+            connection, input, crypto, binding, authority, operation,
         ))
         .await?
         .ok_or(OperationError::RecoveryRequired)?;
-        if entry.header.revision.get() != revision || Some(entry.header.head) != previous {
-            return Err(OperationError::RecoveryRequired);
-        }
+        require_chain_position(
+            revision,
+            previous,
+            entry.header.revision,
+            Some(entry.header.head),
+        )?;
         if entry.header.order == Some(order)
             && let Some(marker) = super::super::order_state::Marker::from_history(&entry)?
         {
@@ -269,20 +293,18 @@ pub(super) async fn authenticate_order_absence(
     let mut previous = current.head;
     let mut hash = history_hash(true);
     for revision in (1..=upper).rev() {
-        let id: Vec<u8> = sqlx::query_scalar("SELECT operation_id FROM stock_operations WHERE revision=? AND length(operation_id)=32")
-            .bind(revision as i64).fetch_optional(&mut *connection).await.map_err(|_| OperationError::RecoveryRequired)?.ok_or(OperationError::RecoveryRequired)?;
-        let operation = OperationId::from_bytes(
-            id.try_into()
-                .map_err(|_| OperationError::RecoveryRequired)?,
-        );
+        let operation = operation_at_revision(connection, revision).await?;
         let entry = Box::pin(super::super::ledger::history(
             connection, input, crypto, binding, authority, operation,
         ))
         .await?
         .ok_or(OperationError::RecoveryRequired)?;
-        if entry.header.revision.get() != revision || Some(entry.header.head) != previous {
-            return Err(OperationError::RecoveryRequired);
-        }
+        require_chain_position(
+            revision,
+            previous,
+            entry.header.revision,
+            Some(entry.header.head),
+        )?;
         if entry.header.family == super::super::ledger::Family::Acceptance
             && entry.header.order == Some(order)
         {
@@ -349,12 +371,7 @@ pub(in crate::workspace::stock) async fn authenticate_identity(
     let mut previous = current.head;
     let mut hash = history_hash(multipart);
     for revision in (1..=upper).rev() {
-        let id:Vec<u8>=sqlx::query_scalar("SELECT operation_id FROM stock_operations WHERE revision=? AND length(operation_id)=32")
-            .bind(revision as i64).fetch_optional(&mut *connection).await.map_err(|_|OperationError::RecoveryRequired)?.ok_or(OperationError::RecoveryRequired)?;
-        let operation = OperationId::from_bytes(
-            id.try_into()
-                .map_err(|_| OperationError::RecoveryRequired)?,
-        );
+        let operation = operation_at_revision(connection, revision).await?;
         let (identity, predecessor, natural, signing_plan, signing_claim, installation, aborted) =
             if multipart {
                 let entry = Box::pin(super::super::ledger::history(
@@ -362,9 +379,12 @@ pub(in crate::workspace::stock) async fn authenticate_identity(
                 ))
                 .await?
                 .ok_or(OperationError::RecoveryRequired)?;
-                if entry.header.revision.get() != revision || Some(entry.header.head) != previous {
-                    return Err(OperationError::RecoveryRequired);
-                }
+                require_chain_position(
+                    revision,
+                    previous,
+                    entry.header.revision,
+                    Some(entry.header.head),
+                )?;
                 entry.hash(&mut hash)?;
                 (
                     EntryIdentity {
@@ -402,9 +422,12 @@ pub(in crate::workspace::stock) async fn authenticate_identity(
                     .await?
                     .ok_or(OperationError::RecoveryRequired)?;
                 let checkpoint = entry.receipt.checkpoint();
-                if checkpoint.revision().get() != revision || checkpoint.head() != previous {
-                    return Err(OperationError::RecoveryRequired);
-                }
+                require_chain_position(
+                    revision,
+                    previous,
+                    checkpoint.revision(),
+                    checkpoint.head(),
+                )?;
                 hash_retained(&mut hash, revision, binding, operation, &entry)?;
                 (
                     EntryIdentity {
@@ -525,22 +548,20 @@ pub(in crate::workspace::stock) async fn authenticate_minimum_with_local(
     let mut hash = history_hash(multipart);
     let mut expected = current.head;
     for revision in (lower..=upper).rev() {
-        let id:Vec<u8>=sqlx::query_scalar("SELECT operation_id FROM stock_operations WHERE revision=? AND length(operation_id)=32")
-            .bind(revision as i64).fetch_optional(&mut *connection).await.map_err(|_|OperationError::RecoveryRequired)?.ok_or(OperationError::RecoveryRequired)?;
-        let operation = OperationId::from_bytes(
-            id.try_into()
-                .map_err(|_| OperationError::RecoveryRequired)?,
-        );
+        let operation = operation_at_revision(connection, revision).await?;
         if multipart {
             let mut retained = Box::pin(super::super::ledger::history(
                 connection, input, crypto, binding, authority, operation,
             ))
             .await?
             .ok_or(OperationError::RecoveryRequired)?;
-            if retained.header.revision.get() != revision || Some(retained.header.head) != expected
-            {
-                return Err(WorkspaceError::StaleCheckpoint.into());
-            }
+            require_chain_position(
+                revision,
+                expected,
+                retained.header.revision,
+                Some(retained.header.head),
+            )
+            .map_err(|_| WorkspaceError::StaleCheckpoint)?;
             if revision == minimum.revision().get() && expected != minimum.head() {
                 return Err(WorkspaceError::StaleCheckpoint.into());
             }
@@ -568,11 +589,13 @@ pub(in crate::workspace::stock) async fn authenticate_minimum_with_local(
             .await?
             .ok_or(OperationError::RecoveryRequired)?;
         let receipt = &retained.receipt;
-        if receipt.checkpoint().revision().get() != revision
-            || receipt.checkpoint().head() != expected
-        {
-            return Err(WorkspaceError::StaleCheckpoint.into());
-        }
+        require_chain_position(
+            revision,
+            expected,
+            receipt.checkpoint().revision(),
+            receipt.checkpoint().head(),
+        )
+        .map_err(|_| WorkspaceError::StaleCheckpoint)?;
         if revision == minimum.revision().get() && expected != minimum.head() {
             return Err(WorkspaceError::StaleCheckpoint.into());
         }
@@ -788,21 +811,19 @@ async fn authenticate_projected(
     let multipart = matches!(authority.catalog, 7..=20);
     let mut hash = history_hash(multipart);
     for revision in (1..=upper).rev() {
-        let id:Vec<u8>=sqlx::query_scalar("SELECT operation_id FROM stock_operations WHERE revision=? AND length(operation_id)=32").bind(revision as i64).fetch_optional(&mut *connection).await.map_err(|_|OperationError::RecoveryRequired)?.ok_or(OperationError::RecoveryRequired)?;
-        let operation = OperationId::from_bytes(
-            id.try_into()
-                .map_err(|_| OperationError::RecoveryRequired)?,
-        );
+        let operation = operation_at_revision(connection, revision).await?;
         if multipart {
             let retained = Box::pin(super::super::ledger::history(
                 connection, input, crypto, binding, authority, operation,
             ))
             .await?
             .ok_or(OperationError::RecoveryRequired)?;
-            if retained.header.revision.get() != revision || Some(retained.header.head) != expected
-            {
-                return Err(OperationError::RecoveryRequired);
-            }
+            require_chain_position(
+                revision,
+                expected,
+                retained.header.revision,
+                Some(retained.header.head),
+            )?;
             retained.hash(&mut hash)?;
             let matched = match &projected {
                 Projection::Pool(id, observed) => retained
@@ -832,11 +853,8 @@ async fn authenticate_projected(
         let retained = read_operation(connection, input, crypto, binding, operation)
             .await?
             .ok_or(OperationError::RecoveryRequired)?;
-        if retained.receipt.checkpoint().revision().get() != revision
-            || retained.receipt.checkpoint().head() != expected
-        {
-            return Err(OperationError::RecoveryRequired);
-        }
+        let checkpoint = retained.receipt.checkpoint();
+        require_chain_position(revision, expected, checkpoint.revision(), checkpoint.head())?;
         hash_retained(&mut hash, revision, binding, operation, &retained)?;
         if projected.matches(&retained.receipt)? {
             return Ok(MinimumProof {
