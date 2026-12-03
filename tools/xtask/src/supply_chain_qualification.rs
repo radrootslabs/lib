@@ -356,7 +356,6 @@ fn inspect_git_dependencies(
 
 fn validate_exceptions(root: &Path, contract: &Contract) -> Result<(), String> {
     let expected = BTreeSet::from([
-        "CARGO-YANKED-SPIN-0.9.8".to_owned(),
         "RUSTSEC-2024-0384".to_owned(),
         "RUSTSEC-2024-0421".to_owned(),
     ]);
@@ -390,13 +389,6 @@ fn validate_exceptions(root: &Path, contract: &Contract) -> Result<(), String> {
                     && exception.affected_version == "0.5.0"
                     && exception.classification == "vulnerability"
                     && exception.remove_when == "nostr >=0.45.0 stable"
-            }
-            "CARGO-YANKED-SPIN-0.9.8" => {
-                exception.package == "spin"
-                    && exception.affected_version == "0.9.8"
-                    && exception.classification == "yanked"
-                    && exception.remove_when
-                        == "sqlx no longer resolves flume 0.12.0 with spin 0.9.8"
             }
             _ => false,
         };

@@ -32,15 +32,6 @@ classification = "vulnerability"
 mitigation = "radroots_transport_nostr canonicalizes every relay URL with url >=2.5.4 before upstream Nostr receives it."
 remove_when = "nostr >=0.45.0 stable"
 
-[[advisory_exception]]
-id = "CARGO-YANKED-SPIN-0.9.8"
-package = "spin"
-affected_version = "0.9.8"
-introduced_by = "sqlx 0.9.0 via flume 0.12.0"
-classification = "yanked"
-mitigation = "The package has no RustSec vulnerability; the gate rejects every yanked name/version except this exact transitive dependency."
-remove_when = "sqlx no longer resolves flume 0.12.0 with spin 0.9.8"
-
 [[git_source]]
 url = "https://github.com/nostrdevkit/nostr.git"
 revision = "de3031aa99986eb29b3f34580355f9a099e4c927"
