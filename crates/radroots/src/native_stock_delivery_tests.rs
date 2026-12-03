@@ -93,11 +93,10 @@ async fn obtained_outer_is_retained_through_statement_and_commit_failure_and_clo
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_delivers_original_stock_outers_through_actual_loopback_transport() {
-    use super::{acknowledge_loopback_subscription, connect_stock_loopback_relays};
-    use futures::{SinkExt, StreamExt};
-    use radroots_transport_nostr::{
-        Config, RelayAccess, RelayEndpoint, RelayProfile, RelayProfileKind, RelayUrlPolicy,
+    use super::{
+        acknowledge_loopback_subscription, connect_stock_loopback_relays, stock_loopback_config,
     };
+    use futures::{SinkExt, StreamExt};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use tokio::sync::oneshot;
     use tokio_tungstenite::{accept_async, tungstenite::Message};
@@ -199,17 +198,7 @@ async fn recovery_delivers_original_stock_outers_through_actual_loopback_transpo
     let (finish_partial, observe_partial) = oneshot::channel();
     let accepted = tokio::spawn(relay(first_relay, originals.clone(), 0, observe_accepted));
     let partial = tokio::spawn(relay(second_relay, originals.clone(), 2, observe_partial));
-    let config = Config::from_profile(
-        RelayProfile::explicit(
-            RelayProfileKind::Simulator,
-            uris.iter().map(|uri| {
-                RelayEndpoint::new(uri, RelayUrlPolicy::Local, RelayAccess::ReadWrite).unwrap()
-            }),
-        )
-        .unwrap(),
-    )
-    .with_timeouts(1000, 1000, 500)
-    .unwrap();
+    let config = stock_loopback_config(&uris);
     // Real transport uses advancing UTC; only this injected test clock follows
     // it. Retained source events, S and original outers remain unchanged.
     r.clock.enable_realtime();
