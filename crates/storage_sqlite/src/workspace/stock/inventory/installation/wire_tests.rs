@@ -81,3 +81,50 @@ fn initial_installation_wire_rejects_null_extensions_and_keeps_its_exact_shape()
     let retained: Body = crate::workspace::stock::closed_record(&bytes).unwrap();
     assert_eq!(serde_json::to_vec(&retained).unwrap(), bytes);
 }
+
+#[test]
+fn installation_effect_conserves_stock_and_requires_an_admitted_delta_and_version() {
+    let ticks = |value| StockTicks::new(value).unwrap();
+    let pool = PoolId::from_bytes([1; 32]);
+    let unit = PoolUnit::new(MeasurementUnit::Each, 0).unwrap();
+    let initial = PoolBalances::new(
+        ticks(10),
+        PhysicalBalances {
+            available: ticks(5),
+            preparatory_hold: ticks(2),
+            committed_hold: ticks(3),
+            ..PhysicalBalances::ZERO
+        },
+    )
+    .unwrap();
+    let before = PoolSnapshot::new(pool, unit, initial, Sequence::new(1).unwrap());
+
+    let installed = after(before, ticks(2), ticks(3)).unwrap();
+    let physical = installed.balances().physical();
+    assert_eq!(installed.id(), pool);
+    assert_eq!(installed.unit(), unit);
+    assert_eq!(installed.version().get(), 2);
+    assert_eq!(installed.balances().introduced(), ticks(10));
+    assert_eq!(physical.available, ticks(8));
+    assert_eq!(physical.preparatory_hold, StockTicks::ZERO);
+    assert_eq!(physical.committed_hold, ticks(2));
+
+    let released = after(before, StockTicks::ZERO, ticks(3)).unwrap();
+    assert_eq!(released.balances().physical().available, ticks(8));
+    assert_eq!(released.balances().physical().preparatory_hold, ticks(2));
+    assert_eq!(
+        released.balances().physical().committed_hold,
+        StockTicks::ZERO
+    );
+    for (quantity, released) in [(0, 0), (3, 0), (0, 4)] {
+        assert!(matches!(
+            after(before, ticks(quantity), ticks(released)),
+            Err(OperationError::RecoveryRequired)
+        ));
+    }
+    let exhausted = PoolSnapshot::new(pool, unit, initial, Sequence::new(i64::MAX as u64).unwrap());
+    assert!(matches!(
+        after(exhausted, ticks(1), StockTicks::ZERO),
+        Err(OperationError::Workspace(WorkspaceError::Capacity))
+    ));
+}

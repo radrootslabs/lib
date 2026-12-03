@@ -323,6 +323,13 @@ mod tests {
     fn retained_loss_quantity_refuses_duplicate_allocations_and_excess_totals() {
         let one = StockTicks::new(1).unwrap();
         let first = loss(1, one, one);
+        let mut separate_line = first.clone();
+        separate_line.line = AgreementLineId::from_bytes([42; 32]);
+        assert_eq!(quantity(&[]).unwrap(), StockTicks::ZERO);
+        assert_eq!(
+            quantity(&[first.clone(), separate_line]).unwrap(),
+            StockTicks::new(2).unwrap()
+        );
         let mut same_allocation = first.clone();
         same_allocation.installation = OperationId::from_bytes([42; 32]);
         assert!(matches!(
