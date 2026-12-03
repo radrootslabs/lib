@@ -1,7 +1,6 @@
 //! Explicit per-operation business scopes. Preparation is untrusted data;
 //! only an authenticated administrative transaction can issue these scopes.
-#[cfg(test)]
-mod tests;
+
 use super::*;
 use radroots_domain::{ActorRole, CommandDigest, OperationId, OrderId, UnixSeconds};
 use radroots_protocol::command::CapturedStockCommitment;
@@ -820,3 +819,6 @@ impl NativeWorkspace {
             .await
     }
 }
+
+#[cfg(test)]
+mod tests;

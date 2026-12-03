@@ -1529,9 +1529,6 @@ impl radroots_storage::inventory::InventoryStore for NativeWorkspace {
     }
 }
 
-#[cfg(test)]
-mod tests;
-
 fn closed_record<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T, WorkspaceError> {
     if bytes.len() > 16 * 1024
         || bytes.iter().copied().find(|b| !b.is_ascii_whitespace()) != Some(b'{')
@@ -1588,3 +1585,6 @@ fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     }
     deserializer.deserialize_map(Object(std::marker::PhantomData))
 }
+
+#[cfg(test)]
+mod tests;

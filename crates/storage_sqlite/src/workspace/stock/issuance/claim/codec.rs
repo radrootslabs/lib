@@ -120,6 +120,63 @@ fn validate_metadata(
     Ok(())
 }
 
+impl Retained {
+    pub(in crate::workspace::stock) fn identity(&self) -> EntryIdentity {
+        self.report.entry
+    }
+    pub(in crate::workspace::stock) async fn confirm(
+        &self,
+        connection: &mut SqliteConnection,
+    ) -> Result<(), OperationError> {
+        ledger::confirm_header(connection, &self.frame.header, &self.frame.protected).await?;
+        ledger::confirm_parts(
+            connection,
+            self.frame.header.actor,
+            self.frame.header.operation,
+            self.frame.parts_witness,
+            self.frame.header.parts,
+        )
+        .await?;
+        self.projection
+            .confirm(
+                connection,
+                self.frame.header.actor.participant(),
+                self.frame.header.operation,
+            )
+            .await?;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM stock_movements WHERE actor=? AND operation_id=?",
+        )
+        .bind(self.frame.header.actor.participant().as_bytes().as_slice())
+        .bind(self.frame.header.operation.as_bytes().as_slice())
+        .fetch_one(connection)
+        .await
+        .map_err(|_| OperationError::RecoveryRequired)?;
+        if count != 0 {
+            return Err(OperationError::RecoveryRequired);
+        }
+        Ok(())
+    }
+    pub(in crate::workspace::stock) fn into_history(self) -> ledger::HistoryEntry {
+        ledger::HistoryEntry {
+            deficit: None,
+            delivery: None,
+            envelope: None,
+            aborted: None,
+            preparation: None,
+            local_record: None,
+            installation: None,
+            header: self.frame.header,
+            protected: self.frame.protected,
+            parts_witness: self.frame.parts_witness,
+            pools: vec![],
+            mapping: None,
+            movements: vec![],
+            signing: Some(self.projection),
+        }
+    }
+}
+
 #[cfg(test)]
 pub(in crate::workspace::stock) async fn verify_metadata_regressions(
     connection: &mut SqliteConnection,
@@ -200,60 +257,4 @@ pub(in crate::workspace::stock) async fn verify_metadata_regressions(
         );
     }
     validate(&frame.header, &body).unwrap();
-}
-impl Retained {
-    pub(in crate::workspace::stock) fn identity(&self) -> EntryIdentity {
-        self.report.entry
-    }
-    pub(in crate::workspace::stock) async fn confirm(
-        &self,
-        connection: &mut SqliteConnection,
-    ) -> Result<(), OperationError> {
-        ledger::confirm_header(connection, &self.frame.header, &self.frame.protected).await?;
-        ledger::confirm_parts(
-            connection,
-            self.frame.header.actor,
-            self.frame.header.operation,
-            self.frame.parts_witness,
-            self.frame.header.parts,
-        )
-        .await?;
-        self.projection
-            .confirm(
-                connection,
-                self.frame.header.actor.participant(),
-                self.frame.header.operation,
-            )
-            .await?;
-        let count: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM stock_movements WHERE actor=? AND operation_id=?",
-        )
-        .bind(self.frame.header.actor.participant().as_bytes().as_slice())
-        .bind(self.frame.header.operation.as_bytes().as_slice())
-        .fetch_one(connection)
-        .await
-        .map_err(|_| OperationError::RecoveryRequired)?;
-        if count != 0 {
-            return Err(OperationError::RecoveryRequired);
-        }
-        Ok(())
-    }
-    pub(in crate::workspace::stock) fn into_history(self) -> ledger::HistoryEntry {
-        ledger::HistoryEntry {
-            deficit: None,
-            delivery: None,
-            envelope: None,
-            aborted: None,
-            preparation: None,
-            local_record: None,
-            installation: None,
-            header: self.frame.header,
-            protected: self.frame.protected,
-            parts_witness: self.frame.parts_witness,
-            pools: vec![],
-            mapping: None,
-            movements: vec![],
-            signing: Some(self.projection),
-        }
-    }
 }

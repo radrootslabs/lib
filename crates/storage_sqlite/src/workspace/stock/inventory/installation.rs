@@ -6,8 +6,7 @@ use radroots_domain::{OrderId, PublicKey, RecordId, stock::StockTicks};
 use std::collections::BTreeMap;
 mod codec;
 mod projection;
-#[cfg(test)]
-mod wire_tests;
+
 pub(in crate::workspace::stock) use codec::{Retained, read_entry};
 pub(in crate::workspace::stock) use projection::{Projection, raw_projection};
 
@@ -664,3 +663,6 @@ impl NativeWorkspace {
             .await
     }
 }
+
+#[cfg(test)]
+mod wire_tests;
