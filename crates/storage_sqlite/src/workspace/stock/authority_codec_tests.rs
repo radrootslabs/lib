@@ -210,6 +210,43 @@ fn retained_authority_records_admit_each_empty_checkpoint_wire_shape() {
 }
 
 #[test]
+fn retained_authority_encoding_requires_each_catalog_checkpoint() {
+    type AuthorityChange = fn(&mut Authority);
+    let changes: &[(i64, i64, &str, AuthorityChange)] = &[
+        (4, schema::CURRENT, "inventory", |authority| {
+            authority.inventory = None
+        }),
+        (4, schema::CURRENT, "authorization", |authority| {
+            authority.authorization = None
+        }),
+        (6, schema::CURRENT, "private source", |authority| {
+            authority.sources = None
+        }),
+        (8, schema::CURRENT, "public source", |authority| {
+            authority.public_sources = None
+        }),
+        (5, schema::CURRENT, "mapping tally", |authority| {
+            authority.inventory.as_mut().unwrap().mappings = None
+        }),
+        (7, schema::CURRENT, "order tally", |authority| {
+            authority.inventory.as_mut().unwrap().orders = None
+        }),
+    ];
+    for (first, last, field, change) in changes {
+        for catalog in *first..=*last {
+            let mut authority = fixture(catalog);
+            authority.encode().unwrap();
+            change(&mut authority);
+            assert_eq!(
+                authority.encode().err(),
+                Some(WorkspaceError::RecoveryRequired),
+                "catalog {catalog}, {field}"
+            );
+        }
+    }
+}
+
+#[test]
 fn authority_codec_refuses_foreign_catalog_state_and_unbounded_records() {
     let mut legacy = fixture(3);
     let bytes = legacy.encode().unwrap();

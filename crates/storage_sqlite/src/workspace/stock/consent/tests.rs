@@ -164,6 +164,63 @@ fn committed(outcome: StockConsentOutcome) -> StockConsentReceipt {
 }
 
 #[tokio::test]
+async fn consent_capture_keeps_the_original_grant_and_approval_window() {
+    let r = Rig::new().await;
+    let command = r.command(&r.binding, 0x30);
+    let mut wire: serde_json::Value = serde_json::from_slice(command.protected_wire()).unwrap();
+    let original: CapturedStockCommitment = command.into();
+    let namespace = SellerAuthoritySelection::from_attachment(&r.input);
+    let subject = r.binding.input().grant_id();
+    let mode = StockConsentMode::ExecuteAndRecover;
+    let deadline = UnixSeconds::new(150).unwrap();
+    validate_capture(&namespace, subject, mode, deadline, &original).unwrap();
+
+    for expires in [0, 151] {
+        assert!(matches!(
+            validate_capture(
+                &namespace,
+                subject,
+                mode,
+                UnixSeconds::new(expires).unwrap(),
+                &original,
+            ),
+            Err(OperationError::InvalidCommand)
+        ));
+    }
+    assert!(matches!(
+        validate_capture(
+            &namespace,
+            GrantId::from_bytes([0x9a; 32]),
+            mode,
+            deadline,
+            &original,
+        ),
+        Err(OperationError::InvalidCommand)
+    ));
+
+    wire["context"]["approval"]["expires_at"] = serde_json::json!("149");
+    let shorter: CapturedStockCommitment =
+        CapturedOrderAcceptance::parse(&serde_json::to_vec(&wire).unwrap())
+            .unwrap()
+            .into();
+    assert!(matches!(
+        validate_capture(&namespace, subject, mode, deadline, &shorter),
+        Err(OperationError::InvalidCommand)
+    ));
+
+    wire["context"]["approval"] = serde_json::Value::Null;
+    let unapproved: CapturedStockCommitment =
+        CapturedOrderAcceptance::parse(&serde_json::to_vec(&wire).unwrap())
+            .unwrap()
+            .into();
+    assert!(matches!(
+        validate_capture(&namespace, subject, mode, deadline, &unapproved),
+        Err(OperationError::UnverifiedApproval)
+    ));
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn retained_catalog_cannot_mint_initial_consent_for_captured_replacement_terms() {
     for catalog in [9, 19] {
         let r = Rig::with_catalog(Some(catalog)).await;
