@@ -247,6 +247,48 @@ fn retained_authority_encoding_requires_each_catalog_checkpoint() {
 }
 
 #[test]
+fn retained_authority_encoding_rejects_fields_outside_its_exact_catalog() {
+    type AuthorityChange = fn(&mut Authority);
+    let cases: &[(i64, i64, &str, AuthorityChange)] = &[
+        (1, 1, "future inventory in enrollment", |authority| {
+            authority.inventory = fixture(2).inventory
+        }),
+        (2, 3, "missing original inventory", |authority| {
+            authority.inventory = None
+        }),
+        (1, 3, "future authorization", |authority| {
+            authority.authorization = fixture(4).authorization
+        }),
+        (1, 5, "future private source", |authority| {
+            authority.sources = fixture(6).sources
+        }),
+        (2, 6, "future order tally", |authority| {
+            authority.inventory.as_mut().unwrap().orders = Some(sequence(1))
+        }),
+    ];
+    for (first, last, field, change) in cases {
+        for catalog in *first..=*last {
+            let mut authority = fixture(catalog);
+            authority.encode().unwrap();
+            change(&mut authority);
+            assert_eq!(
+                authority.encode().err(),
+                Some(WorkspaceError::RecoveryRequired),
+                "catalog {catalog}, {field}"
+            );
+        }
+    }
+    let mut enrollment = fixture(1);
+    for unsupported in [-1, 0, schema::CURRENT + 1, i64::MAX] {
+        enrollment.catalog = unsupported;
+        assert_eq!(
+            enrollment.encode().err(),
+            Some(WorkspaceError::RecoveryRequired)
+        );
+    }
+}
+
+#[test]
 fn authority_codec_refuses_foreign_catalog_state_and_unbounded_records() {
     let mut legacy = fixture(3);
     let bytes = legacy.encode().unwrap();

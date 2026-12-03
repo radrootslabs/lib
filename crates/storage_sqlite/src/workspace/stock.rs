@@ -322,7 +322,7 @@ impl From<InventoryCheckpointUnified> for InventoryCheckpoint {
 }
 impl InventoryCheckpoint {
     fn legacy(self) -> Result<InventoryCheckpointLegacy, WorkspaceError> {
-        if self.mappings.is_some() {
+        if self.mappings.is_some() || self.orders.is_some() {
             return Err(WorkspaceError::RecoveryRequired);
         }
         Ok(InventoryCheckpointLegacy {
@@ -333,6 +333,9 @@ impl InventoryCheckpoint {
         })
     }
     fn current(self) -> Result<InventoryCheckpointCurrent, WorkspaceError> {
+        if self.orders.is_some() {
+            return Err(WorkspaceError::RecoveryRequired);
+        }
         Ok(InventoryCheckpointCurrent {
             revision: self.revision,
             pools: self.pools,
@@ -450,7 +453,10 @@ struct AuthorityV8 {
 }
 impl Authority {
     fn encode(&self) -> Result<zeroize::Zeroizing<Vec<u8>>, WorkspaceError> {
-        if !matches!(self.catalog, 8..=20) && self.public_sources.is_some() {
+        if (self.catalog < 4 && self.authorization.is_some())
+            || (self.catalog < 6 && self.sources.is_some())
+            || (!matches!(self.catalog, 8..=20) && self.public_sources.is_some())
+        {
             return Err(WorkspaceError::RecoveryRequired);
         }
         if matches!(self.catalog, 8..=20) {
@@ -560,20 +566,21 @@ impl Authority {
             }
             return Ok(zeroize::Zeroizing::new(bytes));
         }
-        let bytes = match self.inventory {
-            None => serde_json::to_vec(&AuthorityV1 {
+        let bytes = match (self.catalog, self.inventory) {
+            (1, None) => serde_json::to_vec(&AuthorityV1 {
                 version: 1,
                 input: self.input.clone(),
                 transaction: self.transaction,
                 revocation: self.revocation,
             }),
-            Some(inventory) => serde_json::to_vec(&InventoryAuthorityWire {
+            (2 | 3, Some(inventory)) => serde_json::to_vec(&InventoryAuthorityWire {
                 version: self.catalog as u8,
                 input: self.input.clone(),
                 transaction: self.transaction,
                 revocation: self.revocation,
                 inventory: inventory.legacy()?,
             }),
+            _ => return Err(WorkspaceError::RecoveryRequired),
         }
         .map_err(|_| WorkspaceError::StorageFailure)?;
         Ok(zeroize::Zeroizing::new(bytes))
