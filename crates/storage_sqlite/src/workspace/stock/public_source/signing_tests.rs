@@ -166,6 +166,44 @@ async fn signing_codec_preserves_the_original_issuance_window() {
 }
 
 #[tokio::test]
+async fn retained_signing_frames_require_original_preparation_and_exact_issuance_wire() {
+    use crate::workspace::stock::signing_plan::codec;
+
+    let r = Rig::new().await;
+    let (_, receipt) = prepared(&r).await;
+    let original = bound(bind(&r, &receipt, 42).await.unwrap());
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(r.path.join("stock_execution_v1.sqlite"))
+        .foreign_keys(true);
+    let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
+    let entry: Vec<u8> = sqlx::query_scalar(
+        "SELECT operation_id FROM stock_operations WHERE actor=? AND family=3 AND related_operation=?",
+    )
+    .bind(r.enrollment.input().participant().as_bytes().as_slice())
+    .bind(receipt.attempt().operation_id().as_bytes().as_slice())
+    .fetch_one(&mut connection)
+    .await
+    .unwrap();
+    codec::verify_retained_wire(
+        &mut connection,
+        r.enrollment.input(),
+        &r.fixture.crypto(),
+        OperationId::from_bytes(entry.try_into().unwrap()),
+    )
+    .await;
+    connection.close().await.unwrap();
+    let recovered = retained(&r, &receipt).await.unwrap().unwrap();
+    assert_eq!(recovered.attempt(), original.attempt());
+    assert_eq!(recovered.checkpoint(), original.checkpoint());
+    assert_eq!(recovered.intent_digests(), original.intent_digests());
+    assert_eq!(
+        recovered.plan().protected_wire(),
+        original.plan().protected_wire()
+    );
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn fresh_t1_refuses_damaged_current_pool_backing() {
     let r = Rig::new().await;
     let (_, receipt) = prepared(&r).await;
