@@ -7,6 +7,7 @@ mod obtained;
 use obtained::Obtained;
 
 use super::{HostBound, HostFuture, Shared, SignerSession};
+use crate::OperationContext;
 use alloc::{string::String, vec::Vec};
 use core::num::NonZeroU64;
 use radroots_domain::{PublicKey, UnixSeconds};
@@ -109,6 +110,18 @@ pub(super) struct SigningResources {
 pub(super) enum RunMode {
     Command,
     Resume,
+}
+impl RunMode {
+    pub(super) fn acceptance_read_context(
+        self,
+        operation: radroots_domain::OperationId,
+    ) -> OperationContext {
+        match self {
+            // Command callers have already confirmed matching preparation or abort.
+            Self::Command => OperationContext::retained(operation),
+            Self::Resume => OperationContext::admission_unknown(operation),
+        }
+    }
 }
 pub(super) enum CommandFailure {
     Retained(crate::Error),

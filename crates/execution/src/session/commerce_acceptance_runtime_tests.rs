@@ -21,7 +21,9 @@ impl AcceptanceStore for RetainedStore {
         proof: &'a AttachmentProof,
     ) -> HostFuture<'a, Result<Box<dyn AcceptanceSnapshot>, OperationError>> {
         assert_eq!(proof.with_secret(|value| *value), [24; 32]);
-        let view = self.views.lock().unwrap().pop_front().unwrap();
+        let Some(view) = self.views.lock().unwrap().pop_front() else {
+            return Box::pin(async { Err(OperationError::MissingHistory) });
+        };
         assert_eq!(view.original.attempt().operation_id(), selection.operation);
         Box::pin(async move { Ok(Box::new(view) as Box<dyn AcceptanceSnapshot>) })
     }
@@ -58,6 +60,7 @@ fn run(
     selection: AcceptanceSelection,
     store: Shared<RetainedStore>,
     online: bool,
+    mode: RunMode,
 ) -> crate::ExecutionResult<AcceptanceStatus> {
     let runtime = CommandRuntime::new(Shared::new(FixedRoute {
         online,
@@ -75,7 +78,7 @@ fn run(
         selection,
         &AttachmentProof::from_protected_input(&[24; 32]).unwrap(),
         resources,
-        RunMode::Command,
+        mode,
     ))
 }
 
@@ -127,7 +130,7 @@ fn offline_acceptance_only_observes_installation_for_an_exact_confirmed_peer_rec
             installed: Mutex::new(vec![]),
         });
         let operation = selection.operation;
-        let result = run(selection, store.clone(), false);
+        let result = run(selection, store.clone(), false, RunMode::Command);
         if exact {
             assert_eq!(result.unwrap().installation(), Some(installed));
         } else {
@@ -166,7 +169,7 @@ fn acceptance_without_a_signer_stops_at_unbound_or_newly_aborted_history() {
             installation: Mutex::new(None),
             installed: Mutex::new(vec![]),
         });
-        let status = run(selection, store.clone(), true).unwrap();
+        let status = run(selection, store.clone(), true, RunMode::Command).unwrap();
         assert_eq!(status.aborted(), aborted_after_read);
         assert!(status.installation().is_none());
         assert!(store.views.lock().unwrap().is_empty());
@@ -188,9 +191,39 @@ fn newly_observed_peer_does_not_advance_past_an_uncertain_installation() {
         installed: Mutex::new(vec![]),
     });
     let operation = selection.operation;
-    let error = run(selection, store.clone(), true).unwrap_err();
+    let error = run(selection, store.clone(), true, RunMode::Command).unwrap_err();
     assert_eq!(error.code(), crate::Code::RecoveryRequired);
     assert_eq!(error.context().operation_id(), Some(operation));
     assert!(store.views.lock().unwrap().is_empty());
+    assert_eq!(*store.installed.lock().unwrap(), [operation]);
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_reports_unknown_admission_until_resume_authenticates_its_first_snapshot() {
+    let (selection, _) = fixture();
+    let operation = selection.operation;
+    let store = Shared::new(RetainedStore {
+        views: Mutex::new(VecDeque::new()),
+        installation: Mutex::new(None),
+        installed: Mutex::new(vec![]),
+    });
+    let error = run(selection, store.clone(), true, RunMode::Resume).unwrap_err();
+    assert_eq!(error.code(), crate::Code::MissingHistory);
+    assert_eq!(error.context().operation_id(), Some(operation));
+    assert_eq!(error.context().admission(), crate::Admission::Unknown);
+    assert!(store.installed.lock().unwrap().is_empty());
+
+    let (selection, mut observed, _) = installed_fixture();
+    let original = observed.installation.take().unwrap().attempt;
+    let store = Shared::new(RetainedStore {
+        views: Mutex::new(VecDeque::from([observed])),
+        installation: Mutex::new(Some(AcceptanceInstallationOutcome::Unknown(original))),
+        installed: Mutex::new(vec![]),
+    });
+    let error = run(selection, store.clone(), true, RunMode::Resume).unwrap_err();
+    assert_eq!(error.code(), crate::Code::RecoveryRequired);
+    assert_eq!(error.context().operation_id(), Some(operation));
+    assert_eq!(error.context().admission(), crate::Admission::Confirmed);
     assert_eq!(*store.installed.lock().unwrap(), [operation]);
 }

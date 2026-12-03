@@ -175,7 +175,7 @@ impl<H: SessionHost + 'static> ClientSession<H> {
     ) -> crate::Result<AcceptanceStatus> {
         self.run_stock(
             scope,
-            OperationContext::retained(operation),
+            OperationContext::admission_unknown(operation),
             move |binding, proof| {
                 Box::pin(async move {
                     let selection = AcceptanceSelection {
@@ -235,13 +235,13 @@ impl<H: SessionHost + 'static> ClientSession<H> {
                             .run_acceptance(store, inventory, selection, &proof, resources, mode)
                             .await
                     } else {
-                        let retained = OperationContext::retained(operation);
+                        let observation = mode.acceptance_read_context(operation);
                         let view = store
                             .snapshot(selection.clone(), &proof)
                             .await
-                            .map_err(|e| Error::operation(e, retained))?;
+                            .map_err(|e| Error::operation(e, observation))?;
                         crate::session::commerce::observe(&selection, view.as_ref())
-                            .map_err(|e| Error::operation(e, retained).into())
+                            .map_err(|e| Error::operation(e, observation).into())
                     }
                 })
             },

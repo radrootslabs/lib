@@ -65,14 +65,27 @@ fn acceptance() -> AcceptOrderInput {
     )
 }
 
-struct NoAfterAdmission;
-impl AcceptanceStore for NoAfterAdmission {
+enum HistoryPort {
+    Unreachable,
+    Missing,
+}
+impl AcceptanceStore for HistoryPort {
     fn snapshot<'a>(
         &'a self,
-        _: AcceptanceSelection,
-        _: &'a AttachmentProof,
+        selection: AcceptanceSelection,
+        proof: &'a AttachmentProof,
     ) -> HostFuture<'a, Result<Box<dyn AcceptanceSnapshot>, OperationError>> {
-        panic!("the pending admission must return before the owned continuation")
+        match self {
+            Self::Unreachable => {
+                panic!("the pending admission must return before the owned continuation")
+            }
+            Self::Missing => {
+                assert_eq!(proof.with_secret(|value| *value), [7; 32]);
+                assert_eq!(selection.operation, operation());
+                assert_eq!(selection.digest, digest());
+                Box::pin(async { Err(OperationError::MissingHistory) })
+            }
+        }
     }
     fn bind<'a>(
         &'a self,
@@ -134,7 +147,7 @@ fn commerce_entrypoints_preserve_uncertain_original_admission_without_dispatch()
         let foreign = WorkspaceSession::attach(store.clone(), input(5), proof())
             .await
             .unwrap();
-        let executor = Shared::new(NoAfterAdmission);
+        let executor = Shared::new(HistoryPort::Unreachable);
         let terms = || {
             InstallTermsInput::new(
                 RecordId::from_bytes([87; 32]),
@@ -235,6 +248,63 @@ fn commerce_entrypoints_preserve_uncertain_original_admission_without_dispatch()
         assert_eq!(calls[1].0, operation());
         assert_ne!(calls[0].1, calls[1].1);
         client.close().await.unwrap();
+    });
+}
+
+#[test]
+fn a_missing_stock_snapshot_does_not_confirm_original_admission() {
+    block_on(async {
+        let store = selected_store();
+        let tasks = Shared::new(Tasks::default());
+        let client = ClientSession::new_with_task_host(
+            Host,
+            core::num::NonZeroU16::new(8).unwrap(),
+            tasks.clone(),
+        );
+        let scope = client
+            .attach_workspace(store.clone(), input(5), proof())
+            .await
+            .unwrap();
+        client.start().await.unwrap();
+        let port = Shared::new(HistoryPort::Missing);
+        let mut status = Box::pin(client.stock_acceptance_status(
+            port.clone(),
+            &scope,
+            minimum(&scope),
+            operation(),
+            digest(),
+        ));
+        assert!(futures::poll!(status.as_mut()).is_pending());
+        let job = tasks.queued.lock().unwrap().pop().unwrap();
+        job.await;
+        let status = status.await.unwrap_err();
+
+        let mut resume = Box::pin(client.resume_stock_acceptance(
+            store.clone(),
+            port,
+            &scope,
+            minimum(&scope),
+            operation(),
+            digest(),
+        ));
+        assert!(futures::poll!(resume.as_mut()).is_pending());
+        let job = tasks.queued.lock().unwrap().pop().unwrap();
+        job.await;
+        let resume = resume.await.unwrap_err();
+        assert_eq!([status.code(), resume.code()], [Code::MissingHistory; 2]);
+        assert_eq!(
+            [
+                status.context().operation_id(),
+                resume.context().operation_id()
+            ],
+            [Some(operation()); 2]
+        );
+        assert!(store.calls.lock().unwrap().is_empty());
+        client.close().await.unwrap();
+        assert_eq!(
+            [status.context().admission(), resume.context().admission()],
+            [radroots_execution::Admission::Unknown; 2],
+        );
     });
 }
 

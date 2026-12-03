@@ -199,13 +199,15 @@ impl CommandRuntime {
         resources: SigningResources,
         mode: RunMode,
     ) -> crate::ExecutionResult<AcceptanceStatus> {
-        let retained = OperationContext::retained(selection.operation);
-        let fail = |e| crate::ExecutionFailure::from(Error::operation(e, retained));
+        let initial = mode.acceptance_read_context(selection.operation);
         let mut snapshot = store
             .snapshot(selection.clone(), proof)
             .await
-            .map_err(fail)?;
-        let mut status = observe(&selection, snapshot.as_ref()).map_err(fail)?;
+            .map_err(|e| Error::operation(e, initial))?;
+        let mut status =
+            observe(&selection, snapshot.as_ref()).map_err(|e| Error::operation(e, initial))?;
+        let retained = OperationContext::retained(selection.operation);
+        let fail = |e| crate::ExecutionFailure::from(Error::operation(e, retained));
         if !snapshot.aborted()
             && snapshot.installation().is_none()
             && snapshot.recipients().iter().any(|v| {
