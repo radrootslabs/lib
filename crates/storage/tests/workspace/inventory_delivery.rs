@@ -1,4 +1,6 @@
 //! Synthetic report shape only; actual stock linkage is a native-store duty.
+#[path = "inventory_delivery_report_tests.rs"]
+mod report_tests;
 use super::*;
 use radroots_storage::{
     command::{DeliveryIntent, DeliveryObservationKind},
