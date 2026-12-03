@@ -95,6 +95,44 @@ pub(in crate::workspace::stock) async fn read_entry(
         Box::pin(read_frame(connection, input, crypto, frame)).await?,
     ))
 }
+
+fn require_original(
+    header: &ledger::Header,
+    body: &Body,
+    plan: &signing_plan::codec::Retained,
+    original: &super::super::acceptance::codec::Retained,
+) -> Result<(), OperationError> {
+    if header.related_operation != Some(body.operation)
+        || header.order != Some(original.receipt.order_id())
+        || header.actor.participant() != original.frame.header.actor.participant()
+        || header.digest != original.frame.header.digest
+        || header.revision <= plan.frame.header.revision
+        || plan.frame.header.head != body.plan_head
+        || plan.bound.plan().operation_id() != body.operation
+        || plan.bound.plan().command_digest() != header.digest
+        || plan.bound.preparation().rumor().record_id() != body.record
+        || body.installed_at < plan.bound.bound_at()
+    {
+        return Err(OperationError::RecoveryRequired);
+    }
+    Ok(())
+}
+
+fn require_work(
+    work: &Work,
+    plan: &signing_plan::codec::Retained,
+    index: usize,
+) -> Result<(), OperationError> {
+    let recipients = plan.bound.preparation().rumor().recipients();
+    if work.recipient != recipients[index]
+        || work.intent != plan.bound.intent_digests()[index]
+        || work.seal != plan.bound.plan().seals()[index].event_id()
+    {
+        return Err(OperationError::RecoveryRequired);
+    }
+    Ok(())
+}
+
 async fn read_frame(
     connection: &mut SqliteConnection,
     input: &AttachmentInput,
@@ -127,19 +165,7 @@ async fn read_frame(
     .await?
     .ok_or(OperationError::RecoveryRequired)?;
     let header = &frame.header;
-    if header.related_operation != Some(body.operation)
-        || header.order != Some(original.receipt.order_id())
-        || header.actor.participant() != original.frame.header.actor.participant()
-        || header.digest != original.frame.header.digest
-        || header.revision <= plan.frame.header.revision
-        || plan.frame.header.head != body.plan_head
-        || plan.bound.plan().operation_id() != body.operation
-        || plan.bound.plan().command_digest() != header.digest
-        || plan.bound.preparation().rumor().record_id() != body.record
-        || body.installed_at < plan.bound.bound_at()
-    {
-        return Err(OperationError::RecoveryRequired);
-    }
+    require_original(header, &body, &plan, &original)?;
     let sequence = original.commitment_sequence()?;
     if body
         .commit_sequence
@@ -184,15 +210,9 @@ async fn read_frame(
             return Err(OperationError::RecoveryRequired);
         }
     }
-    let recipients = plan.bound.preparation().rumor().recipients();
     let mut peer = false;
     for (index, work) in body.work.iter().enumerate() {
-        if work.recipient != recipients[index]
-            || work.intent != plan.bound.intent_digests()[index]
-            || work.seal != plan.bound.plan().seals()[index].event_id()
-        {
-            return Err(OperationError::RecoveryRequired);
-        }
+        require_work(work, &plan, index)?;
         if let Some(selected) = work.evidence {
             let obtained = Box::pin(selection::open(
                 connection,
@@ -350,6 +370,103 @@ impl Retained {
             movements: self.movements,
             signing: None,
             installation: Some(self.projection),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(in crate::workspace::stock) async fn verify_original_and_work(
+    connection: &mut SqliteConnection,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+    installed: &StockInstallationReceipt,
+) {
+    let operation = installed.entry.operation;
+    let retained = read_entry(connection, input, crypto, operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.receipt.attempt(), installed.attempt());
+    assert_eq!(retained.receipt.checkpoint(), installed.checkpoint());
+    let mut frame = retained.frame;
+    let mut body: Body = super::super::super::closed_record(&frame.body).unwrap();
+    let plan = signing_plan::read_entry(connection, input, crypto, body.plan_entry)
+        .await
+        .unwrap()
+        .unwrap();
+    let original = super::super::acceptance::codec::read(connection, input, crypto, body.operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        read_entry(connection, input, crypto, body.operation)
+            .await
+            .err(),
+        Some(OperationError::RecoveryRequired),
+        "a retained preparation has the wrong family for installation"
+    );
+    assert!(
+        read_entry(
+            connection,
+            input,
+            crypto,
+            OperationId::from_bytes([0xaf; 32])
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    let header = &mut frame.header;
+    let expected = Err(OperationError::RecoveryRequired);
+    require_original(header, &body, &plan, &original).unwrap();
+
+    let related = header
+        .related_operation
+        .replace(OperationId::from_bytes([0xa1; 32]));
+    assert_eq!(require_original(header, &body, &plan, &original), expected);
+    header.related_operation = related;
+    let order = header.order.replace(OrderId::from_bytes([0xa2; 32]));
+    assert_eq!(require_original(header, &body, &plan, &original), expected);
+    header.order = order;
+    let digest = header.digest;
+    header.digest = CommandDigest::from_bytes([0xa3; 32]);
+    assert_eq!(require_original(header, &body, &plan, &original), expected);
+    header.digest = digest;
+    let revision = header.revision;
+    header.revision = plan.frame.header.revision;
+    assert_eq!(require_original(header, &body, &plan, &original), expected);
+    header.revision = revision;
+    let head = body.plan_head;
+    body.plan_head = CheckpointDigest::from_bytes([0xa4; 32]);
+    assert_eq!(require_original(header, &body, &plan, &original), expected);
+    body.plan_head = head;
+    let record = body.record;
+    body.record = RecordId::from_bytes([0xa5; 32]);
+    assert_eq!(require_original(header, &body, &plan, &original), expected);
+    body.record = record;
+    let installed_at = body.installed_at;
+    body.installed_at = UnixSeconds::new(plan.bound.bound_at().get() - 1).unwrap();
+    assert_eq!(require_original(header, &body, &plan, &original), expected);
+    body.installed_at = installed_at;
+    require_original(header, &body, &plan, &original).unwrap();
+
+    for (index, work) in body.work.iter().enumerate() {
+        require_work(work, &plan, index).unwrap();
+        for changed in [
+            Work {
+                recipient: body.work[1 - index].recipient,
+                ..*work
+            },
+            Work {
+                intent: body.work[1 - index].intent,
+                ..*work
+            },
+            Work {
+                seal: body.work[1 - index].seal,
+                ..*work
+            },
+        ] {
+            assert_eq!(require_work(&changed, &plan, index), expected);
         }
     }
 }

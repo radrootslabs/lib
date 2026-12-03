@@ -666,3 +666,5 @@ impl NativeWorkspace {
 
 #[cfg(test)]
 mod wire_tests;
+#[cfg(test)]
+pub(in crate::workspace::stock) use codec::verify_original_and_work;

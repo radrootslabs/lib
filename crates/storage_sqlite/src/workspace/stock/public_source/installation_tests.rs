@@ -59,6 +59,24 @@ fn peer(r: &Rig, receipt: &StockAcceptanceReceipt) -> PublicKey {
         .find(|recipient| **recipient != r.enrollment.input().participant())
         .unwrap()
 }
+#[tokio::test]
+async fn retained_installation_keeps_original_preparation_plan_and_recipient_work() {
+    let r = Rig::new().await;
+    let receipt = ready(&r).await;
+    retain(&r, &receipt, peer(&r, &receipt)).await;
+    let installation = installed(install(&r, &receipt).await.unwrap());
+    let mut db = database(&r).await;
+    crate::workspace::stock::inventory::installation::verify_original_and_work(
+        &mut db,
+        r.enrollment.input(),
+        &r.fixture.crypto(),
+        &installation,
+    )
+    .await;
+    db.close().await.unwrap();
+    r.store.close().await.unwrap();
+}
+
 async fn balances(r: &Rig, id: u8, available: u64, preparatory: u64, committed: u64, version: u64) {
     let value = r
         .store
