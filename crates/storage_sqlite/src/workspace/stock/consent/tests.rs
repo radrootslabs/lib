@@ -165,6 +165,9 @@ fn committed(outcome: StockConsentOutcome) -> StockConsentReceipt {
 
 #[tokio::test]
 async fn consent_capture_keeps_the_original_grant_and_approval_window() {
+    use radroots_domain::{ApprovalIntentDigest, PublicKey, RouteDigest};
+    use serde_json::{Value, json};
+
     let r = Rig::new().await;
     let command = r.command(&r.binding, 0x30);
     let mut wire: serde_json::Value = serde_json::from_slice(command.protected_wire()).unwrap();
@@ -174,6 +177,88 @@ async fn consent_capture_keeps_the_original_grant_and_approval_window() {
     let mode = StockConsentMode::ExecuteAndRecover;
     let deadline = UnixSeconds::new(150).unwrap();
     validate_capture(&namespace, subject, mode, deadline, &original).unwrap();
+
+    let parse = |value: &Value| -> CapturedStockCommitment {
+        CapturedOrderAcceptance::parse(&serde_json::to_vec(value).unwrap())
+            .unwrap()
+            .into()
+    };
+    let alternate =
+        PublicKey::from_hex("c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5")
+            .unwrap();
+    let mutations = [
+        ("/context/actor/participant", json!(alternate)),
+        ("/context/actor/organization", json!(r.input.participant())),
+        ("/context/actor/grant_id", Value::Null),
+        (
+            "/context/workspace_id",
+            json!(WorkspaceId::from_bytes([0x71; 32])),
+        ),
+        (
+            "/context/authority/executor_id",
+            json!(ExecutorId::from_bytes([0x72; 32])),
+        ),
+        (
+            "/context/route_digest",
+            json!(RouteDigest::from_bytes([0x73; 32])),
+        ),
+    ];
+    for (field, replacement) in mutations {
+        let mut altered = wire.clone();
+        let original_field = altered.pointer_mut(field).unwrap();
+        assert_ne!(*original_field, replacement, "{field}");
+        *original_field = replacement;
+        let approved = parse(&altered).approval_intent_digest();
+        altered["context"]["approval"]["intent_digest"] = json!(approved);
+        assert!(
+            matches!(
+                StockConsentCapture::prepare(
+                    namespace.clone(),
+                    subject,
+                    mode,
+                    StockResources::all_pools(),
+                    deadline,
+                    parse(&altered),
+                ),
+                Err(OperationError::InvalidCommand)
+            ),
+            "{field}"
+        );
+    }
+    for (field, changed) in [
+        ("scope", json!("orders.install_terms")),
+        (
+            "intent_digest",
+            json!(ApprovalIntentDigest::from_bytes([0x74; 32])),
+        ),
+    ] {
+        let mut altered = wire.clone();
+        altered["context"]["approval"][field] = changed;
+        assert!(
+            matches!(
+                validate_capture(&namespace, subject, mode, deadline, &parse(&altered)),
+                Err(OperationError::InvalidCommand)
+            ),
+            "{field}"
+        );
+    }
+
+    let recovery_grant = GrantId::from_bytes([0x9a; 32]);
+    let recovery = StockConsentCapture::prepare(
+        namespace.clone(),
+        recovery_grant,
+        StockConsentMode::RecoverOnly,
+        StockResources::all_pools(),
+        UnixSeconds::new(151).unwrap(),
+        parse(&wire),
+    )
+    .unwrap();
+    assert_eq!(recovery.subject_grant(), recovery_grant);
+    assert_eq!(recovery.mode(), StockConsentMode::RecoverOnly);
+    assert_eq!(
+        recovery.command().context().actor().grant_id(),
+        Some(subject)
+    );
 
     for expires in [0, 151] {
         assert!(matches!(
@@ -188,13 +273,7 @@ async fn consent_capture_keeps_the_original_grant_and_approval_window() {
         ));
     }
     assert!(matches!(
-        validate_capture(
-            &namespace,
-            GrantId::from_bytes([0x9a; 32]),
-            mode,
-            deadline,
-            &original,
-        ),
+        validate_capture(&namespace, recovery_grant, mode, deadline, &original,),
         Err(OperationError::InvalidCommand)
     ));
 
@@ -217,6 +296,14 @@ async fn consent_capture_keeps_the_original_grant_and_approval_window() {
         validate_capture(&namespace, subject, mode, deadline, &unapproved),
         Err(OperationError::UnverifiedApproval)
     ));
+    assert_eq!(
+        r.store
+            .stock_authority(r.input.clone(), &r.proof)
+            .await
+            .unwrap()
+            .inventory_checkpoint(),
+        Some(r.minimum)
+    );
     r.store.close().await.unwrap();
 }
 
