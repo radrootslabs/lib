@@ -526,6 +526,9 @@ pub(in crate::workspace::stock) fn verify_retained_metadata_regressions(
     frame: &ledger::Retained,
     input: &AttachmentInput,
 ) {
+    use radroots_domain::{ActorRef, RouteDigest, WorkspaceId};
+    use serde_json::{Value, json};
+
     let decode = || super::super::super::closed_record::<Body<'_>>(&frame.body).unwrap();
     let original = decode();
     let command = CapturedStockCommitment::parse(original.command.get().as_bytes()).unwrap();
@@ -544,6 +547,17 @@ pub(in crate::workspace::stock) fn verify_retained_metadata_regressions(
 
     type MetadataChange = fn(&mut Body<'_>);
     let changes: &[(&str, MetadataChange)] = &[
+        ("wire version", |body| body.version = 3),
+        ("causal checkpoint", |body| {
+            let previous = &body.coverage;
+            body.coverage = CheckpointRef::new(
+                CheckpointDigest::from_bytes([121; 32]),
+                previous.sequence(),
+                previous.coverage(),
+                previous.missing().to_vec(),
+            )
+            .unwrap();
+        }),
         ("seller history", |body| {
             body.seller_author_head = if body.seller_author_head.is_some() {
                 None
@@ -651,12 +665,23 @@ pub(in crate::workspace::stock) fn verify_retained_metadata_regressions(
             "{field}"
         );
     }
+    let mut late = decode();
+    late.expires = UnixSeconds::new(command.context().not_after().get() + 1).unwrap();
+    assert_eq!(validate(&late), Err(OperationError::RecoveryRequired));
 
     let retained_header = serde_json::to_vec(&frame.header).unwrap();
     type HeaderChange = fn(&mut ledger::Header);
     let changes: &[(&str, HeaderChange)] = &[
         ("different operation", |header| {
             header.operation = OperationId::from_bytes([131; 32])
+        }),
+        ("different actor grant", |header| {
+            header.actor = ActorRef::new(
+                header.actor.participant(),
+                header.actor.role(),
+                header.actor.organization(),
+                Some(GrantId::from_bytes([134; 32])),
+            );
         }),
         ("different digest", |header| {
             header.digest = CommandDigest::from_bytes([132; 32])
@@ -692,4 +717,83 @@ pub(in crate::workspace::stock) fn verify_retained_metadata_regressions(
         ),
         Err(OperationError::RecoveryRequired)
     ));
+
+    for (workspace, authority, route) in [
+        (
+            WorkspaceId::from_bytes([135; 32]),
+            input.authority(),
+            input.route_digest(),
+        ),
+        (
+            input.workspace_id(),
+            radroots_domain::AuthorityRef::new(
+                ExecutorId::from_bytes([136; 32]),
+                input.authority().generation(),
+            ),
+            input.route_digest(),
+        ),
+        (
+            input.workspace_id(),
+            input.authority(),
+            RouteDigest::from_bytes([137; 32]),
+        ),
+    ] {
+        let crossed = AttachmentInput::new(
+            workspace,
+            authority,
+            input.participant(),
+            input.endpoint(),
+            input.endpoint_identity(),
+            input.grant_id(),
+            input.checkpoint().clone(),
+            route,
+        )
+        .unwrap();
+        assert_eq!(
+            validate_retained_metadata(
+                &original,
+                &command,
+                &terms,
+                terms_digest,
+                &frame.header,
+                &crossed,
+            ),
+            Err(OperationError::RecoveryRequired)
+        );
+    }
+
+    let wire: Value = serde_json::from_str(original.command.get()).unwrap();
+    for (field, value) in [
+        (
+            "/context/expected/agreement",
+            json!(RecordId::from_bytes([138; 32])),
+        ),
+        ("/context/expected/seller_sequence", json!("1")),
+        ("/context/approval", Value::Null),
+        ("/context/approval/scope", json!("orders.install_terms")),
+        (
+            "/context/approval/intent_digest",
+            json!(radroots_domain::ApprovalIntentDigest::from_bytes([139; 32])),
+        ),
+        (
+            "/context/approval/expires_at",
+            json!((original.expires.get() - 1).to_string()),
+        ),
+    ] {
+        let mut wire = wire.clone();
+        *wire.pointer_mut(field).unwrap() = value;
+        if field.starts_with("/context/expected/") {
+            let edited =
+                CapturedStockCommitment::parse(&serde_json::to_vec(&wire).unwrap()).unwrap();
+            wire["context"]["approval"]["intent_digest"] = json!(edited.approval_intent_digest());
+        }
+        let crossed = CapturedStockCommitment::parse(&serde_json::to_vec(&wire).unwrap()).unwrap();
+        let mut header: ledger::Header = serde_json::from_slice(&retained_header).unwrap();
+        header.digest = crossed.digest();
+        assert_eq!(
+            validate_retained_metadata(&original, &crossed, &terms, terms_digest, &header, input),
+            Err(OperationError::RecoveryRequired),
+            "{field}"
+        );
+    }
 }

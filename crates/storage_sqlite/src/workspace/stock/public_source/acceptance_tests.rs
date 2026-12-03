@@ -620,6 +620,49 @@ async fn retained_acceptance_confirmation_checks_each_movement_and_original_orde
         );
         transaction.rollback().await.unwrap();
     }
+    sqlx::raw_sql("PRAGMA ignore_check_constraints=ON")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    let mut damaged = connection.begin().await.unwrap();
+    assert_eq!(
+        sqlx::query("UPDATE stock_orders SET revision=2 WHERE operation_id=?")
+            .bind(operation.as_bytes().as_slice())
+            .execute(&mut *damaged)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    assert_eq!(
+        codec::raw_preparation(&mut damaged, actor.as_bytes(), operation.as_bytes()).await,
+        Err(OperationError::RecoveryRequired)
+    );
+    let crypto = r.fixture.crypto();
+    assert_eq!(
+        codec::read(&mut damaged, input, &crypto, operation)
+            .await
+            .err(),
+        Some(OperationError::RecoveryRequired)
+    );
+    damaged.rollback().await.unwrap();
+    sqlx::raw_sql("PRAGMA ignore_check_constraints=OFF")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+
+    let mut unsupported = connection.begin().await.unwrap();
+    sqlx::raw_sql("PRAGMA user_version=21")
+        .execute(&mut *unsupported)
+        .await
+        .unwrap();
+    assert_eq!(
+        codec::read(&mut unsupported, input, &crypto, operation)
+            .await
+            .err(),
+        Some(OperationError::RecoveryRequired)
+    );
+    unsupported.rollback().await.unwrap();
     original.confirm(&mut connection).await.unwrap();
     assert_eq!(
         codec::raw_preparation(&mut connection, actor.as_bytes(), operation.as_bytes())
