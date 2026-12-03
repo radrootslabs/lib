@@ -914,4 +914,86 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn inventory_movement_witness_checks_order_and_exact_materialization_bounds() {
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(":memory:")
+            .foreign_keys(false);
+        let mut db = SqliteConnection::connect_with(&options).await.unwrap();
+        for (_, _, _, sql) in crate::workspace::stock::schema::objects(20).unwrap() {
+            sqlx::raw_sql(sql).execute(&mut db).await.unwrap();
+        }
+        let actor = [101_u8; 32];
+        let operation = [102_u8; 32];
+        let pool = [103_u8; 32];
+        let grant = [104_u8; 32];
+        let insert = |id: u8| {
+            sqlx::query(
+                "INSERT INTO stock_movements(movement_id,actor,grant_id,operation_id,pool_id,protected)
+                 VALUES(?,?,?,?,?,?)",
+            )
+            .bind(vec![id; 32])
+            .bind(actor.as_slice())
+            .bind(grant.as_slice())
+            .bind(operation.as_slice())
+            .bind(pool.as_slice())
+            .bind(vec![7, id])
+        };
+        for id in (1..=64).rev() {
+            insert(id).execute(&mut db).await.unwrap();
+        }
+
+        let mut expected = Sha256::new();
+        expected.update([64]);
+        for id in 1..=64 {
+            expected.update([id; 32]);
+            expected.update(pool);
+            expected.update(grant);
+            expected.update(2_u64.to_be_bytes());
+            expected.update([7, id]);
+        }
+        let expected: [u8; 32] = expected.finalize().into();
+        let mut witness = Sha256::new();
+        hash_current_movements(&mut witness, &mut db, &actor, &operation)
+            .await
+            .unwrap();
+        assert_eq!(<[u8; 32]>::from(witness.finalize()), expected);
+
+        let mut tx = db.begin().await.unwrap();
+        insert(65).execute(&mut *tx).await.unwrap();
+        assert_eq!(
+            hash_current_movements(&mut Sha256::new(), &mut tx, &actor, &operation).await,
+            Err(OperationError::RecoveryRequired)
+        );
+        tx.rollback().await.unwrap();
+
+        sqlx::query("PRAGMA ignore_check_constraints=ON")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        for sql in [
+            "UPDATE stock_movements SET grant_id=zeroblob(31) WHERE movement_id=?",
+            "UPDATE stock_movements SET protected=zeroblob(0) WHERE movement_id=?",
+        ] {
+            let mut tx = db.begin().await.unwrap();
+            let changed = sqlx::query(sql)
+                .bind([1_u8; 32].as_slice())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+            assert_eq!(
+                hash_current_movements(&mut Sha256::new(), &mut tx, &actor, &operation).await,
+                Err(OperationError::RecoveryRequired)
+            );
+            tx.rollback().await.unwrap();
+        }
+        let mut restored = Sha256::new();
+        hash_current_movements(&mut restored, &mut db, &actor, &operation)
+            .await
+            .unwrap();
+        assert_eq!(<[u8; 32]>::from(restored.finalize()), expected);
+        db.close().await.unwrap();
+    }
 }

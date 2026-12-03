@@ -216,22 +216,31 @@ async fn real_inventory_operation_commits_reopens_and_replays_original_effect_af
 }
 #[tokio::test]
 async fn each_actual_inventory_write_failure_rolls_back_pool_journal_movement_and_root() {
-    for (table, statement) in [
+    for (table, statement, expected) in [
         (
             "stock_pools",
             "CREATE TRIGGER fail_inventory BEFORE INSERT ON stock_pools BEGIN SELECT RAISE(ABORT,'isolated fault'); END",
+            OperationError::StorageFailure,
         ),
         (
             "stock_operations",
             "CREATE TRIGGER fail_inventory BEFORE INSERT ON stock_operations BEGIN SELECT RAISE(ABORT,'isolated fault'); END",
+            OperationError::StorageFailure,
         ),
         (
             "stock_movements",
             "CREATE TRIGGER fail_inventory BEFORE INSERT ON stock_movements BEGIN SELECT RAISE(ABORT,'isolated fault'); END",
+            OperationError::StorageFailure,
         ),
         (
             "stock_authority",
             "CREATE TRIGGER fail_inventory BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(ABORT,'isolated fault'); END",
+            OperationError::StorageFailure,
+        ),
+        (
+            "stock_authority",
+            "CREATE TRIGGER fail_inventory BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(IGNORE); END",
+            OperationError::RecoveryRequired,
         ),
     ] {
         let f = Fixture::new();
@@ -241,11 +250,12 @@ async fn each_actual_inventory_write_failure_rolls_back_pool_journal_movement_an
             .execute(&mut connection)
             .await
             .unwrap();
-        assert!(
+        assert_eq!(
             store
                 .execute_inventory(request(&binding, 1, 2, "Carrots"), proof(e.proof()))
                 .await
-                .is_err(),
+                .unwrap_err(),
+            expected,
             "{table}"
         );
         for name in ["stock_pools", "stock_operations", "stock_movements"] {
@@ -286,6 +296,14 @@ async fn each_actual_inventory_write_failure_rolls_back_pool_journal_movement_an
                 .unwrap()
                 .is_none()
         );
+        let confirmed = committed(
+            store
+                .execute_inventory(request(&binding, 1, 2, "Carrots"), proof(e.proof()))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(confirmed.checkpoint().revision().get(), 1);
+        assert_eq!(confirmed.pool().id(), PoolId::from_bytes([2; 32]));
         store.close().await.unwrap();
     }
 }

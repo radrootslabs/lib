@@ -1518,25 +1518,18 @@ async fn check_source_counts(
     connection: &mut SqliteConnection,
     checkpoint: SourceCheckpoint,
 ) -> Result<(), WorkspaceError> {
-    use sqlx::Row;
-    let row=sqlx::query("SELECT count(*),coalesce(max(revision),0),coalesce(sum(CASE WHEN revision=? AND chain_head=? THEN 1 ELSE 0 END),0) FROM stock_source_evidence").bind(checkpoint.revision.get() as i64).bind(checkpoint.head.map(|id|id.as_bytes().to_vec())).fetch_one(&mut *connection).await.map_err(|_|WorkspaceError::RecoveryRequired)?;
-    let count: i64 = row
-        .try_get(0)
-        .map_err(|_| WorkspaceError::RecoveryRequired)?;
-    let maximum: i64 = row
-        .try_get(1)
-        .map_err(|_| WorkspaceError::RecoveryRequired)?;
-    let matched: i64 = row
-        .try_get(2)
-        .map_err(|_| WorkspaceError::RecoveryRequired)?;
-    let records: i64 = sqlx::query_scalar("SELECT count(*) FROM stock_source_records")
-        .fetch_one(&mut *connection)
-        .await
-        .map_err(|_| WorkspaceError::RecoveryRequired)?;
-    let parts: i64 = sqlx::query_scalar("SELECT count(*) FROM stock_source_parts")
-        .fetch_one(connection)
-        .await
-        .map_err(|_| WorkspaceError::RecoveryRequired)?;
+    let (count, maximum, matched, records, parts): (i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*), coalesce(max(revision), 0),
+                    coalesce(sum(CASE WHEN revision=? AND chain_head=? THEN 1 ELSE 0 END), 0),
+                    (SELECT count(*) FROM stock_source_records),
+                    (SELECT count(*) FROM stock_source_parts)
+             FROM stock_source_evidence",
+    )
+    .bind(checkpoint.revision.get() as i64)
+    .bind(checkpoint.head.map(|id| id.as_bytes().to_vec()))
+    .fetch_one(connection)
+    .await
+    .map_err(|_| WorkspaceError::RecoveryRequired)?;
     if count != checkpoint.revision.get() as i64
         || maximum != count
         || matched != i64::from(checkpoint.head.is_some())

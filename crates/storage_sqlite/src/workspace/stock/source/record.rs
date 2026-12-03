@@ -1,5 +1,5 @@
 use super::*;
-use sqlx::Row;
+use sqlx::{Row, sqlite::SqliteRow};
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Header {
@@ -109,6 +109,50 @@ pub(super) async fn read(
 ) -> Result<Option<RetainedHeader>, OperationError> {
     let row=sqlx::query("SELECT record_id,transaction_id,revision,chain_head,CASE WHEN length(protected) BETWEEN 1 AND 262144 THEN protected END FROM stock_source_evidence WHERE envelope_id=?").bind(envelope.as_bytes().as_slice()).fetch_optional(connection).await.map_err(|_|OperationError::RecoveryRequired)?;
     let Some(row) = row else { return Ok(None) };
+    authenticate_evidence(row, input, crypto, envelope)
+        .await
+        .map(Some)
+}
+
+pub(super) async fn read_revision(
+    connection: &mut SqliteConnection,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+    revision: u64,
+) -> Result<RetainedHeader, OperationError> {
+    let indexed_revision = i64::try_from(revision).map_err(|_| OperationError::RecoveryRequired)?;
+    let row = sqlx::query(
+        "SELECT record_id,transaction_id,revision,chain_head,
+                CASE WHEN length(protected) BETWEEN 1 AND 262144 THEN protected END,
+                envelope_id
+         FROM stock_source_evidence WHERE revision=? AND length(envelope_id)=32",
+    )
+    .bind(indexed_revision)
+    .fetch_optional(connection)
+    .await
+    .map_err(|_| OperationError::RecoveryRequired)?
+    .ok_or(OperationError::RecoveryRequired)?;
+    let envelope: Vec<u8> = row
+        .try_get(5)
+        .map_err(|_| OperationError::RecoveryRequired)?;
+    let envelope = EnvelopeEventId::from_bytes(
+        envelope
+            .try_into()
+            .map_err(|_| OperationError::RecoveryRequired)?,
+    );
+    let retained = authenticate_evidence(row, input, crypto, envelope).await?;
+    if retained.header.revision.get() != revision {
+        return Err(OperationError::RecoveryRequired);
+    }
+    Ok(retained)
+}
+
+async fn authenticate_evidence(
+    row: SqliteRow,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+    envelope: EnvelopeEventId,
+) -> Result<RetainedHeader, OperationError> {
     let protected: Vec<u8> = row
         .try_get::<Option<Vec<u8>>, _>(4)
         .map_err(|_| OperationError::RecoveryRequired)?
@@ -141,7 +185,7 @@ pub(super) async fn read(
     {
         return Err(OperationError::RecoveryRequired);
     }
-    Ok(Some(RetainedHeader { header, protected }))
+    Ok(RetainedHeader { header, protected })
 }
 pub(super) fn part_id(envelope: EnvelopeEventId, role: u8, part: u8) -> [u8; 32] {
     let mut hash = Sha256::new();
@@ -183,6 +227,49 @@ pub(super) async fn canonical(
     })?;
     Ok(Some((canonical, protected)))
 }
+pub(super) async fn read_part(
+    connection: &mut SqliteConnection,
+    envelope: EnvelopeEventId,
+    role: u8,
+    part: u8,
+) -> Result<Option<Vec<u8>>, OperationError> {
+    sqlx::query_scalar::<_, Option<Vec<u8>>>(
+        "SELECT CASE WHEN length(protected) BETWEEN 1 AND 262144 THEN protected END
+         FROM stock_source_parts WHERE envelope_id=? AND role=? AND part=?",
+    )
+    .bind(envelope.as_bytes().as_slice())
+    .bind(i64::from(role))
+    .bind(i64::from(part))
+    .fetch_optional(connection)
+    .await
+    .map_err(|_| OperationError::RecoveryRequired)?
+    .map(|value| value.ok_or(OperationError::RecoveryRequired))
+    .transpose()
+}
+
+fn parts_hash() -> Sha256 {
+    let mut hash = Sha256::new();
+    hash.update(b"radroots.seller_stock.source_parts_snapshot.v1\0");
+    hash
+}
+
+async fn require_part_count(
+    connection: &mut SqliteConnection,
+    envelope: EnvelopeEventId,
+    expected: i64,
+) -> Result<(), OperationError> {
+    let actual: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM stock_source_parts WHERE envelope_id=?")
+            .bind(envelope.as_bytes().as_slice())
+            .fetch_one(connection)
+            .await
+            .map_err(|_| OperationError::RecoveryRequired)?;
+    if actual != expected {
+        return Err(OperationError::RecoveryRequired);
+    }
+    Ok(())
+}
+
 pub(super) async fn pieces(
     connection: &mut SqliteConnection,
     input: &AttachmentInput,
@@ -190,18 +277,20 @@ pub(super) async fn pieces(
     header: &Header,
 ) -> Result<([Zeroizing<Vec<u8>>; 3], [u8; 32]), OperationError> {
     let mut pieces: [Zeroizing<Vec<u8>>; 3] = std::array::from_fn(|_| Zeroizing::new(Vec::new()));
-    let mut witness = Sha256::new();
-    witness.update(b"radroots.seller_stock.source_parts_snapshot.v1\0");
+    let envelope = header.manifest.envelope;
+    let mut witness = parts_hash();
     let mut count = 0;
     for (role, piece) in header.manifest.pieces.iter().enumerate() {
         for part in 0..piece.parts {
-            let protected:Vec<u8>=sqlx::query_scalar("SELECT protected FROM stock_source_parts WHERE envelope_id=? AND role=? AND part=? AND length(protected) BETWEEN 1 AND 262144").bind(header.manifest.envelope.as_bytes().as_slice()).bind(role as i64).bind(i64::from(part)).fetch_optional(&mut *connection).await.map_err(|_|OperationError::RecoveryRequired)?.ok_or(OperationError::RecoveryRequired)?;
+            let protected = read_part(connection, envelope, role as u8, part)
+                .await?
+                .ok_or(OperationError::RecoveryRequired)?;
             hash_part(&mut witness, role as u8, part, &protected);
             let clear = crypto
                 .open_stock_record(
                     input,
                     "source_part",
-                    &part_id(header.manifest.envelope, role as u8, part),
+                    &part_id(envelope, role as u8, part),
                     &protected,
                 )
                 .await?;
@@ -224,15 +313,7 @@ pub(super) async fn pieces(
             return Err(OperationError::RecoveryRequired);
         }
     }
-    let actual: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM stock_source_parts WHERE envelope_id=?")
-            .bind(header.manifest.envelope.as_bytes().as_slice())
-            .fetch_one(connection)
-            .await
-            .map_err(|_| OperationError::RecoveryRequired)?;
-    if actual != count {
-        return Err(OperationError::RecoveryRequired);
-    }
+    require_part_count(connection, envelope, count).await?;
     Ok((pieces, witness.finalize().into()))
 }
 fn hash_part(hash: &mut Sha256, role: u8, part: u8, protected: &[u8]) {
@@ -245,24 +326,21 @@ pub(super) async fn confirm_parts(
     header: &Header,
     expected: [u8; 32],
 ) -> Result<(), OperationError> {
-    let mut hash = Sha256::new();
-    hash.update(b"radroots.seller_stock.source_parts_snapshot.v1\0");
+    let envelope = header.manifest.envelope;
+    let mut hash = parts_hash();
     let mut count = 0;
     for (role, piece) in header.manifest.pieces.iter().enumerate() {
         for part in 0..piece.parts {
-            let protected:Vec<u8>=sqlx::query_scalar("SELECT protected FROM stock_source_parts WHERE envelope_id=? AND role=? AND part=? AND length(protected) BETWEEN 1 AND 262144").bind(header.manifest.envelope.as_bytes().as_slice()).bind(role as i64).bind(i64::from(part)).fetch_optional(&mut *connection).await.map_err(|_|OperationError::RecoveryRequired)?.ok_or(OperationError::RecoveryRequired)?;
+            let protected = read_part(connection, envelope, role as u8, part)
+                .await?
+                .ok_or(OperationError::RecoveryRequired)?;
             hash_part(&mut hash, role as u8, part, &protected);
             count += 1;
         }
     }
-    let actual: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM stock_source_parts WHERE envelope_id=?")
-            .bind(header.manifest.envelope.as_bytes().as_slice())
-            .fetch_one(connection)
-            .await
-            .map_err(|_| OperationError::RecoveryRequired)?;
+    require_part_count(connection, envelope, count).await?;
     let digest: [u8; 32] = hash.finalize().into();
-    if digest != expected || actual != count {
+    if digest != expected {
         return Err(OperationError::RecoveryRequired);
     }
     Ok(())
@@ -331,6 +409,141 @@ mod tests {
         };
         header.head = head(&input, &header).unwrap();
         (input, header)
+    }
+
+    #[tokio::test]
+    async fn private_source_parts_keep_the_exact_three_roles_and_complete_witness() {
+        let (input, mut header) = retained_header();
+        let fixture = crate::workspace::tests::CryptoFixture::new();
+        let crypto = fixture.crypto();
+        let envelope = header.manifest.envelope;
+        let originals = [
+            (0..4)
+                .flat_map(|part| vec![part; 16 * 1024])
+                .collect::<Vec<_>>(),
+            vec![5; 16 * 1024],
+            vec![6],
+        ];
+        for (original, piece) in originals.iter().zip(&mut header.manifest.pieces) {
+            assert_eq!(original.len(), piece.bytes as usize);
+            piece.digest = Sha256::digest(original).into();
+        }
+        header.head = head(&input, &header).unwrap();
+        header.validate(&input).unwrap();
+
+        let mut db = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        for (_, _, _, sql) in crate::workspace::stock::schema::objects(20).unwrap() {
+            sqlx::raw_sql(sql).execute(&mut db).await.unwrap();
+        }
+        sqlx::query("INSERT INTO stock_source_evidence(envelope_id,transaction_id,revision,chain_head,protected) VALUES(?,?,1,?,?)")
+            .bind(envelope.as_bytes().as_slice())
+            .bind(header.transaction.as_bytes().as_slice())
+            .bind(header.head.as_bytes().as_slice())
+            .bind([1_u8].as_slice())
+            .execute(&mut db)
+            .await
+            .unwrap();
+
+        for (role, original) in originals.iter().enumerate() {
+            for (part, bytes) in original.chunks(16 * 1024).enumerate() {
+                let protected = crypto
+                    .seal_stock_record(
+                        &input,
+                        "source_part",
+                        &part_id(envelope, role as u8, part as u8),
+                        bytes,
+                    )
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO stock_source_parts(envelope_id,role,part,protected) VALUES(?,?,?,?)")
+                    .bind(envelope.as_bytes().as_slice())
+                    .bind(role as i64)
+                    .bind(part as i64)
+                    .bind(protected)
+                    .execute(&mut db)
+                    .await
+                    .unwrap();
+            }
+        }
+        let (decoded, witness) = pieces(&mut db, &input, &crypto, &header).await.unwrap();
+        for (actual, expected) in decoded.iter().zip(&originals) {
+            assert_eq!(actual.as_slice(), expected);
+        }
+        confirm_parts(&mut db, &header, witness).await.unwrap();
+        assert!(read_part(&mut db, envelope, 2, 1).await.unwrap().is_none());
+
+        let shortened = crypto
+            .seal_stock_record(
+                &input,
+                "source_part",
+                &part_id(envelope, 0, 1),
+                &originals[0][..16 * 1024 - 1],
+            )
+            .await
+            .unwrap();
+        let mut tx = db.begin().await.unwrap();
+        let changed =
+            sqlx::query("UPDATE stock_source_parts SET protected=? WHERE role=0 AND part=1")
+                .bind(shortened)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        assert!(matches!(
+            pieces(&mut tx, &input, &crypto, &header).await,
+            Err(OperationError::RecoveryRequired)
+        ));
+        assert_eq!(
+            confirm_parts(&mut tx, &header, witness).await,
+            Err(OperationError::RecoveryRequired)
+        );
+        tx.rollback().await.unwrap();
+
+        let mut tx = db.begin().await.unwrap();
+        let added = sqlx::query(
+            "INSERT INTO stock_source_parts(envelope_id,role,part,protected)
+                                  SELECT envelope_id,role,1,protected FROM stock_source_parts
+                                  WHERE role=2 AND part=0",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(added.rows_affected(), 1);
+        assert!(matches!(
+            pieces(&mut tx, &input, &crypto, &header).await,
+            Err(OperationError::RecoveryRequired)
+        ));
+        assert_eq!(
+            confirm_parts(&mut tx, &header, witness).await,
+            Err(OperationError::RecoveryRequired)
+        );
+        tx.rollback().await.unwrap();
+
+        sqlx::query("PRAGMA ignore_check_constraints=ON")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        let mut tx = db.begin().await.unwrap();
+        let changed = sqlx::query(
+            "UPDATE stock_source_parts SET protected=zeroblob(0) WHERE role=2 AND part=0",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        assert_eq!(
+            read_part(&mut tx, envelope, 2, 0).await,
+            Err(OperationError::RecoveryRequired)
+        );
+        tx.rollback().await.unwrap();
+
+        confirm_parts(&mut db, &header, witness).await.unwrap();
+        let (restored, restored_witness) = pieces(&mut db, &input, &crypto, &header).await.unwrap();
+        assert_eq!(restored_witness, witness);
+        for (actual, expected) in restored.iter().zip(&originals) {
+            assert_eq!(actual.as_slice(), expected);
+        }
+        db.close().await.unwrap();
     }
 
     #[test]

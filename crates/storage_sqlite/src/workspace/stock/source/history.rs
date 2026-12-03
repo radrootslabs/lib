@@ -116,41 +116,6 @@ fn unknown_row(
     hash.update((protected.len() as u64).to_be_bytes());
     hash.update(protected);
 }
-async fn header_at(
-    connection: &mut SqliteConnection,
-    input: &AttachmentInput,
-    crypto: &WorkspaceCrypto,
-    revision: u64,
-) -> Result<record::RetainedHeader, OperationError> {
-    let id: Vec<u8> = sqlx::query_scalar(
-        "SELECT envelope_id FROM stock_source_evidence WHERE revision=? AND length(envelope_id)=32",
-    )
-    .bind(revision as i64)
-    .fetch_optional(&mut *connection)
-    .await
-    .map_err(|_| OperationError::RecoveryRequired)?
-    .ok_or(OperationError::RecoveryRequired)?;
-    let envelope = EnvelopeEventId::from_bytes(
-        id.try_into()
-            .map_err(|_| OperationError::RecoveryRequired)?,
-    );
-    let header = record::read(connection, input, crypto, envelope)
-        .await?
-        .ok_or(OperationError::RecoveryRequired)?;
-    if header.header.revision.get() != revision {
-        return Err(OperationError::RecoveryRequired);
-    }
-    Ok(header)
-}
-async fn rumor_part(
-    connection: &mut SqliteConnection,
-    envelope: EnvelopeEventId,
-    part: u8,
-) -> Result<Option<Vec<u8>>, OperationError> {
-    sqlx::query_scalar::<_,Option<Vec<u8>>>("SELECT CASE WHEN length(protected) BETWEEN 1 AND 262144 THEN protected END FROM stock_source_parts WHERE envelope_id=? AND role=2 AND part=?")
-        .bind(envelope.as_bytes().as_slice()).bind(i64::from(part)).fetch_optional(connection).await.map_err(|_|OperationError::RecoveryRequired)?
-        .map(|value|value.ok_or(OperationError::RecoveryRequired)).transpose()
-}
 async fn original_rumor(
     connection: &mut SqliteConnection,
     input: &AttachmentInput,
@@ -162,7 +127,7 @@ async fn original_rumor(
     let piece = header.manifest.pieces[2];
     let mut raw = Zeroizing::new(Vec::new());
     for part in 0..piece.parts {
-        let protected = rumor_part(connection, envelope, part)
+        let protected = record::read_part(connection, envelope, 2, part)
             .await?
             .ok_or(OperationError::RecoveryRequired)?;
         unknown_row(hash, header.revision.get(), envelope, part, &protected);
@@ -241,7 +206,7 @@ pub(in crate::workspace::stock) async fn prepare(
     let mut records = BTreeMap::new();
     let mut known = known_hash();
     for revision in 1..=revision {
-        let retained = header_at(connection, input, crypto, revision).await?;
+        let retained = record::read_revision(connection, input, crypto, revision).await?;
         if let Some(id) = retained.header.manifest.record {
             let (raw, protected) = record::canonical(connection, input, crypto, id)
                 .await?
@@ -302,7 +267,7 @@ pub(in crate::workspace::stock) async fn prepare(
     let mut uninterpreted = BTreeSet::new();
     let mut unknown = unknown_hash();
     for revision in 1..=revision {
-        let retained = header_at(connection, input, crypto, revision).await?;
+        let retained = record::read_revision(connection, input, crypto, revision).await?;
         if let Some(id) = retained.header.manifest.record {
             if wanted.contains(&SourceId::from_bytes(id.into_bytes())) {
                 return Err(OperationError::InvalidEvidence);
@@ -423,7 +388,9 @@ impl Prepared {
             } else {
                 let mut count = 0;
                 for part in 0..4 {
-                    if let Some(protected) = rumor_part(connection, envelope, part).await? {
+                    if let Some(protected) =
+                        record::read_part(connection, envelope, 2, part).await?
+                    {
                         unknown_row(&mut unknown, revision, envelope, part, &protected);
                         count += 1;
                     }

@@ -108,23 +108,17 @@ pub(super) async fn authenticate(
     let mut previous = current.head;
     let mut hash = hash();
     for revision in (1..=upper).rev() {
-        let id: Vec<u8> = sqlx::query_scalar(
-            "SELECT event_id FROM stock_public_events WHERE revision=? AND length(event_id)=32",
+        let original = record::read_revision(
+            connection,
+            input,
+            crypto,
+            authority.input.grant_id(),
+            revision,
         )
-        .bind(revision as i64)
-        .fetch_optional(&mut *connection)
-        .await
-        .map_err(|_| OperationError::RecoveryRequired)?
-        .ok_or(OperationError::RecoveryRequired)?;
-        let event = EnvelopeEventId::from_bytes(
-            id.try_into()
-                .map_err(|_| OperationError::RecoveryRequired)?,
-        );
-        let original = record::read(connection, input, crypto, authority.input.grant_id(), event)
-            .await?
-            .ok_or(OperationError::RecoveryRequired)?;
+        .await?;
         let header = &original.header;
-        if header.revision.get() != revision || header.head != previous {
+        let event = header.manifest.listing.event_id();
+        if header.head != previous {
             return Err(OperationError::RecoveryRequired);
         }
         hash_retained(&mut hash, &original)?;

@@ -1372,3 +1372,141 @@ fn retained_public_head_requires_version_revision_and_coordinate() {
         ));
     }
 }
+
+#[tokio::test]
+async fn public_listing_ancestry_binds_observed_targets_and_raw_index_fields() {
+    use super::checkpoint::{Target, authenticate};
+    use crate::workspace::stock;
+
+    let r = Rig::new().await;
+    let initial = r.minimum().await;
+    let first = r.capture("listing_fixed");
+    let first_receipt = r.retain(&first).await;
+    let second = r.capture("listing_future");
+    let second_receipt = r.retain(&second).await;
+    let coordinate = first.listing_revision().coordinate();
+    assert_eq!(coordinate, second.listing_revision().coordinate());
+    let mut raw = database(&r).await;
+    let input = r.enrollment.input();
+    let crypto = r.fixture.crypto();
+    let (authority, _, _, _) = stock::read(&mut raw, input, &crypto).await.unwrap();
+    let first_id = first.listing_revision().event_id();
+    let first_record = record::read(&mut raw, input, &crypto, input.grant_id(), first_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let second_record = record::read(
+        &mut raw,
+        input,
+        &crypto,
+        input.grant_id(),
+        second.listing_revision().event_id(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let absent_event = EnvelopeEventId::from_bytes([0; 32]);
+    let absent_coordinate =
+        ListingCoordinate::new(input.participant(), ListingId::from_bytes([0; 16]));
+    assert_ne!(absent_coordinate, coordinate);
+    for target in [
+        Target::Minimum(first_receipt.checkpoint()),
+        Target::Minimum(second_receipt.checkpoint()),
+        Target::Event(first_id, Some(first_record.identity().unwrap())),
+        Target::Coordinate(coordinate, Some(second_record.header.after.clone())),
+        Target::Event(absent_event, None),
+        Target::Coordinate(absent_coordinate, None),
+    ] {
+        authenticate(&mut raw, input, &crypto, &authority, target)
+            .await
+            .unwrap()
+            .confirm(&mut raw)
+            .await
+            .unwrap();
+    }
+    for target in [
+        Target::Event(first_id, None),
+        Target::Coordinate(coordinate, Some(first_record.header.after)),
+        Target::Event(absent_event, Some(second_record.identity().unwrap())),
+    ] {
+        assert!(matches!(
+            authenticate(&mut raw, input, &crypto, &authority, target).await,
+            Err(OperationError::RecoveryRequired)
+        ));
+    }
+    let minimum = second_receipt.checkpoint();
+    let future = StockListingCheckpointRef::from_host_metadata(
+        minimum.authority(),
+        Sequence::new(minimum.revision().get() + 1).unwrap(),
+        minimum.head(),
+    )
+    .unwrap();
+    assert!(matches!(
+        authenticate(
+            &mut raw,
+            input,
+            &crypto,
+            &authority,
+            Target::Minimum(future)
+        )
+        .await,
+        Err(OperationError::Workspace(WorkspaceError::StaleCheckpoint))
+    ));
+
+    let another_authority = radroots_domain::AuthorityRef::new(
+        radroots_domain::ExecutorId::from_bytes([0xa1; 32]),
+        minimum.authority().generation(),
+    );
+    assert_ne!(another_authority, minimum.authority());
+    let foreign = StockListingCheckpointRef::from_host_metadata(
+        another_authority,
+        minimum.revision(),
+        minimum.head(),
+    )
+    .unwrap();
+    assert!(matches!(
+        authenticate(
+            &mut raw,
+            input,
+            &crypto,
+            &authority,
+            Target::Minimum(foreign)
+        )
+        .await,
+        Err(OperationError::Workspace(WorkspaceError::StaleAuthority))
+    ));
+
+    let witness = authenticate(
+        &mut raw,
+        input,
+        &crypto,
+        &authority,
+        Target::Minimum(initial),
+    )
+    .await
+    .unwrap();
+    witness.confirm(&mut raw).await.unwrap();
+    sqlx::query("PRAGMA ignore_check_constraints=ON")
+        .execute(&mut raw)
+        .await
+        .unwrap();
+    for statement in [
+        "UPDATE stock_public_events SET event_id=zeroblob(31) WHERE revision=1",
+        "UPDATE stock_public_events SET listing_d=zeroblob(15) WHERE revision=1",
+        "UPDATE stock_public_events SET created_at=zeroblob(7) WHERE revision=1",
+        "UPDATE stock_public_events SET protected=zeroblob(0) WHERE revision=1",
+        "UPDATE stock_public_events SET transaction_id=zeroblob(32) WHERE revision=1",
+    ] {
+        let mut tx = raw.begin().await.unwrap();
+        let changed = sqlx::query(statement).execute(&mut *tx).await.unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        assert_eq!(
+            witness.confirm(&mut tx).await,
+            Err(OperationError::RecoveryRequired)
+        );
+        tx.rollback().await.unwrap();
+        witness.confirm(&mut raw).await.unwrap();
+    }
+    raw.close().await.unwrap();
+    r.store.close().await.unwrap();
+}

@@ -471,7 +471,7 @@ pub(in crate::workspace::stock) async fn literal_enrollment_catalog(
     catalog: i64,
     enrollment: &StockEnrollment,
 ) {
-    assert!(matches!(catalog, 9..=19));
+    assert!(matches!(catalog, 8..=19));
     let record = enrollment.record.lock().unwrap().take().unwrap();
     literal_catalog_contents(
         fixture,
@@ -1351,4 +1351,90 @@ async fn stock_enrollment_rechecks_time_before_writing_its_first_catalog() {
             Some(WorkspaceError::RecoveryRequired),
         );
     }
+}
+
+#[tokio::test]
+async fn legacy_stock_revocation_rechecks_time_and_confirms_both_protected_writes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FinalClock {
+        final_time: u64,
+        calls: AtomicUsize,
+    }
+    impl WorkspaceClock for FinalClock {
+        fn now(&self) -> Result<UnixSeconds, WorkspaceError> {
+            let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+            UnixSeconds::new(if first { 100 } else { self.final_time })
+                .map_err(|_| WorkspaceError::Unavailable)
+        }
+    }
+
+    let fixture = CryptoFixture::new();
+    let path = fixture.root().join("legacy-revocation");
+    let (input, proof) = literal_catalog(&fixture, &path, 2).await;
+    let namespace = Namespace::acquire_kind(&path, false, Kind::SellerStock).unwrap();
+    let crypto = fixture.crypto();
+    let mut db = SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(namespace.database_path())
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Full),
+    )
+    .await
+    .unwrap();
+    let snapshot = || {
+        sqlx::query_as::<_, (Vec<u8>, Vec<u8>)>(
+            "SELECT (SELECT protected FROM stock_authority WHERE singleton=1),
+                    (SELECT protected FROM stock_grants)",
+        )
+    };
+    let before = snapshot().fetch_one(&mut db).await.unwrap();
+
+    for (final_time, expected) in [
+        (0, WorkspaceError::Unavailable),
+        (200, WorkspaceError::GrantExpired),
+    ] {
+        let clock = FinalClock {
+            final_time,
+            calls: AtomicUsize::new(0),
+        };
+        assert_eq!(
+            revoke(&mut db, &namespace, &input, &crypto, &clock, &input, &proof).await,
+            Err(expected)
+        );
+        assert_eq!(clock.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(snapshot().fetch_one(&mut db).await.unwrap(), before);
+    }
+    for statement in [
+        "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(IGNORE); END",
+        "CREATE TRIGGER fault BEFORE UPDATE ON stock_grants BEGIN SELECT RAISE(IGNORE); END",
+    ] {
+        sqlx::raw_sql(statement).execute(&mut db).await.unwrap();
+        assert_eq!(
+            revoke(&mut db, &namespace, &input, &crypto, &Clock, &input, &proof).await,
+            Err(WorkspaceError::RecoveryRequired)
+        );
+        sqlx::query("DROP TRIGGER fault")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(snapshot().fetch_one(&mut db).await.unwrap(), before);
+    }
+
+    revoke(&mut db, &namespace, &input, &crypto, &Clock, &input, &proof)
+        .await
+        .unwrap();
+    let after = snapshot().fetch_one(&mut db).await.unwrap();
+    assert_ne!(after.0, before.0);
+    assert_ne!(after.1, before.1);
+    let (authority, record, _, _) = read(&mut db, &input, &crypto).await.unwrap();
+    assert_eq!(authority.catalog, 2);
+    assert_eq!(authority.revocation.get(), 2);
+    assert_eq!(
+        record
+            .authenticate(&input, &proof, Clock.now().unwrap())
+            .err(),
+        Some(WorkspaceError::GrantRevoked)
+    );
+    db.close().await.unwrap();
 }

@@ -3,6 +3,7 @@ use super::*;
 use radroots_domain::{CheckpointDigest, Sequence, UnixSeconds};
 use radroots_storage::command::OperationError;
 use sha2::{Digest, Sha256};
+use sqlx::{Row, sqlite::SqliteRow};
 
 pub(super) const PART_BYTES: usize = 16 * 1024;
 pub(super) const RAW_MAX_BYTES: usize = 64 * 1024;
@@ -227,10 +228,55 @@ pub(super) async fn read(
     administrator: GrantId,
     event: EnvelopeEventId,
 ) -> Result<Option<RetainedHeader>, OperationError> {
-    use sqlx::Row;
     let row=sqlx::query("SELECT listing_author,listing_d,created_at,transaction_id,revision,chain_head,CASE WHEN length(protected) BETWEEN 1 AND 262144 THEN protected END FROM stock_public_events WHERE event_id=?")
         .bind(event.as_bytes().as_slice()).fetch_optional(&mut *connection).await.map_err(|_|OperationError::RecoveryRequired)?;
     let Some(row) = row else { return Ok(None) };
+    authenticate_evidence(row, input, crypto, administrator, event)
+        .await
+        .map(Some)
+}
+
+pub(super) async fn read_revision(
+    connection: &mut SqliteConnection,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+    administrator: GrantId,
+    revision: u64,
+) -> Result<RetainedHeader, OperationError> {
+    let indexed_revision = i64::try_from(revision).map_err(|_| OperationError::RecoveryRequired)?;
+    let row = sqlx::query(
+        "SELECT listing_author,listing_d,created_at,transaction_id,revision,chain_head,
+                CASE WHEN length(protected) BETWEEN 1 AND 262144 THEN protected END,
+                event_id
+         FROM stock_public_events WHERE revision=? AND length(event_id)=32",
+    )
+    .bind(indexed_revision)
+    .fetch_optional(connection)
+    .await
+    .map_err(|_| OperationError::RecoveryRequired)?
+    .ok_or(OperationError::RecoveryRequired)?;
+    let event: Vec<u8> = row
+        .try_get(7)
+        .map_err(|_| OperationError::RecoveryRequired)?;
+    let event = EnvelopeEventId::from_bytes(
+        event
+            .try_into()
+            .map_err(|_| OperationError::RecoveryRequired)?,
+    );
+    let retained = authenticate_evidence(row, input, crypto, administrator, event).await?;
+    if retained.header.revision.get() != revision {
+        return Err(OperationError::RecoveryRequired);
+    }
+    Ok(retained)
+}
+
+async fn authenticate_evidence(
+    row: SqliteRow,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+    administrator: GrantId,
+    event: EnvelopeEventId,
+) -> Result<RetainedHeader, OperationError> {
     let protected: Vec<u8> = row
         .try_get::<Option<Vec<u8>>, _>(6)
         .map_err(|_| OperationError::RecoveryRequired)?
@@ -276,7 +322,7 @@ pub(super) async fn read(
     {
         return Err(OperationError::RecoveryRequired);
     }
-    Ok(Some(RetainedHeader { header, protected }))
+    Ok(RetainedHeader { header, protected })
 }
 pub(super) async fn read_head(
     connection: &mut SqliteConnection,
@@ -284,7 +330,6 @@ pub(super) async fn read_head(
     crypto: &WorkspaceCrypto,
     coordinate: ListingCoordinate,
 ) -> Result<Option<RetainedHead>, OperationError> {
-    use sqlx::Row;
     let row=sqlx::query("SELECT event_id,revision,CASE WHEN length(protected) BETWEEN 1 AND 262144 THEN protected END FROM stock_public_heads WHERE listing_author=? AND listing_d=?")
         .bind(coordinate.author().as_bytes().as_slice()).bind(coordinate.d().as_bytes().as_slice())
         .fetch_optional(connection).await.map_err(|_|OperationError::RecoveryRequired)?;
