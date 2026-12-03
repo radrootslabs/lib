@@ -471,7 +471,7 @@ pub(in crate::workspace::stock) async fn literal_enrollment_catalog(
     catalog: i64,
     enrollment: &StockEnrollment,
 ) {
-    assert!(matches!(catalog, 9..=19));
+    assert!(matches!(catalog, 8..=19));
     let record = enrollment.record.lock().unwrap().take().unwrap();
     literal_catalog_contents(
         fixture,

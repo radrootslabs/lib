@@ -1275,3 +1275,37 @@ async fn explicit_incomplete_excess_unknown_line_incompatible_units_and_stale_ve
         r.store.close().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn retained_catalog_eight_keeps_consent_without_admitting_preparation() {
+    let r = Rig::with_catalog(8).await;
+    seed(&r, "10").await;
+    let captured = command(&r, 90, false).await;
+    consent(&r, &captured).await;
+    let before = minima(&r).await;
+    let mut raw = database(&r).await;
+    let counts = || {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM stock_operations),
+                    (SELECT count(*) FROM stock_orders),
+                    (SELECT count(*) FROM stock_movements)",
+        )
+    };
+    let retained_rows = counts().fetch_one(&mut raw).await.unwrap();
+    assert_eq!(retained_rows.1, 0);
+    assert_eq!(
+        prepare(&r, &captured).await.unwrap_err(),
+        OperationError::UnsupportedOperation
+    );
+    assert_eq!(minima(&r).await, before);
+    assert_eq!(counts().fetch_one(&mut raw).await.unwrap(), retained_rows);
+    assert_pool(&r, 80, 10, 0, 1).await;
+    assert_pool(&r, 81, 10, 0, 1).await;
+    let catalog: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&mut raw)
+        .await
+        .unwrap();
+    assert_eq!(catalog, 8);
+    raw.close().await.unwrap();
+    r.store.close().await.unwrap();
+}
