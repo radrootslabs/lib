@@ -2,7 +2,7 @@
 //! selected head remains observation evidence, never business permission.
 use super::*;
 use crate::workspace::tests::{CryptoFixture, participant};
-use radroots_domain::{PublicKey, UnixSeconds};
+use radroots_domain::{PublicKey, Sequence, UnixSeconds};
 use radroots_storage::{
     command::OperationError, workspace::seller_stock::StockListingCheckpointRef,
 };
@@ -408,6 +408,99 @@ async fn database(r: &Rig) -> SqliteConnection {
     )
     .await
     .unwrap()
+}
+
+#[test]
+fn public_observation_timestamps_are_canonical_unsigned_values() {
+    assert_eq!(record::time("0").unwrap(), 0);
+    assert_eq!(record::time("18446744073709551615").unwrap(), u64::MAX);
+    for rejected in [
+        "",
+        "184467440737095516150",
+        "18446744073709551616",
+        "01",
+        "+1",
+    ] {
+        assert!(matches!(
+            record::time(rejected),
+            Err(OperationError::RecoveryRequired)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn retained_public_observation_requires_consistent_metadata_and_projection() {
+    let r = Rig::new().await;
+    let original = r.capture("listing_fixed");
+    r.retain(&original).await;
+    let replacement = r.capture("listing_future");
+    let receipt = r.retain(&replacement).await;
+    let input = r.enrollment.input();
+    let administrator = input.grant_id();
+    let header = record::read(
+        &mut database(&r).await,
+        input,
+        &r.fixture.crypto(),
+        administrator,
+        replacement.listing_revision().event_id(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .header;
+    assert_eq!(header.receipt().unwrap(), receipt);
+    assert!(header.before.is_some());
+    assert!(header.minimum_head.is_some());
+
+    type HeaderChange = fn(&mut record::Header);
+    let checks: &[(&str, HeaderChange)] = &[
+        ("format version", |header| header.version = 2),
+        ("empty observer", |header| header.principal.clear()),
+        ("oversized observer", |header| {
+            header.principal = "p".repeat(129)
+        }),
+        ("control character in observer", |header| {
+            header.principal.push('\n')
+        }),
+        ("missing observation time", |header| {
+            header.observed_at = UnixSeconds::new(0).unwrap()
+        }),
+        ("zero revision", |header| {
+            header.revision = Sequence::new(0).unwrap()
+        }),
+        ("missing predecessor", |header| header.previous = None),
+        ("minimum at current revision", |header| {
+            header.minimum_revision = header.revision
+        }),
+        ("missing minimum head", |header| header.minimum_head = None),
+        ("empty original", |header| header.manifest.bytes = 0),
+        ("oversized original", |header| {
+            header.manifest.bytes = u32::try_from(record::RAW_MAX_BYTES + 1).unwrap()
+        }),
+        ("wrong part count", |header| header.manifest.parts = 0),
+        ("predecessor at current revision", |header| {
+            header.before.as_mut().unwrap().revision = header.revision
+        }),
+        ("duplicate original", |header| {
+            header.before.as_mut().unwrap().listing = header.manifest.listing
+        }),
+        ("wrong selection", |header| {
+            header.after = header.before.clone().unwrap()
+        }),
+    ];
+    for (field, change) in checks {
+        let mut invalid = header.clone();
+        change(&mut invalid);
+        invalid.head = Some(invalid.calculate_head().unwrap());
+        assert!(
+            matches!(
+                invalid.validate(input, administrator),
+                Err(OperationError::RecoveryRequired)
+            ),
+            "{field}"
+        );
+    }
+    r.store.close().await.unwrap();
 }
 
 #[tokio::test]

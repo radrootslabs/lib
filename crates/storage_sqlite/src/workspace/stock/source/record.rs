@@ -267,3 +267,141 @@ pub(super) async fn confirm_parts(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::tests::participant;
+    use radroots_domain::UnixSeconds;
+
+    fn retained_header() -> (AttachmentInput, Header) {
+        let (input, _, _) = SellerStockConfig::new(
+            participant(),
+            participant(),
+            "source owner",
+            UnixSeconds::new(200).unwrap(),
+        )
+        .unwrap()
+        .enroll(
+            UnixSeconds::new(100).unwrap(),
+            WorkspaceId::from_bytes([15; 32]),
+            ExecutorId::from_bytes([16; 32]),
+            GrantId::from_bytes([17; 32]),
+            AttachmentProof::from_protected_input(&[18; 32]).unwrap(),
+        )
+        .unwrap();
+        let mut header = Header {
+            version: 1,
+            manifest: Manifest {
+                envelope: EnvelopeEventId::from_bytes([19; 32]),
+                seal: EnvelopeEventId::from_bytes([20; 32]),
+                rumor: RumorEventId::from_bytes([21; 32]),
+                profile: StockSourceProfile::Known,
+                record: Some(RecordId::from_bytes([22; 32])),
+                canonical_digest: Some([23; 32]),
+                pieces: [
+                    Piece {
+                        bytes: 64 * 1024,
+                        digest: [24; 32],
+                        parts: 4,
+                    },
+                    Piece {
+                        bytes: 16 * 1024,
+                        digest: [25; 32],
+                        parts: 1,
+                    },
+                    Piece {
+                        bytes: 1,
+                        digest: [26; 32],
+                        parts: 1,
+                    },
+                ],
+            },
+            transaction: TransactionId::from_bytes([27; 32]),
+            revision: Sequence::new(1).unwrap(),
+            previous: None,
+            head: CheckpointDigest::from_bytes([0; 32]),
+            grant: input.grant_id(),
+            principal: "source owner".into(),
+            authorization: StockAuthorizationRef::from_host_metadata(
+                Sequence::new(1).unwrap(),
+                CheckpointDigest::from_bytes([28; 32]),
+            )
+            .unwrap(),
+        };
+        header.head = head(&input, &header).unwrap();
+        (input, header)
+    }
+
+    #[test]
+    fn source_header_preserves_the_canonical_profile_and_part_bounds() {
+        let (input, header) = retained_header();
+        let wire = encode(&header).unwrap();
+        let decoded: Header = crate::workspace::stock::closed_record(&wire).unwrap();
+        decoded.validate(&input).unwrap();
+        let receipt = decoded.receipt(&input).unwrap();
+        assert_eq!(receipt.transaction_id(), header.transaction);
+        assert_eq!(receipt.profile(), StockSourceProfile::Known);
+        assert_eq!(receipt.checkpoint().head(), Some(header.head));
+
+        type HeaderChange = fn(&mut Header);
+        let changes: &[(&str, HeaderChange)] = &[
+            ("version", |header| header.version = 2),
+            ("zero revision", |header| {
+                header.revision = Sequence::new(0).unwrap()
+            }),
+            ("missing predecessor", |header| {
+                header.revision = Sequence::new(2).unwrap()
+            }),
+            ("empty observer", |header| header.principal.clear()),
+            ("oversized observer", |header| {
+                header.principal = "p".repeat(129)
+            }),
+            ("control character in observer", |header| {
+                header.principal.push('\n')
+            }),
+            ("missing canonical record", |header| {
+                header.manifest.record = None
+            }),
+            ("missing canonical digest", |header| {
+                header.manifest.canonical_digest = None
+            }),
+            ("empty piece", |header| header.manifest.pieces[0].bytes = 0),
+            ("piece above limit", |header| {
+                header.manifest.pieces[0].bytes += 1
+            }),
+            ("wrong part count", |header| {
+                header.manifest.pieces[0].parts = 3
+            }),
+        ];
+        for (field, change) in changes {
+            let mut invalid = header.clone();
+            change(&mut invalid);
+            invalid.head = head(&input, &invalid).unwrap();
+            assert!(
+                matches!(
+                    invalid.validate(&input),
+                    Err(OperationError::RecoveryRequired)
+                ),
+                "{field}"
+            );
+        }
+
+        let mut wrong_head = header.clone();
+        wrong_head.head = CheckpointDigest::from_bytes([29; 32]);
+        assert!(matches!(
+            wrong_head.validate(&input),
+            Err(OperationError::RecoveryRequired)
+        ));
+        let mut unsupported = header;
+        unsupported.manifest.profile = StockSourceProfile::Unsupported;
+        unsupported.manifest.record = None;
+        unsupported.manifest.canonical_digest = None;
+        unsupported.head = head(&input, &unsupported).unwrap();
+        unsupported.validate(&input).unwrap();
+        assert_eq!(
+            unsupported.receipt(&input).unwrap().profile(),
+            StockSourceProfile::Unsupported
+        );
+    }
+}
