@@ -120,14 +120,14 @@ pub(super) async fn read_revision(
     crypto: &WorkspaceCrypto,
     revision: u64,
 ) -> Result<RetainedHeader, OperationError> {
-    let revision = i64::try_from(revision).map_err(|_| OperationError::RecoveryRequired)?;
+    let indexed_revision = i64::try_from(revision).map_err(|_| OperationError::RecoveryRequired)?;
     let row = sqlx::query(
         "SELECT record_id,transaction_id,revision,chain_head,
                 CASE WHEN length(protected) BETWEEN 1 AND 262144 THEN protected END,
                 envelope_id
          FROM stock_source_evidence WHERE revision=? AND length(envelope_id)=32",
     )
-    .bind(revision)
+    .bind(indexed_revision)
     .fetch_optional(connection)
     .await
     .map_err(|_| OperationError::RecoveryRequired)?
@@ -140,7 +140,11 @@ pub(super) async fn read_revision(
             .try_into()
             .map_err(|_| OperationError::RecoveryRequired)?,
     );
-    authenticate_evidence(row, input, crypto, envelope).await
+    let retained = authenticate_evidence(row, input, crypto, envelope).await?;
+    if retained.header.revision.get() != revision {
+        return Err(OperationError::RecoveryRequired);
+    }
+    Ok(retained)
 }
 
 async fn authenticate_evidence(
@@ -223,15 +227,15 @@ pub(super) async fn canonical(
     })?;
     Ok(Some((canonical, protected)))
 }
-async fn read_part(
+pub(super) async fn read_part(
     connection: &mut SqliteConnection,
     envelope: EnvelopeEventId,
     role: u8,
     part: u8,
-) -> Result<Vec<u8>, OperationError> {
-    sqlx::query_scalar(
-        "SELECT protected FROM stock_source_parts
-         WHERE envelope_id=? AND role=? AND part=? AND length(protected) BETWEEN 1 AND 262144",
+) -> Result<Option<Vec<u8>>, OperationError> {
+    sqlx::query_scalar::<_, Option<Vec<u8>>>(
+        "SELECT CASE WHEN length(protected) BETWEEN 1 AND 262144 THEN protected END
+         FROM stock_source_parts WHERE envelope_id=? AND role=? AND part=?",
     )
     .bind(envelope.as_bytes().as_slice())
     .bind(i64::from(role))
@@ -239,7 +243,8 @@ async fn read_part(
     .fetch_optional(connection)
     .await
     .map_err(|_| OperationError::RecoveryRequired)?
-    .ok_or(OperationError::RecoveryRequired)
+    .map(|value| value.ok_or(OperationError::RecoveryRequired))
+    .transpose()
 }
 
 fn parts_hash() -> Sha256 {
@@ -277,7 +282,9 @@ pub(super) async fn pieces(
     let mut count = 0;
     for (role, piece) in header.manifest.pieces.iter().enumerate() {
         for part in 0..piece.parts {
-            let protected = read_part(connection, envelope, role as u8, part).await?;
+            let protected = read_part(connection, envelope, role as u8, part)
+                .await?
+                .ok_or(OperationError::RecoveryRequired)?;
             hash_part(&mut witness, role as u8, part, &protected);
             let clear = crypto
                 .open_stock_record(
@@ -324,7 +331,9 @@ pub(super) async fn confirm_parts(
     let mut count = 0;
     for (role, piece) in header.manifest.pieces.iter().enumerate() {
         for part in 0..piece.parts {
-            let protected = read_part(connection, envelope, role as u8, part).await?;
+            let protected = read_part(connection, envelope, role as u8, part)
+                .await?
+                .ok_or(OperationError::RecoveryRequired)?;
             hash_part(&mut hash, role as u8, part, &protected);
             count += 1;
         }
@@ -461,6 +470,7 @@ mod tests {
             assert_eq!(actual.as_slice(), expected);
         }
         confirm_parts(&mut db, &header, witness).await.unwrap();
+        assert!(read_part(&mut db, envelope, 2, 1).await.unwrap().is_none());
 
         let shortened = crypto
             .seal_stock_record(
@@ -505,6 +515,24 @@ mod tests {
         ));
         assert_eq!(
             confirm_parts(&mut tx, &header, witness).await,
+            Err(OperationError::RecoveryRequired)
+        );
+        tx.rollback().await.unwrap();
+
+        sqlx::query("PRAGMA ignore_check_constraints=ON")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        let mut tx = db.begin().await.unwrap();
+        let changed = sqlx::query(
+            "UPDATE stock_source_parts SET protected=zeroblob(0) WHERE role=2 AND part=0",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        assert_eq!(
+            read_part(&mut tx, envelope, 2, 0).await,
             Err(OperationError::RecoveryRequired)
         );
         tx.rollback().await.unwrap();

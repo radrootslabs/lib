@@ -102,7 +102,7 @@ pub(in crate::workspace::stock) async fn authenticate(
         let retained = record::read_revision(connection, input, crypto, revision).await?;
         let header = &retained.header;
         let envelope = header.manifest.envelope;
-        if header.revision.get() != revision || Some(header.head) != expected {
+        if Some(header.head) != expected {
             return Err(OperationError::RecoveryRequired);
         }
         hash_row(
