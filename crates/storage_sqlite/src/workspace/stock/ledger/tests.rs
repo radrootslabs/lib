@@ -394,3 +394,75 @@ async fn authenticated_body_parts_still_require_the_exact_length_and_digest() {
         .unwrap();
     assert_eq!(verified.body.as_slice(), original);
 }
+
+#[tokio::test]
+async fn retained_part_witness_refuses_incomplete_or_out_of_bounds_sql_rows() {
+    let fixture = CryptoFixture::new();
+    let input = selection();
+    let crypto = fixture.crypto();
+    let mut connection = database(&input).await;
+    let expected_body = vec![0x52; BODY_MAX_BYTES];
+    let prepared = prepare(&crypto, &input, header(&input), &expected_body)
+        .await
+        .unwrap();
+    insert(&mut connection, &input, &prepared).await;
+    let actor = prepared.header.actor;
+    let operation = prepared.header.operation;
+    let (parts, witness) = raw_parts_witness(
+        &mut connection,
+        actor.participant().as_bytes(),
+        operation.as_bytes(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(usize::from(parts), MAX_PARTS);
+    confirm_parts(&mut connection, actor, operation, witness, parts)
+        .await
+        .unwrap();
+    for requested in [0, 1, MAX_PARTS as u8 + 1] {
+        assert_eq!(
+            confirm_parts(&mut connection, actor, operation, witness, requested).await,
+            Err(OperationError::RecoveryRequired),
+            "expected count {requested}"
+        );
+    }
+
+    sqlx::raw_sql("PRAGMA foreign_keys=OFF; PRAGMA ignore_check_constraints=ON")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    for (statement, expected_rows) in [
+        ("DELETE FROM stock_operation_parts", u64::from(parts)),
+        ("DELETE FROM stock_operation_parts WHERE part=3", 1),
+        (
+            "INSERT INTO stock_operation_parts(actor,grant_id,operation_id,part,protected)
+             SELECT actor,grant_id,operation_id,16,protected FROM stock_operation_parts WHERE part=0",
+            1,
+        ),
+        (
+            "UPDATE stock_operation_parts SET protected=zeroblob(262145) WHERE part=4",
+            1,
+        ),
+        ("UPDATE stock_operation_parts SET grant_id=X'01' WHERE part=5", 1),
+    ] {
+        let mut tx = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        assert_eq!(
+            sqlx::raw_sql(statement).execute(&mut *tx).await.unwrap().rows_affected(),
+            expected_rows
+        );
+        assert_eq!(
+            raw_parts_witness(&mut tx, actor.participant().as_bytes(), operation.as_bytes()).await,
+            Err(OperationError::RecoveryRequired),
+            "{statement}"
+        );
+        assert!(read(&mut tx, &input, &crypto, operation).await.is_err());
+        tx.rollback().await.unwrap();
+    }
+    let original = read(&mut connection, &input, &crypto, operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.body.as_slice(), expected_body.as_slice());
+    assert_eq!(original.parts_witness, witness);
+    original.confirm_frame(&mut connection).await.unwrap();
+}
