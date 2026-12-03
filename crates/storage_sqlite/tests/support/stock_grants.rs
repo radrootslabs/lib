@@ -742,6 +742,100 @@ async fn grant_mutation_faults_roll_back_all_rows_and_original_transaction_repla
 }
 
 #[tokio::test]
+async fn retained_grant_replay_accepts_only_its_captured_prior_or_the_current_authority() {
+    let f = Fixture::new();
+    let (store, enrollment, owner) = create(&f).await;
+    let input = owner.input();
+    let namespace = SellerAuthoritySelection::from_attachment(input);
+    let grant = |label: &str, expires| {
+        StockGrantEnrollment::prepare(
+            &namespace,
+            label.into(),
+            UnixSeconds::new(expires).unwrap(),
+            StockGrantScope::full_inventory(),
+        )
+        .unwrap()
+    };
+    let before = minimum(&owner);
+    let first_grant = grant("first-device", 190);
+    let other = grant("second-device", 180);
+    let initial = grant_committed(
+        store
+            .enroll_stock_grant(owner.clone(), before, enrollment.proof(), &first_grant)
+            .await
+            .unwrap(),
+    );
+    let intermediate = checkpoint(&store, input, enrollment.proof()).await;
+    let second = grant_committed(
+        store
+            .enroll_stock_grant(owner.clone(), intermediate, enrollment.proof(), &other)
+            .await
+            .unwrap(),
+    );
+    let latest = checkpoint(&store, input, enrollment.proof()).await;
+    assert_eq!(intermediate.authorization(), Some(initial.authorization()));
+    assert_eq!(latest.authorization(), Some(second.authorization()));
+    assert_ne!(before.authorization(), intermediate.authorization());
+    assert_ne!(intermediate.authorization(), latest.authorization());
+
+    for original_or_current in [before, latest] {
+        let repeated = grant_committed(
+            store
+                .enroll_stock_grant(
+                    owner.clone(),
+                    original_or_current,
+                    enrollment.proof(),
+                    &first_grant,
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(repeated, initial);
+    }
+    assert_eq!(
+        store
+            .enroll_stock_grant(
+                owner.clone(),
+                intermediate,
+                enrollment.proof(),
+                &first_grant
+            )
+            .await,
+        Err(WorkspaceError::InvalidInput)
+    );
+    let fresh = grant("third-device", 175);
+    assert_eq!(
+        store
+            .enroll_stock_grant(owner.clone(), intermediate, enrollment.proof(), &fresh)
+            .await,
+        Err(WorkspaceError::StaleCheckpoint)
+    );
+    let expired = grant("expired-device", f.clock.now().unwrap().get());
+    assert_eq!(
+        store
+            .enroll_stock_grant(owner.clone(), latest, enrollment.proof(), &expired)
+            .await,
+        Err(WorkspaceError::InvalidInput)
+    );
+    assert_eq!(checkpoint(&store, input, enrollment.proof()).await, latest);
+    let mut db = database(&f).await;
+    for (query, count) in [
+        ("SELECT count(*) FROM stock_grants", 3_i64),
+        ("SELECT count(*) FROM stock_grant_changes", 2),
+    ] {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(query)
+                .fetch_one(&mut db)
+                .await
+                .unwrap(),
+            count
+        );
+    }
+    db.close().await.unwrap();
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn unknown_grant_commit_fences_the_worker_and_reopen_recovers_the_original_prepared_identity()
 {
     let f = Fixture::new();
