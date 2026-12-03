@@ -64,24 +64,7 @@ pub(in crate::workspace::stock) async fn read_entry(
     .ok_or(OperationError::RecoveryRequired)?;
     let selected = intent(&plan.bound, body.recipient, CancellationSignal::new())?;
     let header = &frame.header;
-    if body.version != 1
-        || header.related_operation != Some(body.operation)
-        || header.digest != plan.bound.plan().command_digest()
-        || body.operation != plan.bound.plan().operation_id()
-        || header.actor != plan.frame.header.actor
-        || header.order != plan.frame.header.order
-        || header.revision <= plan.frame.header.revision
-        || body.plan_transaction != plan.frame.header.transaction
-        || body.plan_head != plan.frame.header.head
-        || body.plan_digest != *plan.bound.plan().digest()
-        || body.intent != *selected.binding().digest()
-        || body.deadline != plan.bound.preparation().first_issue_deadline()
-        || body.claimed_at < plan.bound.bound_at()
-        || body.claimed_at >= body.deadline
-        || head(header, &frame.body) != header.head
-    {
-        return Err(OperationError::RecoveryRequired);
-    }
+    validate_metadata(header, &body, &frame.body, &plan, &selected)?;
     let projection = Projection {
         operation: body.operation,
         recipient: body.recipient,
@@ -107,6 +90,116 @@ pub(in crate::workspace::stock) async fn read_entry(
     };
     retained.confirm(connection).await?;
     Ok(Some(retained))
+}
+
+fn validate_metadata(
+    header: &ledger::Header,
+    body: &Body,
+    raw: &[u8],
+    plan: &signing_plan::codec::Retained,
+    selected: &SigningIntent,
+) -> Result<(), OperationError> {
+    if body.version != 1
+        || header.related_operation != Some(body.operation)
+        || header.digest != plan.bound.plan().command_digest()
+        || body.operation != plan.bound.plan().operation_id()
+        || header.actor != plan.frame.header.actor
+        || header.order != plan.frame.header.order
+        || header.revision <= plan.frame.header.revision
+        || body.plan_transaction != plan.frame.header.transaction
+        || body.plan_head != plan.frame.header.head
+        || body.plan_digest != *plan.bound.plan().digest()
+        || body.intent != *selected.binding().digest()
+        || body.deadline != plan.bound.preparation().first_issue_deadline()
+        || body.claimed_at < plan.bound.bound_at()
+        || body.claimed_at >= body.deadline
+        || head(header, raw) != header.head
+    {
+        return Err(OperationError::RecoveryRequired);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(in crate::workspace::stock) async fn verify_metadata_regressions(
+    connection: &mut SqliteConnection,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+    frame: &ledger::Retained,
+) {
+    use radroots_domain::CheckpointDigest;
+
+    let decode_body = || super::super::super::closed_record::<Body>(&frame.body).unwrap();
+    let encoded_header = serde_json::to_vec(&frame.header).unwrap();
+    let decode_header = || serde_json::from_slice::<ledger::Header>(&encoded_header).unwrap();
+    let body = decode_body();
+    let plan = signing_plan::read_entry(connection, input, crypto, body.plan_entry)
+        .await
+        .unwrap()
+        .unwrap();
+    let selected = intent(&plan.bound, body.recipient, CancellationSignal::new()).unwrap();
+    let validate = |header: &ledger::Header, body: &Body| {
+        validate_metadata(header, body, &frame.body, &plan, &selected)
+    };
+    validate(&frame.header, &body).unwrap();
+
+    type Change = fn(&mut ledger::Header, &mut Body);
+    let changes: &[(&str, Change)] = &[
+        ("version", |_, body| body.version = 2),
+        ("related operation", |header, _| {
+            header.related_operation = None
+        }),
+        ("command digest", |header, _| {
+            header.digest = CommandDigest::from_bytes([73; 32])
+        }),
+        ("plan operation", |header, body| {
+            body.operation = OperationId::from_bytes([74; 32]);
+            header.related_operation = Some(body.operation);
+        }),
+        ("actor", |header, _| {
+            header.actor = radroots_domain::ActorRef::new(
+                header.actor.participant(),
+                header.actor.role(),
+                None,
+                Some(radroots_domain::GrantId::from_bytes([75; 32])),
+            );
+        }),
+        ("order", |header, _| header.order = None),
+        ("revision", |header, _| {
+            header.revision = Sequence::new(1).unwrap()
+        }),
+        ("plan transaction", |_, body| {
+            body.plan_transaction = TransactionId::from_bytes([76; 32])
+        }),
+        ("plan head", |_, body| {
+            body.plan_head = CheckpointDigest::from_bytes([77; 32])
+        }),
+        ("plan digest", |_, body| body.plan_digest = [78; 32]),
+        ("intent", |_, body| body.intent = [79; 32]),
+        ("issuance deadline", |_, body| {
+            body.deadline = UnixSeconds::new(0).unwrap()
+        }),
+        ("claimed before plan", |_, body| {
+            body.claimed_at = UnixSeconds::new(0).unwrap()
+        }),
+        ("claimed at deadline", |_, body| {
+            body.claimed_at = body.deadline
+        }),
+        ("claim head", |header, _| {
+            header.head = CheckpointDigest::from_bytes([80; 32])
+        }),
+    ];
+    for (field, change) in changes {
+        let mut header = decode_header();
+        let mut body = decode_body();
+        change(&mut header, &mut body);
+        assert_eq!(
+            validate(&header, &body),
+            Err(OperationError::RecoveryRequired),
+            "{field}"
+        );
+    }
+    validate(&frame.header, &body).unwrap();
 }
 impl Retained {
     pub(in crate::workspace::stock) fn identity(&self) -> EntryIdentity {

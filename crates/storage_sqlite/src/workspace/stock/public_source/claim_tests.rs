@@ -47,6 +47,54 @@ async fn ready(r: &Rig) -> StockAcceptanceReceipt {
 }
 
 #[tokio::test]
+async fn signing_claim_codec_revalidates_every_original_plan_and_attempt_coordinate() {
+    use crate::workspace::stock::issuance::claim::codec;
+
+    let r = Rig::new().await;
+    let preparation = ready(&r).await;
+    let recipient = preparation.rumor().recipients()[0];
+    let StockClaimOutcome::Fresh(permit) = claim(&r, &preparation, recipient).await.unwrap() else {
+        panic!("the exact original claim must commit");
+    };
+    let attempt = permit.report().attempt();
+    let entry = OperationId::from_bytes(*permit.report().attempt_id().as_bytes());
+    let mut connection = database(&r).await;
+    let input = r.enrollment.input();
+    let crypto = r.fixture.crypto();
+    assert!(
+        codec::read_entry(
+            &mut connection,
+            input,
+            &crypto,
+            OperationId::from_bytes([0xd9; 32])
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(matches!(
+        codec::read_entry(
+            &mut connection,
+            input,
+            &crypto,
+            preparation.attempt().operation_id()
+        )
+        .await,
+        Err(OperationError::RecoveryRequired)
+    ));
+    let retained = codec::read_entry(&mut connection, input, &crypto, entry)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.report.attempt(), attempt);
+    assert_eq!(retained.report.binding(), permit.report().binding());
+    codec::verify_metadata_regressions(&mut connection, input, &crypto, &retained.frame).await;
+    retained.confirm(&mut connection).await.unwrap();
+    connection.close().await.unwrap();
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn fresh_claim_refuses_damaged_current_pool_backing() {
     let r = Rig::new().await;
     let receipt = ready(&r).await;
