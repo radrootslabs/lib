@@ -280,3 +280,7 @@ fn decode_inner(
         _ => Err(OperationError::RecoveryRequired),
     }
 }
+
+#[cfg(test)]
+#[path = "tests/catalog_codec.rs"]
+mod tests;
