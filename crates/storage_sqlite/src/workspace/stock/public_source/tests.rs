@@ -455,6 +455,14 @@ async fn retained_public_observation_requires_consistent_metadata_and_projection
     type HeaderChange = fn(&mut record::Header);
     let checks: &[(&str, HeaderChange)] = &[
         ("format version", |header| header.version = 2),
+        ("nonadministrator", |header| {
+            let grant = [128; 32];
+            assert_ne!(header.grant, GrantId::from_bytes(grant));
+            header.grant = GrantId::from_bytes(grant);
+        }),
+        ("noncanonical event time", |header| {
+            header.manifest.created_at.insert(0, '0')
+        }),
         ("empty observer", |header| header.principal.clear()),
         ("oversized observer", |header| {
             header.principal = "p".repeat(129)
@@ -500,6 +508,12 @@ async fn retained_public_observation_requires_consistent_metadata_and_projection
             "{field}"
         );
     }
+    let mut unbound = header;
+    unbound.head = None;
+    assert!(matches!(
+        unbound.validate(input, administrator),
+        Err(OperationError::RecoveryRequired)
+    ));
     r.store.close().await.unwrap();
 }
 
@@ -1264,4 +1278,97 @@ async fn actual_inventory_private_sources_consent_and_grant_changes_preserve_pub
         .unwrap();
     assert_eq!(pool.snapshot().balances().physical().available.get(), 1);
     r.store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn later_lower_id_wins_a_public_listing_time_tie_without_losing_either_original() {
+    let r = Rig::new().await;
+    let higher = r.capture("listing_fixed");
+    let lower = r.capture("listing_shuffled");
+    let coordinate = higher.listing_revision().coordinate();
+    assert_eq!(lower.listing_revision().coordinate(), coordinate);
+    assert_eq!(lower.created_at, higher.created_at);
+    assert!(
+        lower.listing_revision().event_id().as_bytes()
+            < higher.listing_revision().event_id().as_bytes()
+    );
+
+    let first = r.retain(&higher).await;
+    assert!(first.selected_at_retention());
+    let prior = r
+        .store
+        .stock_listing_head(
+            r.binding.clone(),
+            r.minimum().await,
+            coordinate,
+            r.enrollment.proof(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prior.receipt(), &first);
+    assert_eq!(prior.raw_json(), vector("listing_fixed"));
+
+    let second = r.retain(&lower).await;
+    assert!(second.selected_at_retention());
+    let minimum = r.minimum().await;
+    let head = r
+        .store
+        .stock_listing_head(r.binding.clone(), minimum, coordinate, r.enrollment.proof())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(head.receipt(), &second);
+    assert_eq!(head.raw_json(), vector("listing_shuffled"));
+    assert!(head.is_current_observed());
+
+    for (revision, receipt, fixture, current) in [
+        (higher.listing_revision(), first, "listing_fixed", false),
+        (lower.listing_revision(), second, "listing_shuffled", true),
+    ] {
+        let original = r
+            .store
+            .stock_listing_source(r.binding.clone(), minimum, revision, r.enrollment.proof())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(original.receipt(), &receipt);
+        assert_eq!(original.raw_json(), vector(fixture));
+        assert_eq!(original.is_current_observed(), current);
+    }
+    r.store.close().await.unwrap();
+}
+
+#[test]
+fn retained_public_head_requires_version_revision_and_coordinate() {
+    let coordinate = ListingCoordinate::new(participant(), ListingId::from_bytes([1; 16]));
+    let before = record::Head {
+        version: 1,
+        listing: ListingRevision::new(coordinate, EnvelopeEventId::from_bytes([1; 32])),
+        created_at: "100".to_owned(),
+        revision: Sequence::new(1).unwrap(),
+    };
+    let candidate = record::Head {
+        version: 1,
+        listing: ListingRevision::new(coordinate, EnvelopeEventId::from_bytes([2; 32])),
+        created_at: "101".to_owned(),
+        revision: Sequence::new(2).unwrap(),
+    };
+    assert!(record::select(Some(&before), candidate.clone()).is_ok_and(|head| head == candidate));
+
+    let mut wrong_version = candidate.clone();
+    wrong_version.version = 0;
+    let mut missing_revision = candidate.clone();
+    missing_revision.revision = Sequence::new(0).unwrap();
+    let mut wrong_coordinate = candidate;
+    wrong_coordinate.listing = ListingRevision::new(
+        ListingCoordinate::new(participant(), ListingId::from_bytes([2; 16])),
+        wrong_coordinate.listing.event_id(),
+    );
+    for invalid in [wrong_version, missing_revision, wrong_coordinate] {
+        assert!(matches!(
+            record::select(Some(&before), invalid),
+            Err(OperationError::RecoveryRequired)
+        ));
+    }
 }
