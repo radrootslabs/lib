@@ -398,6 +398,9 @@ pub(in crate::workspace::stock) fn verify_retained_metadata_regressions(
     };
     validate(&original).unwrap();
     assert!(!original.movements.is_empty());
+    assert!(!original.allocations.is_empty());
+    assert!(!original.mappings.is_empty());
+    assert!(!original.pools.is_empty());
 
     type MetadataChange = fn(&mut Body<'_>);
     let changes: &[(&str, MetadataChange)] = &[
@@ -437,6 +440,36 @@ pub(in crate::workspace::stock) fn verify_retained_metadata_regressions(
         ("issuance limit after expiry", |body| {
             body.issue_before = UnixSeconds::new(body.expires.get() + 1).unwrap();
         }),
+        ("issuance window beyond the maximum", |body| {
+            body.observed_at = UnixSeconds::new(1).unwrap();
+            body.issue_before = UnixSeconds::new(122).unwrap();
+        }),
+        ("source authorization", |body| {
+            body.source_minimum.authorization = StockAuthorizationRef::from_host_metadata(
+                Sequence::new(63).unwrap(),
+                CheckpointDigest::from_bytes([127; 32]),
+            )
+            .unwrap();
+        }),
+        ("listing authorization", |body| {
+            body.listing_minimum.authorization = StockAuthorizationRef::from_host_metadata(
+                Sequence::new(63).unwrap(),
+                CheckpointDigest::from_bytes([128; 32]),
+            )
+            .unwrap();
+        }),
+        ("source authority", |body| {
+            body.source_minimum.authority = radroots_domain::AuthorityRef::new(
+                ExecutorId::from_bytes([129; 32]),
+                body.source_minimum.authority.generation(),
+            );
+        }),
+        ("listing authority", |body| {
+            body.listing_minimum.authority = radroots_domain::AuthorityRef::new(
+                ExecutorId::from_bytes([130; 32]),
+                body.listing_minimum.authority.generation(),
+            );
+        }),
         ("source checkpoint shape", |body| {
             body.source_minimum.head = if body.source_minimum.head.is_some() {
                 None
@@ -460,6 +493,15 @@ pub(in crate::workspace::stock) fn verify_retained_metadata_regressions(
             body.effects.resize(65, body.effects[0]);
             body.movements = (0..65).map(|index| [index; 32]).collect();
         }),
+        ("too many allocations", |body| {
+            body.allocations.resize(65, body.allocations[0])
+        }),
+        ("too many mappings", |body| {
+            body.mappings.resize(33, body.mappings[0])
+        }),
+        ("too many pools", |body| {
+            body.pools.resize(97, body.pools[0])
+        }),
     ];
     for (field, change) in changes {
         let mut body = decode();
@@ -469,6 +511,47 @@ pub(in crate::workspace::stock) fn verify_retained_metadata_regressions(
             "{field}"
         );
     }
+
+    let retained_header = serde_json::to_vec(&frame.header).unwrap();
+    type HeaderChange = fn(&mut ledger::Header);
+    let changes: &[(&str, HeaderChange)] = &[
+        ("different operation", |header| {
+            header.operation = OperationId::from_bytes([131; 32])
+        }),
+        ("different digest", |header| {
+            header.digest = CommandDigest::from_bytes([132; 32])
+        }),
+        ("missing order", |header| header.order = None),
+    ];
+    for (field, change) in changes {
+        let mut header: ledger::Header = serde_json::from_slice(&retained_header).unwrap();
+        change(&mut header);
+        assert!(
+            matches!(
+                validate_retained_metadata(
+                    &original,
+                    &command,
+                    &terms,
+                    terms_digest,
+                    &header,
+                    input
+                ),
+                Err(OperationError::RecoveryRequired)
+            ),
+            "{field}"
+        );
+    }
+    assert!(matches!(
+        validate_retained_metadata(
+            &original,
+            &command,
+            &terms,
+            TermsDigest::from_bytes([133; 32]),
+            &frame.header,
+            input,
+        ),
+        Err(OperationError::RecoveryRequired)
+    ));
 }
 
 pub(in crate::workspace::stock) async fn read(
