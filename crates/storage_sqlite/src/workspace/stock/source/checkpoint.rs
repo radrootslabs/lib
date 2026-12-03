@@ -99,15 +99,9 @@ pub(in crate::workspace::stock) async fn authenticate(
     let mut expected = current.head;
     let mut hash = hash();
     for revision in (1..=upper).rev() {
-        let id:Vec<u8>=sqlx::query_scalar("SELECT envelope_id FROM stock_source_evidence WHERE revision=? AND length(envelope_id)=32").bind(revision as i64).fetch_optional(&mut *connection).await.map_err(|_|OperationError::RecoveryRequired)?.ok_or(OperationError::RecoveryRequired)?;
-        let envelope = EnvelopeEventId::from_bytes(
-            id.try_into()
-                .map_err(|_| OperationError::RecoveryRequired)?,
-        );
-        let retained = record::read(connection, input, crypto, envelope)
-            .await?
-            .ok_or(OperationError::RecoveryRequired)?;
+        let retained = record::read_revision(connection, input, crypto, revision).await?;
         let header = &retained.header;
+        let envelope = header.manifest.envelope;
         if header.revision.get() != revision || Some(header.head) != expected {
             return Err(OperationError::RecoveryRequired);
         }

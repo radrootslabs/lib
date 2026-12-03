@@ -1,5 +1,5 @@
 use super::*;
-use sqlx::Row;
+use sqlx::{Row, sqlite::SqliteRow};
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Header {
@@ -109,6 +109,46 @@ pub(super) async fn read(
 ) -> Result<Option<RetainedHeader>, OperationError> {
     let row=sqlx::query("SELECT record_id,transaction_id,revision,chain_head,CASE WHEN length(protected) BETWEEN 1 AND 262144 THEN protected END FROM stock_source_evidence WHERE envelope_id=?").bind(envelope.as_bytes().as_slice()).fetch_optional(connection).await.map_err(|_|OperationError::RecoveryRequired)?;
     let Some(row) = row else { return Ok(None) };
+    authenticate_evidence(row, input, crypto, envelope)
+        .await
+        .map(Some)
+}
+
+pub(super) async fn read_revision(
+    connection: &mut SqliteConnection,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+    revision: u64,
+) -> Result<RetainedHeader, OperationError> {
+    let revision = i64::try_from(revision).map_err(|_| OperationError::RecoveryRequired)?;
+    let row = sqlx::query(
+        "SELECT record_id,transaction_id,revision,chain_head,
+                CASE WHEN length(protected) BETWEEN 1 AND 262144 THEN protected END,
+                envelope_id
+         FROM stock_source_evidence WHERE revision=? AND length(envelope_id)=32",
+    )
+    .bind(revision)
+    .fetch_optional(connection)
+    .await
+    .map_err(|_| OperationError::RecoveryRequired)?
+    .ok_or(OperationError::RecoveryRequired)?;
+    let envelope: Vec<u8> = row
+        .try_get(5)
+        .map_err(|_| OperationError::RecoveryRequired)?;
+    let envelope = EnvelopeEventId::from_bytes(
+        envelope
+            .try_into()
+            .map_err(|_| OperationError::RecoveryRequired)?,
+    );
+    authenticate_evidence(row, input, crypto, envelope).await
+}
+
+async fn authenticate_evidence(
+    row: SqliteRow,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+    envelope: EnvelopeEventId,
+) -> Result<RetainedHeader, OperationError> {
     let protected: Vec<u8> = row
         .try_get::<Option<Vec<u8>>, _>(4)
         .map_err(|_| OperationError::RecoveryRequired)?
@@ -141,7 +181,7 @@ pub(super) async fn read(
     {
         return Err(OperationError::RecoveryRequired);
     }
-    Ok(Some(RetainedHeader { header, protected }))
+    Ok(RetainedHeader { header, protected })
 }
 pub(super) fn part_id(envelope: EnvelopeEventId, role: u8, part: u8) -> [u8; 32] {
     let mut hash = Sha256::new();
