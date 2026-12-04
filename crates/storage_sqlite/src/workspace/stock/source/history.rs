@@ -415,3 +415,88 @@ impl Prepared {
         self.public.confirm(connection).await
     }
 }
+
+#[cfg(test)]
+pub(in crate::workspace::stock) async fn verify_retained_rumor_parts(
+    connection: &mut SqliteConnection,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+) {
+    use sqlx::Connection;
+
+    let retained = record::read_revision(connection, input, crypto, 3)
+        .await
+        .unwrap();
+    let header = &retained.header;
+    assert_eq!(header.manifest.profile, StockSourceProfile::Unsupported);
+    assert_eq!(header.manifest.pieces[2].parts, 1);
+    assert!(header.manifest.pieces[2].bytes < 16 * 1024);
+    let mut original_hash = unknown_hash();
+    let original = original_rumor(connection, input, crypto, header, &mut original_hash)
+        .await
+        .unwrap();
+    assert_eq!(original.event_id(), header.manifest.rumor);
+
+    type ChangeManifest = fn(&mut record::Header);
+    let checks: &[(&str, ChangeManifest)] = &[
+        ("wrong final part size", |header| {
+            header.manifest.pieces[2].bytes += 1
+        }),
+        ("short nonfinal part", |header| {
+            header.manifest.pieces[2].parts = 2;
+            header.manifest.pieces[2].bytes += 16 * 1024;
+        }),
+        ("wrong complete digest", |header| {
+            header.manifest.pieces[2].digest[0] ^= 1
+        }),
+        ("wrong original rumor", |header| {
+            let mut id = *header.manifest.rumor.as_bytes();
+            id[0] ^= 1;
+            header.manifest.rumor = RumorEventId::from_bytes(id);
+        }),
+    ];
+    for (name, change) in checks {
+        let mut invalid = header.clone();
+        change(&mut invalid);
+        assert!(
+            matches!(
+                original_rumor(connection, input, crypto, &invalid, &mut unknown_hash()).await,
+                Err(OperationError::RecoveryRequired)
+            ),
+            "{name}"
+        );
+    }
+
+    for change in [
+        "DELETE FROM stock_source_parts WHERE envelope_id=? AND role=2 AND part=0",
+        "INSERT INTO stock_source_parts (envelope_id,role,part,protected)
+         SELECT envelope_id,role,1,protected FROM stock_source_parts
+         WHERE envelope_id=? AND role=2 AND part=0",
+    ] {
+        let mut tx = connection.begin().await.unwrap();
+        assert_eq!(
+            sqlx::query(change)
+                .bind(header.manifest.envelope.as_bytes().as_slice())
+                .execute(&mut *tx)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        assert!(
+            matches!(
+                original_rumor(&mut tx, input, crypto, header, &mut unknown_hash()).await,
+                Err(OperationError::RecoveryRequired)
+            ),
+            "{change}"
+        );
+        tx.rollback().await.unwrap();
+    }
+    let mut restored_hash = unknown_hash();
+    let restored = original_rumor(connection, input, crypto, header, &mut restored_hash)
+        .await
+        .unwrap();
+    assert_eq!(restored.event_id(), original.event_id());
+    assert!(restored.protected_content() == original.protected_content());
+    assert_eq!(restored_hash.finalize(), original_hash.finalize());
+}
