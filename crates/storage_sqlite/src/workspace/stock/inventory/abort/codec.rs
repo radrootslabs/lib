@@ -395,4 +395,13 @@ pub(in crate::workspace::stock) async fn verify_retained_abort(
     ] {
         assert_eq!(require_original(&changed, &body, &original), invalid);
     }
+    Box::pin(proof::verify_retained_proofs(
+        connection,
+        input,
+        crypto,
+        body,
+        header,
+        original.receipt.rumor().recipients(),
+    ))
+    .await;
 }

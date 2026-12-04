@@ -291,6 +291,47 @@ async fn verify_retained_inventory_projection(catalog: i64) {
         transaction.rollback().await.unwrap();
     }
 
+    sqlx::query("PRAGMA ignore_check_constraints=ON")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    let malformed_multipart = (catalog >= 7).then_some([
+        "UPDATE stock_operations SET family=128",
+        "UPDATE stock_operations SET order_id=zeroblob(31)",
+        "UPDATE stock_operations SET related_operation=zeroblob(33)",
+        "UPDATE stock_operations SET subject_grant=zeroblob(31)",
+    ]);
+    for statement in [
+        "UPDATE stock_operations SET actor=zeroblob(31)",
+        "UPDATE stock_operations SET protected=zeroblob(0)",
+        "UPDATE stock_operations SET protected=zeroblob(262145)",
+    ]
+    .into_iter()
+    .chain(malformed_multipart.into_iter().flatten())
+    {
+        let mut transaction = connection.begin().await.unwrap();
+        assert_eq!(
+            sqlx::query(statement)
+                .execute(&mut *transaction)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1,
+            "{statement}"
+        );
+        assert_eq!(
+            ancestry.confirm(&mut transaction).await,
+            Err(OperationError::RecoveryRequired),
+            "catalog {catalog}: {statement}"
+        );
+        transaction.rollback().await.unwrap();
+        ancestry.confirm(&mut connection).await.unwrap();
+    }
+    sqlx::query("PRAGMA ignore_check_constraints=OFF")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+
     let id = original.movement.unwrap();
     let protected = original.movement_protected.as_deref().unwrap();
     let clear = crypto

@@ -273,6 +273,128 @@ pub(super) async fn read(
 }
 
 #[cfg(test)]
+pub(super) async fn verify_retained_proofs(
+    connection: &mut SqliteConnection,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+    mut body: Body,
+    header: &ledger::Header,
+    recipients: &[PublicKey; 2],
+) {
+    let Payload::Current(original) = body.proofs.clone() else {
+        return;
+    };
+    let at = body.aborted_at;
+    let revision = header.revision;
+    let mut reversed = original.clone();
+    reversed.swap(0, 1);
+    let mut rejected = vec![("recipient order", Payload::Current(reversed), at, revision)];
+
+    for (index, proof) in original.iter().enumerate() {
+        let Recipient::OriginalUnissued {
+            recipient,
+            claim,
+            unissued,
+        } = proof
+        else {
+            continue;
+        };
+        let changed_identity = |claim, unissued| {
+            let mut proofs = original.clone();
+            proofs[index] = Recipient::OriginalUnissued {
+                recipient: *recipient,
+                claim: Box::new(claim),
+                unissued: Box::new(unissued),
+            };
+            Payload::Current(proofs)
+        };
+        let missing = OperationId::from_bytes([0x91; 32]);
+        assert_ne!(missing, claim.operation);
+        let mut wrong_claim = **claim;
+        wrong_claim.protected_digest[0] ^= 1;
+        let mut wrong_unissued = **unissued;
+        wrong_unissued.protected_digest[0] ^= 1;
+        let mut omitted = original.clone();
+        omitted[index] = Recipient::Absent {
+            recipient: *recipient,
+        };
+        rejected.extend([
+            (
+                "missing claim",
+                changed_identity(
+                    Record {
+                        operation: missing,
+                        ..**claim
+                    },
+                    **unissued,
+                ),
+                at,
+                revision,
+            ),
+            (
+                "wrong claim identity",
+                changed_identity(wrong_claim, **unissued),
+                at,
+                revision,
+            ),
+            (
+                "wrong nonissuance identity",
+                changed_identity(**claim, wrong_unissued),
+                at,
+                revision,
+            ),
+            ("omitted claim", Payload::Current(omitted), at, revision),
+            (
+                "abort before claim",
+                Payload::Current(original.clone()),
+                UnixSeconds::new(0).unwrap(),
+                revision,
+            ),
+            (
+                "abort at claim revision",
+                Payload::Current(original.clone()),
+                at,
+                claim.revision,
+            ),
+            (
+                "abort at nonissuance revision",
+                Payload::Current(original.clone()),
+                at,
+                unissued.revision,
+            ),
+        ]);
+    }
+
+    let encoded = serde_json::to_vec(header).unwrap();
+    let mut changed_header: ledger::Header = serde_json::from_slice(&encoded).unwrap();
+    for (reason, proofs, aborted_at, revision) in rejected {
+        body.proofs = proofs;
+        body.aborted_at = aborted_at;
+        changed_header.revision = revision;
+        assert!(
+            matches!(
+                Box::pin(read(
+                    connection,
+                    input,
+                    crypto,
+                    &body,
+                    &changed_header,
+                    recipients
+                ))
+                .await,
+                Err(OperationError::RecoveryRequired)
+            ),
+            "{reason}"
+        );
+    }
+    body.proofs = Payload::Current(original);
+    body.aborted_at = at;
+    Box::pin(read(connection, input, crypto, &body, header, recipients))
+        .await
+        .unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -399,6 +399,112 @@ fn entry(descriptor: Option<Vec<u8>>) -> Result<OperationId, OperationError> {
 }
 
 #[cfg(test)]
+pub(in crate::workspace::stock) fn verify_retained_reduction(
+    first: &StockDeliveryAttempt,
+    later: &StockDeliveryAttempt,
+    outcome: &StockDeliveryObservation,
+    other_recipient: PublicKey,
+    different_policy: &DeliveryIntent,
+) {
+    let original = first.source().receipt();
+    let participant = original.recipient();
+    assert_ne!(participant, other_recipient);
+    assert_eq!(first.target_ordinals(), &[1]);
+    assert_eq!(later.target_ordinals(), &[2]);
+    assert_ne!(
+        first.intent().publication_policy_digest(),
+        different_policy.publication_policy_digest()
+    );
+    let empty = || Recipient {
+        participant,
+        source: None,
+        original: Some(original),
+        first: None,
+        first_source: None,
+        attempts: 0,
+        selected_attempts: 0,
+        endpoints: vec![],
+    };
+    let after_first = || {
+        let mut recipient = empty();
+        recipient.observe_attempt(first).unwrap();
+        recipient
+    };
+
+    let mut missing_original = empty();
+    missing_original.original = None;
+    assert_eq!(
+        missing_original.observe_attempt(first),
+        Err(OperationError::RecoveryRequired)
+    );
+    assert_eq!(
+        empty().observe_attempt(later),
+        Err(OperationError::RecoveryRequired)
+    );
+    assert_eq!(
+        after_first().observe(outcome),
+        Err(OperationError::RecoveryRequired)
+    );
+
+    let mut changed_policy = after_first();
+    changed_policy.first = Some(different_policy.clone());
+    assert_eq!(
+        changed_policy.observe_attempt(later),
+        Err(OperationError::RecoveryRequired)
+    );
+    let mut missing_endpoint = after_first();
+    missing_endpoint.endpoints.clear();
+    assert_eq!(
+        missing_endpoint.observe_attempt(later),
+        Err(OperationError::RecoveryRequired)
+    );
+    assert_eq!(
+        missing_endpoint.observe(outcome),
+        Err(OperationError::RecoveryRequired)
+    );
+
+    let mut exhausted_total = after_first();
+    exhausted_total.attempts = 16 * 12;
+    assert_eq!(
+        exhausted_total.observe_attempt(later),
+        Err(OperationError::RecoveryRequired)
+    );
+    let mut exhausted_endpoint = after_first();
+    exhausted_endpoint.endpoints[0].attempts = 12;
+    assert_eq!(
+        exhausted_endpoint.observe_attempt(later),
+        Err(OperationError::RecoveryRequired)
+    );
+    let exhausted = Graph {
+        recipients: [
+            exhausted_endpoint,
+            Recipient {
+                participant: other_recipient,
+                original: None,
+                ..empty()
+            },
+        ],
+        found_attempt: None,
+        found_observation: None,
+        last_at: None,
+    };
+    assert_eq!(
+        exhausted.ordinals(participant, different_policy),
+        Err(OperationError::IdempotencyConflict)
+    );
+    assert_eq!(
+        exhausted.ordinals(participant, later.intent()),
+        Err(OperationError::DeliveryAttemptLimit)
+    );
+
+    let mut complete = after_first();
+    complete.observe_attempt(later).unwrap();
+    complete.observe(outcome).unwrap();
+    assert_eq!(complete.attempts, 2);
+    assert_eq!(complete.endpoints[0].attempts, 2);
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use sqlx::Connection;

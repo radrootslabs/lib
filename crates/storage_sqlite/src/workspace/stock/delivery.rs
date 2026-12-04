@@ -31,6 +31,8 @@ mod observation_operations;
 mod operations;
 mod projection;
 mod wire;
+#[cfg(test)]
+pub(super) use graph::verify_retained_reduction;
 pub(in crate::workspace) use observation_operations::{capture_observation, page};
 pub(in crate::workspace) use operations::{prepare, query_attempt, summary};
 pub(in crate::workspace::stock) use projection::{Projection, raw_projection};
