@@ -596,6 +596,7 @@ pub(in crate::workspace::stock) fn verify_retained_metadata_regressions(
     let mut excessive_expiry = decode();
     excessive_expiry.expires = UnixSeconds::new(request.expires_at().get() + 1).unwrap();
     invalid(&excessive_expiry);
+    verify_retained_initial_quote_bindings(frame, &command, &terms);
     assert!(!original.movements.is_empty());
     assert!(!original.allocations.is_empty());
     assert!(!original.mappings.is_empty());
@@ -850,6 +851,159 @@ pub(in crate::workspace::stock) fn verify_retained_metadata_regressions(
             validate_retained_metadata(&original, &crossed, &terms, terms_digest, &header, input),
             Err(OperationError::RecoveryRequired),
             "{field}"
+        );
+    }
+}
+
+#[cfg(test)]
+fn verify_retained_initial_quote_bindings(
+    frame: &ledger::Retained,
+    command: &CapturedStockCommitment,
+    terms: &radroots_domain::Terms,
+) {
+    use radroots_domain::{
+        CommerceContent, CommerceHeader, CommercePayload, SourceId, TermsQuote, TermsRequest,
+        ThreadId,
+    };
+    use radroots_protocol::commerce::{EncodedRecord, decode as decode_commerce};
+    use serde_json::{Value, json};
+
+    let decode = || super::super::super::closed_record::<Body<'_>>(&frame.body).unwrap();
+    let original = decode();
+    let original_request =
+        decode_commerce(original.original_request.unwrap().get().as_bytes()).unwrap();
+    let original_quote =
+        decode_commerce(original.original_quote.unwrap().get().as_bytes()).unwrap();
+    let CommercePayload::Request(request) = original_request.content().payload() else {
+        panic!("fixture requires a typed request");
+    };
+    let CommercePayload::Quote(quote) = original_quote.content().payload() else {
+        panic!("fixture requires a typed quote");
+    };
+    let request_header = original_request.content().header();
+    let quote_header = original_quote.content().header();
+    let order = request_header.order_id().unwrap();
+    let original_quote_id = original_quote.record_id();
+    let original_quote_source = SourceId::from_bytes(*original_quote_id.as_bytes());
+    assert_eq!(request.quote(), Some(original_quote_id));
+
+    let capture_quote = |thread, created_at, expires_at| {
+        let header = CommerceHeader::new(
+            thread,
+            quote_header.order_id(),
+            quote_header.author(),
+            quote_header.buyer(),
+            quote_header.seller(),
+            created_at,
+            quote_header.author_sequence(),
+            quote_header.author_previous(),
+            quote_header.parents().to_vec(),
+        )
+        .unwrap();
+        let payload = TermsQuote::new(quote.terms().clone(), expires_at, quote.in_reply_to());
+        let content = CommerceContent::new(header, CommercePayload::Quote(payload)).unwrap();
+        EncodedRecord::capture(&content).unwrap()
+    };
+    let validate = |quote: Option<&EncodedRecord>, request_order| {
+        let quote_id = quote.map(EncodedRecord::record_id);
+        let mut parents = request_header.parents().to_vec();
+        parents.retain(|source| *source != original_quote_source);
+        if let Some(id) = quote_id {
+            parents.push(SourceId::from_bytes(*id.as_bytes()));
+        }
+        parents.sort_unstable();
+        let header = CommerceHeader::new(
+            request_header.thread_id(),
+            Some(request_order),
+            request_header.author(),
+            request_header.buyer(),
+            request_header.seller(),
+            request_header.created_at(),
+            request_header.author_sequence(),
+            request_header.author_previous(),
+            parents,
+        )
+        .unwrap();
+        let payload = TermsRequest::new(request.terms().clone(), request.expires_at(), quote_id);
+        let content = CommerceContent::new(header, CommercePayload::Request(payload)).unwrap();
+        let captured = EncodedRecord::capture(&content).unwrap();
+        let mut wire: Value = serde_json::from_slice(command.protected_wire()).unwrap();
+        wire["input"]["request"] = json!(captured.record_id());
+        wire["context"]["expected"]["buyer_head"] = json!(captured.record_id());
+        let linked = CapturedStockCommitment::parse(&serde_json::to_vec(&wire).unwrap()).unwrap();
+        assert_eq!(linked.authorization(), captured.record_id());
+        let mut body = decode();
+        body.original_request = Some(serde_json::from_slice(captured.protected_wire()).unwrap());
+        body.original_quote =
+            quote.map(|quote| serde_json::from_slice(quote.protected_wire()).unwrap());
+        validate_initial_history(&body, &linked, terms)
+    };
+    let unchanged = capture_quote(
+        quote_header.thread_id(),
+        quote_header.created_at(),
+        quote.expires_at(),
+    );
+    assert_eq!(
+        unchanged.protected_wire(),
+        original.original_quote.unwrap().get().as_bytes()
+    );
+    assert_eq!(validate(Some(&unchanged), order), Ok(()));
+    assert_eq!(validate(None, order), Ok(()));
+    let crossed_order = OrderId::from_bytes([140; 32]);
+    assert_ne!(crossed_order, order);
+    assert_eq!(
+        validate(Some(&unchanged), crossed_order),
+        Err(OperationError::RecoveryRequired)
+    );
+
+    let expired = capture_quote(
+        quote_header.thread_id(),
+        quote_header.created_at(),
+        UnixSeconds::new(original.expires.get() - 1).unwrap(),
+    );
+    assert_ne!(expired.record_id(), original_quote_id);
+    let mut mislinked = decode();
+    mislinked.original_quote = Some(serde_json::from_slice(expired.protected_wire()).unwrap());
+    assert_eq!(
+        validate_initial_history(&mislinked, command, terms),
+        Err(OperationError::RecoveryRequired)
+    );
+    let crossed_thread = ThreadId::from_bytes([141; 32]);
+    assert_ne!(crossed_thread, request_header.thread_id());
+    for (name, candidate) in [
+        ("quote expired before the retained preparation", expired),
+        (
+            "quote belongs to another thread",
+            capture_quote(
+                crossed_thread,
+                quote_header.created_at(),
+                quote.expires_at(),
+            ),
+        ),
+        (
+            "quote appeared after the retained observation",
+            capture_quote(
+                quote_header.thread_id(),
+                UnixSeconds::new(original.observed_at.get() + 1).unwrap(),
+                quote.expires_at(),
+            ),
+        ),
+    ] {
+        assert_eq!(
+            validate(Some(&candidate), order),
+            Err(OperationError::RecoveryRequired),
+            "{name}"
+        );
+    }
+    let malformed = serde_json::from_str::<&RawValue>("{}").unwrap();
+    let mut invalid_request = decode();
+    invalid_request.original_request = Some(malformed);
+    let mut invalid_quote = decode();
+    invalid_quote.original_quote = Some(malformed);
+    for body in [invalid_request, invalid_quote] {
+        assert_eq!(
+            validate_initial_history(&body, command, terms),
+            Err(OperationError::RecoveryRequired)
         );
     }
 }
