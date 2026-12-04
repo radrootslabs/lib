@@ -1137,3 +1137,166 @@ pub(in crate::workspace::stock) fn verify_retained_replacement_basis(
         Err(OperationError::RecoveryRequired)
     );
 }
+
+#[cfg(test)]
+pub(in crate::workspace::stock) async fn verify_retained_projections(
+    connection: &mut SqliteConnection,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+    original: &Retained,
+) {
+    use sqlx::Connection;
+
+    let decode = || super::super::super::closed_record::<Body<'_>>(&original.frame.body).unwrap();
+    let original_header = &original.frame.header;
+    let operation = original_header.operation;
+    let actor = input.participant();
+    let accepted = decode();
+    assert_eq!(accepted.allocations.len(), 2);
+    assert_eq!(accepted.effects.len(), 2);
+    assert_ne!(
+        accepted.effects[0].before().id(),
+        accepted.effects[1].before().id()
+    );
+    assert_eq!(
+        head(original_header, &original.frame.body),
+        original_header.head
+    );
+
+    type ChangeBody = fn(&mut Body<'_>);
+    let cases: [(&str, Option<ChangeBody>); 3] = [
+        ("inconsistent acceptance head", None),
+        (
+            "different allocation plan",
+            Some(|body| body.allocations.clear()),
+        ),
+        (
+            "different pool effects",
+            Some(|body| body.effects.swap(0, 1)),
+        ),
+    ];
+    let original_header_wire = serde_json::to_vec(original_header).unwrap();
+    for (name, change) in cases {
+        let mut body = decode();
+        let mut header: ledger::Header = serde_json::from_slice(&original_header_wire).unwrap();
+        if let Some(change) = change {
+            change(&mut body);
+        }
+        let body = bytes(&body).unwrap();
+        header.head = if change.is_some() {
+            head(&header, &body)
+        } else {
+            CheckpointDigest::from_bytes([0x9a; 32])
+        };
+        assert_ne!(header.head, original_header.head, "{name}");
+        let changed = ledger::prepare(crypto, input, header, &body).await.unwrap();
+        let mut tx = connection.begin().await.unwrap();
+        sqlx::query("PRAGMA defer_foreign_keys=ON")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        for (statement, expected) in [
+            (
+                "DELETE FROM stock_operation_parts WHERE actor=? AND operation_id=?",
+                u64::from(original_header.parts),
+            ),
+            (
+                "DELETE FROM stock_operations WHERE actor=? AND operation_id=?",
+                1,
+            ),
+        ] {
+            assert_eq!(
+                sqlx::query(statement)
+                    .bind(actor.as_bytes().as_slice())
+                    .bind(operation.as_bytes().as_slice())
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap()
+                    .rows_affected(),
+                expected,
+                "{name}"
+            );
+        }
+        changed.insert_record(&mut tx).await.unwrap();
+        let frame = ledger::read(&mut tx, input, crypto, operation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.header.head, changed.header.head, "{name}");
+        assert_eq!(&*frame.body, &*body, "{name}");
+        assert!(
+            matches!(
+                read(&mut tx, input, crypto, operation).await,
+                Err(OperationError::RecoveryRequired)
+            ),
+            "{name}"
+        );
+        tx.rollback().await.unwrap();
+    }
+
+    let command = CapturedStockCommitment::parse(accepted.command.get().as_bytes()).unwrap();
+    let mut wrong_fence = fence(original_header, &command).unwrap();
+    let order = wrong_fence.order;
+    wrong_fence.operation = OperationId::from_bytes([0x9b; 32]);
+    assert_ne!(wrong_fence.operation, operation);
+    let fence_cipher = crypto
+        .seal_stock_record(
+            input,
+            "order",
+            order.as_bytes(),
+            &bytes(&wrong_fence).unwrap(),
+        )
+        .await
+        .unwrap();
+    let movement = accepted.movements[0];
+    let wrong_hold = Hold {
+        version: 1,
+        operation,
+        digest: original_header.digest,
+        order,
+        effect: accepted.effects[1],
+    };
+    let movement_cipher = crypto
+        .seal_stock_record(
+            input,
+            "acceptance_movement",
+            &movement,
+            &bytes(&wrong_hold).unwrap(),
+        )
+        .await
+        .unwrap();
+    for (statement, id, protected) in [
+        (
+            "UPDATE stock_orders SET protected=? WHERE actor=? AND operation_id=?",
+            operation.as_bytes(),
+            fence_cipher,
+        ),
+        (
+            "UPDATE stock_movements SET protected=? WHERE actor=? AND movement_id=?",
+            &movement,
+            movement_cipher,
+        ),
+    ] {
+        let mut tx = connection.begin().await.unwrap();
+        assert_eq!(
+            sqlx::query(statement)
+                .bind(protected)
+                .bind(actor.as_bytes().as_slice())
+                .bind(id.as_slice())
+                .execute(&mut *tx)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        original.frame.confirm_frame(&mut tx).await.unwrap();
+        assert!(
+            matches!(
+                read(&mut tx, input, crypto, operation).await,
+                Err(OperationError::RecoveryRequired)
+            ),
+            "{statement}"
+        );
+        tx.rollback().await.unwrap();
+    }
+}
