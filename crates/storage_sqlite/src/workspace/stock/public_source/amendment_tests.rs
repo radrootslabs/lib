@@ -331,6 +331,43 @@ async fn negative_replacement_keeps_old_obligations_while_pending_and_releases_o
     .unwrap()
     .unwrap();
     codec::verify_retained_replacement_basis(&prior.frame, &revised.frame);
+    let mut preceding_catalog = connection.begin().await.unwrap();
+    sqlx::query("PRAGMA user_version=19")
+        .execute(&mut *preceding_catalog)
+        .await
+        .unwrap();
+    assert!(matches!(
+        codec::read(
+            &mut preceding_catalog,
+            input,
+            &crypto,
+            amended.attempt().operation_id()
+        )
+        .await,
+        Err(OperationError::RecoveryRequired)
+    ));
+    preceding_catalog.rollback().await.unwrap();
+    let restored = codec::read(
+        &mut connection,
+        input,
+        &crypto,
+        amended.attempt().operation_id(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(restored.receipt.attempt(), amended.attempt());
+    assert_eq!(restored.receipt.checkpoint(), amended.checkpoint());
+    assert_eq!(restored.frame.parts_witness, revised.frame.parts_witness);
+    let unchanged_inventory = inventory_minimum(&r).await;
+    Box::pin(codec::verify_retained_replacement_releases(
+        &mut connection,
+        input,
+        &crypto,
+        &restored,
+    ))
+    .await;
+    assert_eq!(inventory_minimum(&r).await, unchanged_inventory);
     connection.close().await.unwrap();
     bound(bind(&r, &amended, 43).await.unwrap());
     retain(&r, &amended, recipient).await;

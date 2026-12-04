@@ -632,6 +632,74 @@ async fn literal_catalog_contents(
     drop(namespace);
 }
 
+async fn verify_legacy_inventory_index(
+    path: &std::path::Path,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+    binding: &WorkspaceBinding,
+    expected: &radroots_storage::inventory::InventoryReceipt,
+) {
+    let operation = expected.attempt().operation_id();
+    let mut raw = SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(path.join("stock_execution_v1.sqlite"))
+            .foreign_keys(false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(schema::admit(&mut raw).await, Ok(4));
+    sqlx::query("PRAGMA ignore_check_constraints=ON")
+        .execute(&mut raw)
+        .await
+        .unwrap();
+    for change in [
+        "UPDATE stock_operations SET grant_id=zeroblob(32) WHERE operation_id=?",
+        "UPDATE stock_operations SET command_digest=zeroblob(32) WHERE operation_id=?",
+        "UPDATE stock_operations SET transaction_id=zeroblob(32) WHERE operation_id=?",
+        "UPDATE stock_operations SET pool_id=zeroblob(32) WHERE operation_id=?",
+        "UPDATE stock_operations SET chain_head=zeroblob(32) WHERE operation_id=?",
+        "UPDATE stock_operations SET revision=revision+1 WHERE operation_id=?",
+        "UPDATE stock_operations SET revision=0 WHERE operation_id=?",
+        "UPDATE stock_operations SET protected=zeroblob(0) WHERE operation_id=?",
+        "DELETE FROM stock_movements WHERE operation_id=?",
+    ] {
+        let mut tx = raw.begin().await.unwrap();
+        assert_eq!(
+            sqlx::query(change)
+                .bind(operation.as_bytes().as_slice())
+                .execute(&mut *tx)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        assert!(
+            matches!(
+                Box::pin(inventory::read_operation(
+                    &mut tx, input, crypto, binding, operation
+                ))
+                .await,
+                Err(OperationError::RecoveryRequired)
+            ),
+            "{change}"
+        );
+        tx.rollback().await.unwrap();
+    }
+    sqlx::query("PRAGMA ignore_check_constraints=OFF")
+        .execute(&mut raw)
+        .await
+        .unwrap();
+    assert_eq!(schema::integrity(&mut raw).await, Ok(()));
+    let restored = Box::pin(inventory::read_operation(
+        &mut raw, input, crypto, binding, operation,
+    ))
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(&restored.receipt, expected);
+    raw.close().await.unwrap();
+}
+
 async fn retained_inventory_catalog(catalog: i64) {
     use radroots_storage::inventory::{InventoryCommandKind, InventoryOutcome};
     let fixture = CryptoFixture::new();
@@ -748,6 +816,16 @@ async fn retained_inventory_catalog(catalog: i64) {
             .unwrap(),
         Some(created.clone())
     );
+    if catalog == 4 {
+        Box::pin(verify_legacy_inventory_index(
+            &path,
+            &input,
+            &fixture.crypto(),
+            &binding,
+            &created,
+        ))
+        .await;
+    }
     let mut mapping = serde_json::json!({"type":"stock.map_option","context":context,"input":{"listing":{"kind":30402,"author":participant(),"d":"0a".repeat(16)},"option_id":"0b".repeat(32),"pool_id":PoolId::from_bytes([8;32]),"expected_mapping_version":"0","per_sale_unit":{"amount":"1","unit":"each"}}});
     mapping["context"]["operation_id"] = serde_json::json!(OperationId::from_bytes([11; 32]));
     let map = || {

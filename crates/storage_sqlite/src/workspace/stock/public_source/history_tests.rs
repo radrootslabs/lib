@@ -380,6 +380,29 @@ async fn ordinary_chat_is_a_source_but_uninterpretable_authenticated_commerce_bl
 }
 
 #[tokio::test]
+async fn retained_private_history_requires_exact_rumor_parts() {
+    let r = Rig::new().await;
+    base(&r).await;
+    let before = minima(&r).await;
+    let mut raw = database(&r).await;
+    Box::pin(
+        crate::workspace::stock::source::history::verify_retained_rumor_parts(
+            &mut raw,
+            r.enrollment.input(),
+            &r.fixture.crypto(),
+        ),
+    )
+    .await;
+    raw.close().await.unwrap();
+    assert_eq!(minima(&r).await, before);
+    assert_eq!(
+        history(&r).await.analysis().readiness(),
+        CausalReadiness::Complete
+    );
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn physical_grants_and_forked_source_acknowledgments_cannot_read_private_history() {
     let r = Rig::new().await;
     base(&r).await;

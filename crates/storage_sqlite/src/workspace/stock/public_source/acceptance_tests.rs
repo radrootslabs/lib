@@ -708,6 +708,72 @@ async fn retained_acceptance_confirmation_checks_each_movement_and_original_orde
 }
 
 #[tokio::test]
+async fn retained_acceptance_requires_matching_body_and_projections() {
+    use crate::workspace::stock::inventory::acceptance::codec;
+
+    let r = Rig::new().await;
+    seed(&r, "10").await;
+    let captured = command(&r, 90, true).await;
+    consent(&r, &captured).await;
+    let receipt = prepare(&r, &captured).await.unwrap();
+    let operation = receipt.attempt().operation_id();
+    let input = r.enrollment.input();
+    let crypto = r.fixture.crypto();
+    let mut connection = database(&r).await;
+    assert!(matches!(
+        codec::read(
+            &mut connection,
+            input,
+            &crypto,
+            OperationId::from_bytes([80; 32])
+        )
+        .await,
+        Err(OperationError::IdempotencyConflict)
+    ));
+    assert!(
+        codec::read(
+            &mut connection,
+            input,
+            &crypto,
+            OperationId::from_bytes([99; 32])
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    let original = codec::read(&mut connection, input, &crypto, operation)
+        .await
+        .unwrap()
+        .unwrap();
+    Box::pin(codec::verify_retained_projections(
+        &mut connection,
+        input,
+        &crypto,
+        &original,
+    ))
+    .await;
+    let restored = codec::read(&mut connection, input, &crypto, operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.receipt.attempt(), receipt.attempt());
+    assert_eq!(restored.receipt.checkpoint(), receipt.checkpoint());
+    assert_eq!(
+        restored.receipt.allocation_count(),
+        receipt.allocation_count()
+    );
+    assert_eq!(
+        restored.receipt.rumor().protected_wire(),
+        receipt.rumor().protected_wire()
+    );
+    assert_eq!(restored.frame.protected, original.frame.protected);
+    assert_eq!(restored.frame.parts_witness, original.frame.parts_witness);
+    restored.confirm(&mut connection).await.unwrap();
+    connection.close().await.unwrap();
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn actual_explicit_two_pool_hold_is_complete_and_second_decision_cannot_reuse_order() {
     let r = Rig::new().await;
     seed(&r, "10").await;
