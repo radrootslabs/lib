@@ -398,6 +398,26 @@ pub(in crate::workspace::stock) async fn verify_original_and_work(
     body.installed_at = UnixSeconds::new(plan.bound.bound_at().get() - 1).unwrap();
     assert_eq!(require_original(header, &body, &plan, &original), expected);
     body.installed_at = installed_at;
+
+    let actor = header.actor;
+    let peer = body
+        .work
+        .iter()
+        .find(|work| work.recipient != actor.participant())
+        .unwrap()
+        .recipient;
+    header.actor =
+        radroots_domain::ActorRef::new(peer, actor.role(), actor.organization(), actor.grant_id());
+    assert_eq!(require_original(header, &body, &plan, &original), expected);
+    header.actor = actor;
+    let operation = body.operation;
+    let related = header.related_operation;
+    body.operation = OperationId::from_bytes([0xa6; 32]);
+    assert_ne!(body.operation, operation);
+    header.related_operation = Some(body.operation);
+    assert_eq!(require_original(header, &body, &plan, &original), expected);
+    header.related_operation = related;
+    body.operation = operation;
     require_original(header, &body, &plan, &original).unwrap();
 
     for (index, work) in body.work.iter().enumerate() {
@@ -419,4 +439,116 @@ pub(in crate::workspace::stock) async fn verify_original_and_work(
             assert_eq!(require_work(&changed, &plan, index), expected);
         }
     }
+    verify_detached_installation(connection, input, crypto, &frame, &plan).await;
+}
+
+#[cfg(test)]
+async fn verify_detached_installation(
+    connection: &mut SqliteConnection,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+    original: &ledger::Retained,
+    plan: &signing_plan::codec::Retained,
+) {
+    let header = serde_json::to_vec(&original.header).unwrap();
+    let decode = || super::super::super::closed_record::<Body>(&original.body).unwrap();
+    let body = decode();
+    assert_eq!(body.version, 1);
+    assert!(!body.effects.is_empty());
+    assert_ne!(body.effects[0].quantity, StockTicks::ZERO);
+    let peer_revision = body
+        .work
+        .iter()
+        .find(|work| work.recipient != input.participant())
+        .and_then(|work| work.evidence)
+        .unwrap()
+        .revision;
+    assert!(peer_revision > plan.frame.header.revision);
+    assert!(peer_revision < original.header.revision);
+
+    let detached = |body: &Body| {
+        let bytes = zeroize::Zeroizing::new(serde_json::to_vec(body).unwrap());
+        let mut header = serde_json::from_slice::<ledger::Header>(&header).unwrap();
+        header.head = head(&header, &bytes);
+        ledger::Retained {
+            header,
+            body: bytes,
+            protected: original.protected.clone(),
+            parts_witness: original.parts_witness,
+        }
+    };
+    type Change = fn(&mut Body);
+    let cases: &[(&str, Change)] = &[
+        ("replacement claims the wrong sequence", |body| {
+            body.version = 2;
+            body.commit_sequence = Some(Sequence::new(2).unwrap());
+            body.changes = Some(Vec::new());
+        }),
+        ("replacement claims the initial sequence", |body| {
+            body.version = 2;
+            body.commit_sequence = Some(Sequence::new(1).unwrap());
+            body.changes = Some(Vec::new());
+        }),
+        ("missing held-pool effect", |body| {
+            body.effects.pop();
+        }),
+        ("different held pool", |body| {
+            let before = &mut body.effects[0].before;
+            let id = radroots_domain::PoolId::from_bytes([0; 32]);
+            assert_ne!(id, before.id());
+            *before = PoolSnapshot::new(id, before.unit(), before.balances(), before.version());
+        }),
+        ("different held quantity", |body| {
+            let quantity = &mut body.effects[0].quantity;
+            *quantity = StockTicks::new(quantity.get() + 1).unwrap();
+        }),
+        ("unversioned prior pool", |body| {
+            let before = &mut body.effects[0].before;
+            *before = PoolSnapshot::new(
+                before.id(),
+                before.unit(),
+                before.balances(),
+                Sequence::new(0).unwrap(),
+            );
+        }),
+        ("unchanged balances after installation", |body| {
+            body.effects[0].after = body.effects[0].before;
+        }),
+        ("no evidence for the peer", |body| {
+            for work in &mut body.work {
+                work.evidence = None;
+            }
+        }),
+    ];
+    for (case, change) in cases {
+        let mut changed = decode();
+        change(&mut changed);
+        changed.validate_shape().unwrap();
+        assert!(
+            matches!(
+                read_frame(connection, input, crypto, detached(&changed)).await,
+                Err(OperationError::RecoveryRequired)
+            ),
+            "{case}"
+        );
+    }
+    let mut crossed_head = detached(&body);
+    crossed_head.header.head = CheckpointDigest::from_bytes([0xa7; 32]);
+    assert!(matches!(
+        read_frame(connection, input, crypto, crossed_head).await,
+        Err(OperationError::RecoveryRequired)
+    ));
+    let mut concurrent_evidence = detached(&body);
+    concurrent_evidence.header.revision = peer_revision;
+    concurrent_evidence.header.head = head(&concurrent_evidence.header, &concurrent_evidence.body);
+    assert!(matches!(
+        read_frame(connection, input, crypto, concurrent_evidence).await,
+        Err(OperationError::RecoveryRequired)
+    ));
+    let retained = read_entry(connection, input, crypto, original.header.operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.frame.header.head, original.header.head);
+    assert_eq!(retained.frame.body.as_slice(), original.body.as_slice());
 }
