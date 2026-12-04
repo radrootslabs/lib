@@ -53,6 +53,17 @@ async fn setup(
     StockInstallationReceipt,
     PrivateEnvelopeCandidate,
 ) {
+    setup_with_install_time(catalog, 150).await
+}
+async fn setup_with_install_time(
+    catalog: i64,
+    installed_at: u64,
+) -> (
+    Rig,
+    StockAcceptanceReceipt,
+    StockInstallationReceipt,
+    PrivateEnvelopeCandidate,
+) {
     let r = Rig::with_catalog(catalog).await;
     let original = ready(&r).await;
     let recipient = peer(&r, &original);
@@ -62,6 +73,7 @@ async fn setup(
         .capture_stock_signing_evidence(&capture, r.enrollment.proof())
         .await
         .unwrap();
+    r.clock.0.store(installed_at, Ordering::SeqCst);
     let installed = installed(install(&r, &original).await.unwrap());
     let candidate = wrapped(&raw, recipient);
     (r, original, installed, candidate)
