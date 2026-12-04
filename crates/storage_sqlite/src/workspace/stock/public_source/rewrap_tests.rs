@@ -89,6 +89,131 @@ async fn capture_request(
 ) -> StockRewrapRequest {
     StockRewrapRequest::new(selected(r, original, new).await, new.id)
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn rewrap_capture_requires_exact_event_recipient_and_original_admission() {
+    let (r, original, _, outer) = setup(18).await;
+    let first = committed_envelope(capture(&r, &original, &outer, None).await.unwrap());
+    let new = additional(&r, &original, first).await;
+    let checkpoint = inventory_minimum(&r).await;
+    let self_recipient = r.enrollment.input().participant();
+    let absent_admission = OperationId::from_bytes([0x52; 32]);
+    assert_ne!(self_recipient, new.recipient());
+    assert_ne!(absent_admission, new.id);
+    assert_ne!(outer.event_id(), new.event_id());
+    let cases = [
+        (
+            "missing event",
+            new.recipient(),
+            None,
+            new.id,
+            OperationError::InvalidCommand,
+        ),
+        (
+            "wrong selected event",
+            new.recipient(),
+            Some(outer.event_id()),
+            new.id,
+            OperationError::InvalidEvidence,
+        ),
+        (
+            "wrong recipient",
+            self_recipient,
+            Some(new.event_id()),
+            new.id,
+            OperationError::InvalidEvidence,
+        ),
+        (
+            "missing admission",
+            new.recipient(),
+            Some(new.event_id()),
+            absent_admission,
+            OperationError::MissingHistory,
+        ),
+    ];
+    for (name, recipient, event, admission, expected) in cases {
+        let source = envelope_request(&r, &original, recipient, None).await;
+        let source = if let Some(event) = event {
+            source.with_envelope(event)
+        } else {
+            source
+        };
+        let request = StockRewrapRequest::new(source, admission);
+        assert_eq!(
+            r.store
+                .capture_stock_rewrap(request, proof(&r), &new)
+                .await
+                .err(),
+            Some(expected),
+            "{name}",
+        );
+    }
+    let original_event = StockRewrapRequest::new(selected(&r, &original, &outer).await, new.id);
+    assert_eq!(
+        r.store
+            .capture_stock_rewrap(original_event, proof(&r), &outer)
+            .await
+            .err(),
+        Some(OperationError::InvalidEvidence)
+    );
+    assert_eq!(inventory_minimum(&r).await, checkpoint);
+    assert!(
+        r.store
+            .stock_envelope(selected(&r, &original, &new).await, proof(&r))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let new_receipt = committed_envelope(
+        r.store
+            .capture_stock_rewrap(capture_request(&r, &original, &new).await, proof(&r), &new)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(new_receipt.event_id(), new.event_id());
+    assert_eq!(new_receipt.evidence(), first.evidence());
+    let captured = inventory_minimum(&r).await;
+    let actual = r
+        .store
+        .stock_signing_evidence(
+            crate::workspace::StockClaimRequest::new(
+                r.binding.clone(),
+                captured,
+                original.attempt().operation_id(),
+                original.attempt().command_digest(),
+                new.recipient(),
+            ),
+            *first.evidence().digest(),
+            r.enrollment.proof(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let another = actual.with_json(|raw| wrapped(raw, new.recipient()));
+    assert_ne!(another.event_id(), new.event_id());
+    let duplicate = StockRewrapRequest::new(selected(&r, &original, &another).await, new.id);
+    assert_eq!(
+        r.store
+            .capture_stock_rewrap(duplicate, proof(&r), &another)
+            .await
+            .err(),
+        Some(OperationError::IdempotencyConflict)
+    );
+    assert_eq!(inventory_minimum(&r).await, captured);
+    for (candidate, receipt) in [(&outer, first), (&new.outer, new_receipt)] {
+        let loaded = r
+            .store
+            .stock_envelope(selected(&r, &original, candidate).await, proof(&r))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.receipt(), receipt);
+        loaded.with_json(|raw| assert_eq!(raw, candidate.raw_json()));
+    }
+    r.store.close().await.unwrap();
+}
 #[cfg(test)]
 #[tokio::test]
 async fn fresh_rewrap_requires_an_unselected_original_and_original_recipient() {

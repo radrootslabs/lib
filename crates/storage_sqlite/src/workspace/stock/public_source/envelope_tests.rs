@@ -145,19 +145,42 @@ async fn original_peer_and_self_outers_retain_exact_bytes_once_and_reopen_withou
     );
     assert_eq!(second.observed_at_unix_ms(), NonZeroU64::new(151000));
     let checkpoint = inventory_minimum(&r).await;
-    reopen_plain(&mut r).await;
-    for (outer, receipt) in [(&peer_outer, first), (&self_outer, second)] {
-        let source = r
-            .store
-            .stock_envelope(
-                envelope_request(&r, &original, outer.recipient(), None).await,
+    let peer_request = || envelope_request(&r, &original, peer_outer.recipient(), None);
+    assert_eq!(
+        r.store
+            .capture_stock_envelope(
+                peer_request().await.with_envelope(peer_outer.event_id()),
                 proof(&r),
+                &peer_outer,
             )
             .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(source.receipt(), receipt);
-        source.with_json(|raw| assert_eq!(raw, outer.raw_json()));
+            .err(),
+        Some(OperationError::InvalidCommand)
+    );
+    assert_eq!(
+        r.store
+            .capture_stock_envelope(peer_request().await, proof(&r), &self_outer)
+            .await
+            .err(),
+        Some(OperationError::InvalidEvidence)
+    );
+    assert_eq!(inventory_minimum(&r).await, checkpoint);
+    reopen_plain(&mut r).await;
+    for (outer, receipt) in [(&peer_outer, first), (&self_outer, second)] {
+        let request = || envelope_request(&r, &original, outer.recipient(), None);
+        for request in [
+            request().await,
+            request().await.with_envelope(outer.event_id()),
+        ] {
+            let source = r
+                .store
+                .stock_envelope(request, proof(&r))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(source.receipt(), receipt);
+            source.with_json(|raw| assert_eq!(raw, outer.raw_json()));
+        }
     }
     assert_eq!(inventory_minimum(&r).await, checkpoint);
     balances(&r, 80, 9, 0, 1, 3).await;
