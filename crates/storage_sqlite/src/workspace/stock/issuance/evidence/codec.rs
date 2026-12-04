@@ -216,3 +216,102 @@ impl Retained {
         }
     }
 }
+
+#[cfg(test)]
+pub(in crate::workspace::stock) async fn verify_retained_wire(
+    connection: &mut SqliteConnection,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+    entry: OperationId,
+    expected: StockEvidenceReceipt,
+    raw: &str,
+) {
+    use radroots_domain::{ActorRef, CheckpointDigest, OrderId};
+
+    let retained = read_entry(connection, input, crypto, entry)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.value.receipt(), expected);
+    retained.value.with_json(|wire| assert_eq!(wire, raw));
+    assert_eq!(retained.frame.body[104], 1);
+    assert!(expected.observed_at_unix_ms().is_some());
+    let missing = OperationId::from_bytes([201; 32]);
+    assert_ne!(missing, entry);
+    assert!(
+        read_entry(connection, input, crypto, missing)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let original = retained.frame;
+    let header = serde_json::to_vec(&original.header).unwrap();
+    let detached = || ledger::Retained {
+        header: serde_json::from_slice(&header).unwrap(),
+        body: original.body.clone(),
+        protected: original.protected.clone(),
+        parts_witness: original.parts_witness,
+    };
+
+    type Change = fn(&mut ledger::Retained);
+    let cases: &[(&str, Change)] = &[
+        ("wrong retained family", |frame| {
+            frame.header.family = ledger::Family::SigningClaim;
+        }),
+        ("truncated prefix", |frame| frame.body.truncate(PREFIX - 1)),
+        ("overlong record", |frame| {
+            frame.body.resize(PREFIX + MAX_RAW + 1, 0);
+        }),
+        ("wrong prefix magic", |frame| frame.body[0] ^= 1),
+        ("observation flag missing", |frame| frame.body[104] = 0),
+        ("present observation is zero", |frame| {
+            frame.body[105..113].fill(0);
+        }),
+        ("unknown observation flag", |frame| frame.body[104] = 2),
+        ("inexact signed byte length", |frame| frame.body[116] ^= 1),
+        ("invalid UTF-8 in signed bytes", |frame| {
+            frame.body[PREFIX] = 0xff
+        }),
+        ("missing claim", |frame| frame.body[8..40].fill(201)),
+        ("wrong claim transaction", |frame| frame.body[40] ^= 1),
+        ("wrong claim head", |frame| frame.body[72] ^= 1),
+        ("different retained actor grant", |frame| {
+            let actor = frame.header.actor;
+            frame.header.actor = ActorRef::new(
+                actor.participant(),
+                actor.role(),
+                actor.organization(),
+                Some(GrantId::from_bytes([202; 32])),
+            );
+        }),
+        ("different order", |frame| {
+            frame.header.order = Some(OrderId::from_bytes([203; 32]));
+        }),
+        ("different evidence head", |frame| {
+            frame.header.head = CheckpointDigest::from_bytes([204; 32]);
+        }),
+        ("unrecognized signed record", |frame| {
+            frame.body.truncate(PREFIX);
+            frame.body.extend_from_slice(b"{}");
+            frame.body[113..PREFIX].copy_from_slice(&2_u32.to_be_bytes());
+            frame.header.head = head(&frame.header, &frame.body);
+        }),
+    ];
+    for (case, change) in cases {
+        let mut candidate = detached();
+        change(&mut candidate);
+        assert!(
+            matches!(
+                read_frame(connection, input, crypto, candidate).await,
+                Err(OperationError::RecoveryRequired)
+            ),
+            "{case}"
+        );
+    }
+    let after = read_entry(connection, input, crypto, entry)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.value.receipt(), expected);
+    after.value.with_json(|wire| assert_eq!(wire, raw));
+}

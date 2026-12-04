@@ -9,6 +9,8 @@ use std::num::NonZeroU64;
 use zeroize::Zeroizing;
 mod codec;
 pub(in crate::workspace::stock) mod selection;
+#[cfg(test)]
+pub(in crate::workspace::stock) use codec::verify_retained_wire;
 pub(in crate::workspace::stock) use codec::{Retained, read_entry};
 const MAX_RAW: usize = 64 * 1024;
 
