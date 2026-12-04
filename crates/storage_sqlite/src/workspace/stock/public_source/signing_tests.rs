@@ -327,13 +327,22 @@ async fn t1_refuses_missing_t0_wrong_digest_and_fresh_expiry_while_preserving_ex
 }
 #[tokio::test]
 async fn each_actual_t1_write_failure_rolls_back_plan_and_keeps_original_stock_claims() {
-    for statement in [
+    let storage_failures = [
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operations WHEN NEW.family=3 BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operations WHEN NEW.family=3 BEGIN SELECT RAISE(IGNORE); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts BEGIN SELECT RAISE(IGNORE); END",
         "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(ABORT,'fixture'); END",
-    ] {
+    ];
+    let skipped_authority = (
+        "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(IGNORE); END",
+        OperationError::RecoveryRequired,
+    );
+    for (statement, expected) in storage_failures
+        .into_iter()
+        .map(|statement| (statement, OperationError::StorageFailure))
+        .chain([skipped_authority])
+    {
         let r = Rig::new().await;
         let (_, receipt) = prepared(&r).await;
         let before = inventory_minimum(&r).await;
@@ -343,8 +352,9 @@ async fn each_actual_t1_write_failure_rolls_back_plan_and_keeps_original_stock_c
         let ledger_before: (i64, i64) = sqlx::query_as(count).fetch_one(&mut raw).await.unwrap();
         sqlx::raw_sql(statement).execute(&mut raw).await.unwrap();
         assert_eq!(
-            bind(&r, &receipt, 42).await.unwrap_err().code(),
-            "storage_failure"
+            bind(&r, &receipt, 42).await.err(),
+            Some(expected),
+            "{statement}"
         );
         assert_eq!(inventory_minimum(&r).await, before);
         assert!(retained(&r, &receipt).await.unwrap().is_none());

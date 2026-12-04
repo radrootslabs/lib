@@ -716,6 +716,11 @@ async fn every_public_write_window_rolls_back_exact_progress_and_retained_origin
             "CREATE TRIGGER fault BEFORE UPDATE ON stock_public_heads BEGIN SELECT RAISE(IGNORE); END",
             OperationError::RecoveryRequired,
         ),
+        (
+            false,
+            "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(IGNORE); END",
+            OperationError::RecoveryRequired,
+        ),
     ];
     for (initial, trigger, expected) in errors
         .into_iter()
