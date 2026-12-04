@@ -527,7 +527,6 @@ fn qualify_dependencies(root: &Path, contract: &Contract) -> Result<(), String> 
         vec!["vet", "--locked"],
         "cargo-vet policy failed",
     )?;
-    let mut saw_governed_yank = false;
     for package in &contract.package {
         let manifest = root.join(&package.manifest_path);
         let common = [
@@ -542,7 +541,7 @@ fn qualify_dependencies(root: &Path, contract: &Contract) -> Result<(), String> 
             "--locked",
             "check",
         ];
-        saw_governed_yank |= qualify_advisories(root, &manifest, &package.name)?;
+        qualify_advisories(root, &manifest, &package.name)?;
         run_command(
             root,
             "cargo",
@@ -554,13 +553,10 @@ fn qualify_dependencies(root: &Path, contract: &Contract) -> Result<(), String> 
             &format!("dependency policy failed for {}", package.name),
         )?;
     }
-    if !saw_governed_yank {
-        return Err("the governed spin 0.9.8 yank is stale and must be removed".to_owned());
-    }
     Ok(())
 }
 
-fn qualify_advisories(root: &Path, manifest: &Path, package: &str) -> Result<bool, String> {
+fn qualify_advisories(root: &Path, manifest: &Path, package: &str) -> Result<(), String> {
     let output = Command::new("cargo")
         .args([
             "deny",
@@ -590,7 +586,10 @@ fn qualify_advisories(root: &Path, manifest: &Path, package: &str) -> Result<boo
         ));
     }
 
-    let mut saw_governed_yank = false;
+    validate_advisory_diagnostics(package, &stdout, &stderr)
+}
+
+fn validate_advisory_diagnostics(package: &str, stdout: &str, stderr: &str) -> Result<(), String> {
     for line in stdout.lines().chain(stderr.lines()) {
         let Ok(message) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -598,37 +597,14 @@ fn qualify_advisories(root: &Path, manifest: &Path, package: &str) -> Result<boo
         if message.get("type").and_then(Value::as_str) != Some("diagnostic") {
             continue;
         }
-        let fields = message
-            .get("fields")
-            .and_then(Value::as_object)
-            .ok_or_else(|| "cargo-deny emitted a malformed diagnostic".to_owned())?;
-        let code = fields
-            .get("code")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let krate = fields
-            .get("graphs")
-            .and_then(Value::as_array)
-            .and_then(|graphs| graphs.first())
-            .and_then(|graph| graph.get("Krate"));
-        let exact_governed_yank = code == "yanked"
-            && krate
-                .and_then(|krate| krate.get("name"))
-                .and_then(Value::as_str)
-                == Some("spin")
-            && krate
-                .and_then(|krate| krate.get("version"))
-                .and_then(Value::as_str)
-                == Some("0.9.8");
-        if exact_governed_yank {
-            saw_governed_yank = true;
-        } else {
-            return Err(format!(
-                "unapproved cargo-deny diagnostic for {package}: {line}"
-            ));
+        if message.get("fields").and_then(Value::as_object).is_none() {
+            return Err("cargo-deny emitted a malformed diagnostic".to_owned());
         }
+        return Err(format!(
+            "unapproved cargo-deny diagnostic for {package}: {line}"
+        ));
     }
-    Ok(saw_governed_yank)
+    Ok(())
 }
 
 fn qualify_sboms(
@@ -878,6 +854,43 @@ mod tests {
         let packages = crate::catalog::public_packages(&root).expect("catalog");
         validate(&root, &contract, packages.len()).expect("valid contract");
         qualify_git_sources(&root, &contract).expect("exact direct and transitive Git sources");
+    }
+
+    #[test]
+    fn advisory_policy_accepts_a_clean_result_and_refuses_any_diagnostic() {
+        let package = "radroots_core";
+        let log = r#"{"type":"log","fields":{"message":"checking advisories"}}"#;
+        assert_eq!(
+            validate_advisory_diagnostics(package, "advisories ok", log),
+            Ok(())
+        );
+
+        let retired_yank = json!({
+            "type": "diagnostic",
+            "fields": {
+                "code": "yanked",
+                "graphs": [{"Krate": {"name":"spin", "version":"0.9.8"}}],
+            },
+        });
+        let retired_yank = retired_yank.to_string();
+        assert_eq!(
+            validate_advisory_diagnostics(package, &retired_yank, ""),
+            Err(format!(
+                "unapproved cargo-deny diagnostic for {package}: {retired_yank}"
+            ))
+        );
+
+        let other = r#"{"type":"diagnostic","fields":{"code":"unmaintained"}}"#;
+        assert_eq!(
+            validate_advisory_diagnostics(package, log, other),
+            Err(format!(
+                "unapproved cargo-deny diagnostic for {package}: {other}"
+            ))
+        );
+        assert_eq!(
+            validate_advisory_diagnostics(package, "", r#"{"type":"diagnostic"}"#),
+            Err("cargo-deny emitted a malformed diagnostic".to_owned())
+        );
     }
 
     #[test]
