@@ -1,5 +1,6 @@
 //! Actual authenticated replacement sources and native T0/T1/S/T2 effects.
 use super::*;
+use crate::workspace::stock::inventory::check_head;
 use nostr::JsonUtil;
 
 fn proof(r: &Rig) -> AttachmentProof {
@@ -446,6 +447,64 @@ async fn authorized_reduction_of_a_known_deficit_does_not_manufacture_available_
             .unwrap(),
         1
     );
+    let crypto = r.fixture.crypto();
+    let input = r.enrollment.input();
+    let (authority, _, _, _) = crate::workspace::stock::read(&mut raw, input, &crypto)
+        .await
+        .unwrap();
+    assert_eq!(authority.catalog, 20);
+    let checkpoint = authority.inventory.unwrap();
+    check_head(&mut raw, checkpoint).await.unwrap();
+    for (table, change, foreign_key_violations) in [
+        (
+            "stock_deficits",
+            "UPDATE stock_deficits SET operation_id=installation_id",
+            0,
+        ),
+        (
+            "stock_obligation_changes",
+            "UPDATE stock_obligation_changes
+             SET operation_id=(SELECT operation_id FROM stock_deficits)",
+            0,
+        ),
+        (
+            "stock_deficits",
+            "UPDATE stock_deficits SET installation_id=zeroblob(32)",
+            1,
+        ),
+        (
+            "stock_obligation_changes",
+            "UPDATE stock_obligation_changes SET installation_id=zeroblob(32)",
+            1,
+        ),
+    ] {
+        let mut transaction = raw.begin().await.unwrap();
+        assert_eq!(
+            sqlx::query(change)
+                .execute(&mut *transaction)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1,
+            "{change}",
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pragma_foreign_key_check(?)")
+                .bind(table)
+                .fetch_one(&mut *transaction)
+                .await
+                .unwrap(),
+            foreign_key_violations,
+            "{change}",
+        );
+        assert_eq!(
+            check_head(&mut transaction, checkpoint).await,
+            Err(WorkspaceError::RecoveryRequired),
+            "{change}",
+        );
+        transaction.rollback().await.unwrap();
+        check_head(&mut raw, checkpoint).await.unwrap();
+    }
     raw.close().await.unwrap();
     r.store.close().await.unwrap();
 }
