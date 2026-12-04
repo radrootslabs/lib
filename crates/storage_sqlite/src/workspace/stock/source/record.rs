@@ -187,6 +187,130 @@ async fn authenticate_evidence(
     }
     Ok(RetainedHeader { header, protected })
 }
+
+#[cfg(test)]
+pub(in crate::workspace::stock) async fn verify_retained_metadata(
+    connection: &mut SqliteConnection,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+    record: RecordId,
+) {
+    use sqlx::Connection;
+
+    let known = read_revision(connection, input, crypto, 2).await.unwrap();
+    let unsupported = read_revision(connection, input, crypto, 3).await.unwrap();
+    assert_eq!(known.header.manifest.profile, StockSourceProfile::Known);
+    assert_eq!(known.header.manifest.record, Some(record));
+    assert!(known.header.manifest.canonical_digest.is_some());
+    assert!(known.header.previous.is_some());
+    assert_eq!(
+        unsupported.header.manifest.profile,
+        StockSourceProfile::Unsupported
+    );
+    assert!(unsupported.header.manifest.record.is_none());
+    assert!(unsupported.header.manifest.canonical_digest.is_none());
+
+    type ChangeHeader = fn(&mut Header);
+    let rejected: &[(&str, ChangeHeader)] = &[
+        ("unknown version", |header| header.version = 0),
+        ("zero revision", |header| {
+            header.revision = Sequence::new(0).unwrap()
+        }),
+        ("missing predecessor", |header| header.previous = None),
+        ("missing principal", |header| header.principal.clear()),
+        ("principal is too long", |header| {
+            header.principal.push_str(&"p".repeat(129))
+        }),
+        ("principal includes a control character", |header| {
+            header.principal.push('\n')
+        }),
+        ("known source has no record", |header| {
+            header.manifest.record = None
+        }),
+        ("known source has no canonical digest", |header| {
+            header.manifest.canonical_digest = None
+        }),
+        ("empty original part", |header| {
+            header.manifest.pieces[0].bytes = 0
+        }),
+        ("oversized original part", |header| {
+            header.manifest.pieces[1].bytes = 64 * 1024 + 1
+        }),
+        ("inconsistent part count", |header| {
+            header.manifest.pieces[2].parts = 0
+        }),
+    ];
+    for (field, change) in rejected {
+        let mut changed = known.header.clone();
+        change(&mut changed);
+        changed.head = head(input, &changed).unwrap();
+        assert_eq!(
+            changed.validate(input),
+            Err(OperationError::RecoveryRequired),
+            "{field}"
+        );
+    }
+    let mut wrong_head = known.header.clone();
+    let mut digest = *wrong_head.head.as_bytes();
+    digest[0] ^= 1;
+    wrong_head.head = CheckpointDigest::from_bytes(digest);
+    assert_eq!(
+        wrong_head.validate(input),
+        Err(OperationError::RecoveryRequired)
+    );
+
+    for (record, canonical_digest) in [
+        (known.header.manifest.record, None),
+        (None, known.header.manifest.canonical_digest),
+    ] {
+        let mut changed = unsupported.header.clone();
+        changed.manifest.record = record;
+        changed.manifest.canonical_digest = canonical_digest;
+        changed.head = head(input, &changed).unwrap();
+        assert_eq!(
+            changed.validate(input),
+            Err(OperationError::RecoveryRequired)
+        );
+    }
+
+    let envelope = known.header.manifest.envelope;
+    for change in [
+        "UPDATE stock_source_evidence SET record_id=NULL WHERE envelope_id=?",
+        "UPDATE stock_source_evidence SET transaction_id=zeroblob(32) WHERE envelope_id=?",
+        "UPDATE stock_source_evidence SET revision=revision+10 WHERE envelope_id=?",
+        "UPDATE stock_source_evidence SET chain_head=zeroblob(32) WHERE envelope_id=?",
+    ] {
+        let mut tx = connection.begin().await.unwrap();
+        assert_eq!(
+            sqlx::query(change)
+                .bind(envelope.as_bytes().as_slice())
+                .execute(&mut *tx)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        assert!(
+            matches!(
+                read(&mut tx, input, crypto, envelope).await,
+                Err(OperationError::RecoveryRequired)
+            ),
+            "{change}"
+        );
+        tx.rollback().await.unwrap();
+    }
+    let restored = read(connection, input, crypto, envelope)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        restored.header.receipt(input).unwrap(),
+        known.header.receipt(input).unwrap()
+    );
+    assert!(restored.protected == known.protected);
+    unsupported.header.validate(input).unwrap();
+}
+
 pub(super) fn part_id(envelope: EnvelopeEventId, role: u8, part: u8) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"radroots.seller_stock.source_part_key.v1\0");

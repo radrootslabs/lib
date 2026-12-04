@@ -142,6 +142,28 @@ async fn all_independent_sources_have_their_exact_original_authenticated_profile
 }
 
 #[tokio::test]
+async fn retained_private_source_requires_consistent_manifest_and_index() {
+    let r = Rig::new().await;
+    base(&r).await;
+    let before = minima(&r).await;
+    let mut raw = database(&r).await;
+    Box::pin(crate::workspace::stock::source::verify_retained_metadata(
+        &mut raw,
+        r.enrollment.input(),
+        &r.fixture.crypto(),
+        identity("quote"),
+    ))
+    .await;
+    raw.close().await.unwrap();
+    assert_eq!(minima(&r).await, before);
+    assert_eq!(
+        history(&r).await.analysis().readiness(),
+        CausalReadiness::Complete
+    );
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn private_source_requires_each_original_write_and_retries_the_same_capture() {
     const COUNTS: &str = "SELECT
         (SELECT count(*) FROM stock_source_records),

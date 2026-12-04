@@ -15,6 +15,8 @@ pub use history::StockHistorySnapshot;
 pub use request::StockRequestSnapshot;
 mod record;
 mod transaction;
+#[cfg(test)]
+pub(super) use record::verify_retained_metadata;
 pub(in crate::workspace) use transaction::history as query_history;
 pub(in crate::workspace) use transaction::inspect_request;
 pub(in crate::workspace) use transaction::{query, retain};
