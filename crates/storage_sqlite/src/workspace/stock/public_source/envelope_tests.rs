@@ -53,6 +53,17 @@ async fn setup(
     StockInstallationReceipt,
     PrivateEnvelopeCandidate,
 ) {
+    setup_with_install_time(catalog, 150).await
+}
+async fn setup_with_install_time(
+    catalog: i64,
+    installed_at: u64,
+) -> (
+    Rig,
+    StockAcceptanceReceipt,
+    StockInstallationReceipt,
+    PrivateEnvelopeCandidate,
+) {
     let r = Rig::with_catalog(catalog).await;
     let original = ready(&r).await;
     let recipient = peer(&r, &original);
@@ -62,6 +73,7 @@ async fn setup(
         .capture_stock_signing_evidence(&capture, r.enrollment.proof())
         .await
         .unwrap();
+    r.clock.0.store(installed_at, Ordering::SeqCst);
     let installed = installed(install(&r, &original).await.unwrap());
     let candidate = wrapped(&raw, recipient);
     (r, original, installed, candidate)
@@ -145,19 +157,42 @@ async fn original_peer_and_self_outers_retain_exact_bytes_once_and_reopen_withou
     );
     assert_eq!(second.observed_at_unix_ms(), NonZeroU64::new(151000));
     let checkpoint = inventory_minimum(&r).await;
-    reopen_plain(&mut r).await;
-    for (outer, receipt) in [(&peer_outer, first), (&self_outer, second)] {
-        let source = r
-            .store
-            .stock_envelope(
-                envelope_request(&r, &original, outer.recipient(), None).await,
+    let peer_request = || envelope_request(&r, &original, peer_outer.recipient(), None);
+    assert_eq!(
+        r.store
+            .capture_stock_envelope(
+                peer_request().await.with_envelope(peer_outer.event_id()),
                 proof(&r),
+                &peer_outer,
             )
             .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(source.receipt(), receipt);
-        source.with_json(|raw| assert_eq!(raw, outer.raw_json()));
+            .err(),
+        Some(OperationError::InvalidCommand)
+    );
+    assert_eq!(
+        r.store
+            .capture_stock_envelope(peer_request().await, proof(&r), &self_outer)
+            .await
+            .err(),
+        Some(OperationError::InvalidEvidence)
+    );
+    assert_eq!(inventory_minimum(&r).await, checkpoint);
+    reopen_plain(&mut r).await;
+    for (outer, receipt) in [(&peer_outer, first), (&self_outer, second)] {
+        let request = || envelope_request(&r, &original, outer.recipient(), None);
+        for request in [
+            request().await,
+            request().await.with_envelope(outer.event_id()),
+        ] {
+            let source = r
+                .store
+                .stock_envelope(request, proof(&r))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(source.receipt(), receipt);
+            source.with_json(|raw| assert_eq!(raw, outer.raw_json()));
+        }
     }
     assert_eq!(inventory_minimum(&r).await, checkpoint);
     balances(&r, 80, 9, 0, 1, 3).await;
@@ -369,23 +404,30 @@ async fn absent_installation_is_not_outer_capture_authority_and_retained15_never
 }
 #[tokio::test]
 async fn every_outer_write_failure_retains_caller_bytes_and_no_partial_row_or_stock_effect() {
-    for statement in [
+    let storage_failures = [
         "CREATE TRIGGER fault BEFORE INSERT ON stock_envelopes BEGIN SELECT RAISE(IGNORE); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operations WHEN NEW.family=10 BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE INSERT ON stock_envelopes BEGIN SELECT RAISE(ABORT,'fixture'); END",
         "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(ABORT,'fixture'); END",
-    ] {
+    ];
+    let skipped_authority = (
+        "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(IGNORE); END",
+        OperationError::RecoveryRequired,
+    );
+    for (statement, expected) in storage_failures
+        .into_iter()
+        .map(|statement| (statement, OperationError::StorageFailure))
+        .chain([skipped_authority])
+    {
         let (r, original, _, outer) = setup(17).await;
         let before = inventory_minimum(&r).await;
         let raw = outer.raw_json().to_owned();
         let mut db = database(&r).await;
         sqlx::raw_sql(statement).execute(&mut db).await.unwrap();
-        assert!(
-            matches!(
-                capture(&r, &original, &outer, None).await,
-                Err(OperationError::StorageFailure)
-            ),
+        assert_eq!(
+            capture(&r, &original, &outer, None).await.err(),
+            Some(expected),
             "{statement}"
         );
         assert_eq!(outer.raw_json(), raw);

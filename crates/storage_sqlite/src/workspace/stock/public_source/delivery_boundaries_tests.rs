@@ -144,6 +144,112 @@ async fn late_extra_projection_cannot_cross_the_final_attempt_transaction() {
 }
 
 #[tokio::test]
+async fn fresh_delivery_respects_installation_prior_attempt_and_exact_deadline() {
+    let (r, original, installed, outer) = setup_with_install_time(17, 160).await;
+    assert_eq!(installed.installed_at().get(), 160);
+    let original_envelope = committed_envelope(capture(&r, &original, &outer, None).await.unwrap());
+    let initial = inventory_minimum(&r).await;
+    r.clock.0.store(159, Ordering::SeqCst);
+    assert_eq!(
+        r.store
+            .prepare_stock_delivery_attempt(request(&r, &original, &outer, 41).await, proof(&r))
+            .await
+            .err(),
+        Some(WorkspaceError::Unavailable.into())
+    );
+    assert_eq!(inventory_minimum(&r).await, initial);
+
+    r.clock.0.store(170, Ordering::SeqCst);
+    let first = claim(&r, &original, &outer, 41).await;
+    assert_eq!(first.intent().deadline_unix_ms().get(), 180_000);
+    assert_eq!(first.source().receipt(), original_envelope);
+    let retained = inventory_minimum(&r).await;
+    r.clock.0.store(169, Ordering::SeqCst);
+    assert_eq!(
+        r.store
+            .prepare_stock_delivery_attempt(request(&r, &original, &outer, 42).await, proof(&r))
+            .await
+            .err(),
+        Some(WorkspaceError::Unavailable.into())
+    );
+    assert_eq!(inventory_minimum(&r).await, retained);
+
+    r.clock.0.store(180, Ordering::SeqCst);
+    assert_eq!(
+        r.store
+            .prepare_stock_delivery_attempt(request(&r, &original, &outer, 42).await, proof(&r))
+            .await
+            .err(),
+        Some(OperationError::DeadlineExceeded)
+    );
+    let StockDeliveryAttemptOutcome::Retained(again) = r
+        .store
+        .prepare_stock_delivery_attempt(request(&r, &original, &outer, 41).await, proof(&r))
+        .await
+        .unwrap()
+    else {
+        panic!("the original attempt remains recoverable at the deadline");
+    };
+    assert_eq!(again.transaction_id(), first.transaction_id());
+    assert_eq!(again.checkpoint(), first.checkpoint());
+    assert_eq!(again.intent(), first.intent());
+    assert_eq!(inventory_minimum(&r).await, retained);
+    assert_eq!(
+        r.store
+            .stock_delivery_summary(
+                envelope_request(&r, &original, outer.recipient(), None).await,
+                proof(&r),
+            )
+            .await
+            .unwrap()
+            .attempt_count(),
+        1
+    );
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn fresh_delivery_rechecks_the_deadline_after_protecting_the_attempt() {
+    let (mut r, original, _, outer) = setup(17).await;
+    let original_envelope = committed_envelope(capture(&r, &original, &outer, None).await.unwrap());
+    let provider = reopen(&mut r).await;
+    let checkpoint = inventory_minimum(&r).await;
+    r.clock.0.store(179, Ordering::SeqCst);
+    let selected = request(&r, &original, &outer, 43).await;
+    provider.gate.arm(Direction::Wrap, r.authority_schema(), 0);
+    let mut pending = Box::pin(r.store.prepare_stock_delivery_attempt(selected, proof(&r)));
+    assert!(futures::poll!(pending.as_mut()).is_pending());
+    provider.gate.entered();
+    r.clock.0.store(180, Ordering::SeqCst);
+    provider.gate.release();
+    assert_eq!(pending.await.err(), Some(OperationError::DeadlineExceeded));
+
+    let mut db = database(&r).await;
+    let rows: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM stock_operations WHERE family=11),
+                (SELECT count(*) FROM stock_delivery_attempts)",
+    )
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(rows, (0, 0));
+    assert_eq!(inventory_minimum(&r).await, checkpoint);
+    let retained = r
+        .store
+        .stock_envelope(
+            envelope_request(&r, &original, outer.recipient(), None).await,
+            proof(&r),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.receipt(), original_envelope);
+    retained.with_json(|raw| assert_eq!(raw, outer.raw_json()));
+    db.close().await.unwrap();
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn retained_sixteen_captures_original_outer_but_refuses_new_delivery_without_migration() {
     let (r, original, _, outer) = setup(16).await;
     committed_envelope(capture(&r, &original, &outer, None).await.unwrap());

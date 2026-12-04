@@ -111,7 +111,33 @@ async fn proposal(
     terms: Terms,
     buyer_proposes: bool,
 ) -> CapturedTermsInstallation {
+    // The initial agreement leaves both scoped author chains at sequence 1.
+    proposal_for_sequence(r, base, terms, buyer_proposes, 110, [2, 2]).await
+}
+
+fn approved_terms_installation(mut wire: serde_json::Value) -> CapturedTermsInstallation {
+    wire["context"]["approval"] = serde_json::Value::Null;
+    let capture = CapturedTermsInstallation::parse(&serde_json::to_vec(&wire).unwrap()).unwrap();
+    wire["context"]["approval"] = serde_json::json!({
+        "intent_digest": capture.approval_intent_digest(),
+        "scope": "orders.install_terms",
+        "expires_at": "230",
+    });
+    CapturedTermsInstallation::parse(&serde_json::to_vec(&wire).unwrap()).unwrap()
+}
+
+async fn proposal_for_sequence(
+    r: &Rig,
+    base: &StockAcceptanceReceipt,
+    terms: Terms,
+    buyer_proposes: bool,
+    operation: u8,
+    [buyer_next, seller_next]: [u64; 2],
+) -> CapturedTermsInstallation {
     let base = record(base);
+    let CommercePayload::AgreementCommitted(commitment) = base.content().payload() else {
+        panic!("replacement fixture requires an installed agreement")
+    };
     let scope = scope();
     let snapshot = history(r).await;
     let proposer = if buyer_proposes {
@@ -167,12 +193,14 @@ async fn proposal(
         )
         .unwrap()
     };
-    // These cases start from an initial agreement: both scoped author chains
-    // have one record. The null-order quote remains a separate chain.
     let proposed = make(
         proposer,
         proposer_head,
-        2,
+        if buyer_proposes {
+            buyer_next
+        } else {
+            seller_next
+        },
         CommercePayload::TermsProposed(
             TermsProposal::new(
                 Some(base.record_id()),
@@ -188,7 +216,11 @@ async fn proposal(
     let authorized = make(
         authorizer,
         authorizer_head,
-        2,
+        if buyer_proposes {
+            seller_next
+        } else {
+            buyer_next
+        },
         CommercePayload::TermsAuthorized(TermsAuthorization::new(
             proposed.record_id(),
             EncodedTerms::capture(&terms).unwrap().digest(),
@@ -198,11 +230,9 @@ async fn proposal(
     );
     let authorized = retain_content(r, &authorized, if buyer_proposes { 3 } else { 2 }).await;
     let snapshot = history(r).await;
-    let mut wire = serde_json::json!({"type":"orders.install_terms","context":context(r,110),"input":{"proposal":proposed.record_id(),"authorization":authorized.record_id(),"terms_digest":EncodedTerms::capture(&terms).unwrap().digest(),"allocation":{"type":"automatic"}}});
-    wire["context"]["expected"] = serde_json::json!({"agreement":base.record_id(),"buyer_head":snapshot.analysis().buyer_head(),"checkpoint":snapshot.checkpoint().unwrap(),"order_id":scope.order_id(),"seller_sequence":"1"});
-    let capture = CapturedTermsInstallation::parse(&serde_json::to_vec(&wire).unwrap()).unwrap();
-    wire["context"]["approval"] = serde_json::json!({"intent_digest":capture.approval_intent_digest(),"scope":"orders.install_terms","expires_at":"230"});
-    CapturedTermsInstallation::parse(&serde_json::to_vec(&wire).unwrap()).unwrap()
+    let mut wire = serde_json::json!({"type":"orders.install_terms","context":context(r,operation),"input":{"proposal":proposed.record_id(),"authorization":authorized.record_id(),"terms_digest":EncodedTerms::capture(&terms).unwrap().digest(),"allocation":{"type":"automatic"}}});
+    wire["context"]["expected"] = serde_json::json!({"agreement":base.record_id(),"buyer_head":snapshot.analysis().buyer_head(),"checkpoint":snapshot.checkpoint().unwrap(),"order_id":scope.order_id(),"seller_sequence":commitment.seller_sequence().get().to_string()});
+    approved_terms_installation(wire)
 }
 async fn prepare_terms(
     r: &Rig,
@@ -651,12 +681,9 @@ async fn changing_an_original_multi_pool_split_requires_explicit_complete_alloca
     balances(&r, 81, 8, 0, 2, 3).await;
     let mut wire: serde_json::Value = serde_json::from_slice(command.protected_wire()).unwrap();
     wire["context"]["operation_id"] = serde_json::json!(OperationId::from_bytes([111; 32]));
-    wire["context"]["approval"] = serde_json::Value::Null;
     let line = terms.lines()[0].id();
     wire["input"]["allocation"] = serde_json::json!({"type":"explicit","allocations":[{"line_id":line,"pool_id":pool(80),"quantity":{"amount":"2","unit":"each"},"expected_pool_version":"3"},{"line_id":line,"pool_id":pool(81),"quantity":{"amount":"3","unit":"each"},"expected_pool_version":"3"}]});
-    let command = CapturedTermsInstallation::parse(&serde_json::to_vec(&wire).unwrap()).unwrap();
-    wire["context"]["approval"] = serde_json::json!({"intent_digest":command.approval_intent_digest(),"scope":"orders.install_terms","expires_at":"230"});
-    let command = CapturedTermsInstallation::parse(&serde_json::to_vec(&wire).unwrap()).unwrap();
+    let command = approved_terms_installation(wire);
     let amended = prepare_terms(&r, &command).await.unwrap();
     assert_eq!(amended.allocation_count(), 2);
     balances(&r, 80, 8, 1, 1, 4).await;
@@ -666,5 +693,76 @@ async fn changing_an_original_multi_pool_split_requires_explicit_complete_alloca
     installed(install(&r, &amended).await.unwrap());
     balances(&r, 80, 8, 0, 2, 5).await;
     balances(&r, 81, 7, 0, 3, 5).await;
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn later_replacement_does_not_reuse_a_fully_released_original_draw() {
+    let r = Rig::new().await;
+    seed(&r, "10").await;
+    let terms = inspect(&r).await.terms().clone();
+    let original = ready(&r).await;
+    let recipient = peer(&r, &original);
+    retain(&r, &original, recipient).await;
+    let initial_install = installed(install(&r, &original).await.unwrap());
+    balances(&r, 80, 9, 0, 1, 3).await;
+    balances(&r, 81, 8, 0, 2, 3).await;
+
+    let reduction = proposal(&r, &original, amount(&terms, "1"), true).await;
+    let mut wire: serde_json::Value = serde_json::from_slice(reduction.protected_wire()).unwrap();
+    wire["input"]["allocation"] = serde_json::json!({
+        "type": "explicit",
+        "allocations": [{
+            "line_id": terms.lines()[0].id(),
+            "pool_id": pool(80),
+            "quantity": {"amount": "1", "unit": "each"},
+            "expected_pool_version": "3",
+        }],
+    });
+    let reduced = prepare_terms(&r, &approved_terms_installation(wire))
+        .await
+        .unwrap();
+    assert_eq!(reduced.allocation_count(), 0);
+    bound(bind(&r, &reduced, 43).await.unwrap());
+    retain(&r, &reduced, recipient).await;
+    let reduced_install = installed(install(&r, &reduced).await.unwrap());
+    balances(&r, 80, 9, 0, 1, 3).await;
+    balances(&r, 81, 10, 0, 0, 4).await;
+
+    // The reduction advances the buyer's author chain once and the seller's
+    // twice, through the authorization and the installed commitment.
+    let increase =
+        proposal_for_sequence(&r, &reduced, amount(&terms, "2"), false, 111, [3, 4]).await;
+    let final_preparation = prepare_terms(&r, &increase).await.unwrap();
+    assert_eq!(final_preparation.allocation_count(), 1);
+    balances(&r, 80, 8, 1, 1, 4).await;
+    balances(&r, 81, 10, 0, 0, 4).await;
+    bound(bind(&r, &final_preparation, 44).await.unwrap());
+    retain(&r, &final_preparation, recipient).await;
+    let final_install = installed(install(&r, &final_preparation).await.unwrap());
+    balances(&r, 80, 8, 0, 2, 5).await;
+    balances(&r, 81, 10, 0, 0, 4).await;
+    assert_eq!(
+        final_install.record_id(),
+        final_preparation.rumor().record_id()
+    );
+
+    let mut connection = database(&r).await;
+    let agreements: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+        "SELECT commit_sequence, record_id FROM stock_agreements WHERE order_id=? ORDER BY commit_sequence",
+    )
+    .bind(final_install.order_id().as_bytes().as_slice())
+    .fetch_all(&mut connection)
+    .await
+    .unwrap();
+    assert_eq!(
+        agreements,
+        vec![
+            (1, initial_install.record_id().as_bytes().to_vec()),
+            (2, reduced_install.record_id().as_bytes().to_vec()),
+            (3, final_install.record_id().as_bytes().to_vec()),
+        ]
+    );
+    connection.close().await.unwrap();
     r.store.close().await.unwrap();
 }

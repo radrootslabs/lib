@@ -89,6 +89,131 @@ async fn capture_request(
 ) -> StockRewrapRequest {
     StockRewrapRequest::new(selected(r, original, new).await, new.id)
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn rewrap_capture_requires_exact_event_recipient_and_original_admission() {
+    let (r, original, _, outer) = setup(18).await;
+    let first = committed_envelope(capture(&r, &original, &outer, None).await.unwrap());
+    let new = additional(&r, &original, first).await;
+    let checkpoint = inventory_minimum(&r).await;
+    let self_recipient = r.enrollment.input().participant();
+    let absent_admission = OperationId::from_bytes([0x52; 32]);
+    assert_ne!(self_recipient, new.recipient());
+    assert_ne!(absent_admission, new.id);
+    assert_ne!(outer.event_id(), new.event_id());
+    let cases = [
+        (
+            "missing event",
+            new.recipient(),
+            None,
+            new.id,
+            OperationError::InvalidCommand,
+        ),
+        (
+            "wrong selected event",
+            new.recipient(),
+            Some(outer.event_id()),
+            new.id,
+            OperationError::InvalidEvidence,
+        ),
+        (
+            "wrong recipient",
+            self_recipient,
+            Some(new.event_id()),
+            new.id,
+            OperationError::InvalidEvidence,
+        ),
+        (
+            "missing admission",
+            new.recipient(),
+            Some(new.event_id()),
+            absent_admission,
+            OperationError::MissingHistory,
+        ),
+    ];
+    for (name, recipient, event, admission, expected) in cases {
+        let source = envelope_request(&r, &original, recipient, None).await;
+        let source = if let Some(event) = event {
+            source.with_envelope(event)
+        } else {
+            source
+        };
+        let request = StockRewrapRequest::new(source, admission);
+        assert_eq!(
+            r.store
+                .capture_stock_rewrap(request, proof(&r), &new)
+                .await
+                .err(),
+            Some(expected),
+            "{name}",
+        );
+    }
+    let original_event = StockRewrapRequest::new(selected(&r, &original, &outer).await, new.id);
+    assert_eq!(
+        r.store
+            .capture_stock_rewrap(original_event, proof(&r), &outer)
+            .await
+            .err(),
+        Some(OperationError::InvalidEvidence)
+    );
+    assert_eq!(inventory_minimum(&r).await, checkpoint);
+    assert!(
+        r.store
+            .stock_envelope(selected(&r, &original, &new).await, proof(&r))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let new_receipt = committed_envelope(
+        r.store
+            .capture_stock_rewrap(capture_request(&r, &original, &new).await, proof(&r), &new)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(new_receipt.event_id(), new.event_id());
+    assert_eq!(new_receipt.evidence(), first.evidence());
+    let captured = inventory_minimum(&r).await;
+    let actual = r
+        .store
+        .stock_signing_evidence(
+            crate::workspace::StockClaimRequest::new(
+                r.binding.clone(),
+                captured,
+                original.attempt().operation_id(),
+                original.attempt().command_digest(),
+                new.recipient(),
+            ),
+            *first.evidence().digest(),
+            r.enrollment.proof(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let another = actual.with_json(|raw| wrapped(raw, new.recipient()));
+    assert_ne!(another.event_id(), new.event_id());
+    let duplicate = StockRewrapRequest::new(selected(&r, &original, &another).await, new.id);
+    assert_eq!(
+        r.store
+            .capture_stock_rewrap(duplicate, proof(&r), &another)
+            .await
+            .err(),
+        Some(OperationError::IdempotencyConflict)
+    );
+    assert_eq!(inventory_minimum(&r).await, captured);
+    for (candidate, receipt) in [(&outer, first), (&new.outer, new_receipt)] {
+        let loaded = r
+            .store
+            .stock_envelope(selected(&r, &original, candidate).await, proof(&r))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.receipt(), receipt);
+        loaded.with_json(|raw| assert_eq!(raw, candidate.raw_json()));
+    }
+    r.store.close().await.unwrap();
+}
 #[cfg(test)]
 #[tokio::test]
 async fn fresh_rewrap_requires_an_unselected_original_and_original_recipient() {
@@ -852,33 +977,37 @@ async fn rewrapping_refuses_retained_catalog_seventeen_without_upgrading_it() {
 async fn rewrapping_retains_borrowed_original_through_statement_and_commit_failure_and_clock_loss()
 {
     use sqlx::Connection;
-    for (uncertain, skipped_row) in [(false, true), (false, false), (true, false)] {
+    let faults = [
+        (
+            "CREATE TRIGGER rewrap_fault BEFORE INSERT ON stock_rewraps BEGIN SELECT RAISE(IGNORE); END",
+            Some(OperationError::StorageFailure),
+        ),
+        (
+            "CREATE TRIGGER rewrap_fault BEFORE INSERT ON stock_rewraps BEGIN SELECT RAISE(ABORT, 'rewrap_fault'); END",
+            Some(OperationError::StorageFailure),
+        ),
+        (
+            "CREATE TRIGGER rewrap_fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(IGNORE); END",
+            Some(OperationError::RecoveryRequired),
+        ),
+        (
+            "CREATE TABLE rewrap_deferred_fault(value INTEGER REFERENCES stock_authority(singleton) DEFERRABLE INITIALLY DEFERRED); CREATE TRIGGER rewrap_fault AFTER INSERT ON stock_rewraps BEGIN INSERT INTO rewrap_deferred_fault VALUES(2); END",
+            None,
+        ),
+    ];
+    for (statement, expected) in faults {
         let (r, original, _, outer) = setup(18).await;
         let first = committed_envelope(capture(&r, &original, &outer, None).await.unwrap());
         let new = additional(&r, &original, first).await;
         let request = capture_request(&r, &original, &new).await;
         let before = inventory_minimum(&r).await;
         let mut fault = database(&r).await;
-        if uncertain {
-            sqlx::raw_sql("CREATE TABLE rewrap_deferred_fault(value INTEGER REFERENCES stock_authority(singleton) DEFERRABLE INITIALLY DEFERRED); CREATE TRIGGER rewrap_fault AFTER INSERT ON stock_rewraps BEGIN INSERT INTO rewrap_deferred_fault VALUES(2); END").execute(&mut fault).await.unwrap();
-            assert!(matches!(
-                r.store
-                    .capture_stock_rewrap(request, proof(&r), &new)
-                    .await
-                    .unwrap(),
-                StockEnvelopeOutcome::Unknown(_)
-            ));
-        } else {
-            let statement = if skipped_row {
-                "CREATE TRIGGER rewrap_fault BEFORE INSERT ON stock_rewraps BEGIN SELECT RAISE(IGNORE); END"
-            } else {
-                "CREATE TRIGGER rewrap_fault BEFORE INSERT ON stock_rewraps BEGIN SELECT RAISE(ABORT, 'rewrap_fault'); END"
-            };
-            sqlx::raw_sql(statement).execute(&mut fault).await.unwrap();
-            assert!(matches!(
-                r.store.capture_stock_rewrap(request, proof(&r), &new).await,
-                Err(OperationError::StorageFailure)
-            ));
+        let raw = new.raw_json().to_owned();
+        let uncertain = expected.is_none();
+        sqlx::raw_sql(statement).execute(&mut fault).await.unwrap();
+        let outcome = r.store.capture_stock_rewrap(request, proof(&r), &new).await;
+        if let Some(error) = expected {
+            assert_eq!(outcome.err(), Some(error), "{statement}");
             assert_eq!(inventory_minimum(&r).await, before);
             assert_eq!(
                 sqlx::query_scalar::<_, i64>("SELECT count(*) FROM stock_rewraps")
@@ -887,7 +1016,10 @@ async fn rewrapping_retains_borrowed_original_through_statement_and_commit_failu
                     .unwrap(),
                 0
             );
+        } else {
+            assert!(matches!(outcome.unwrap(), StockEnvelopeOutcome::Unknown(_)));
         }
+        assert_eq!(new.raw_json(), raw);
         r.clock.0.store(0, Ordering::SeqCst);
         sqlx::raw_sql("DROP TRIGGER rewrap_fault")
             .execute(&mut fault)
@@ -1060,7 +1192,25 @@ async fn rewrapping_dropped_admission_waiter_cannot_reclaim_the_same_request() {
 #[tokio::test]
 async fn rewrapping_admission_statement_and_commit_failures_repair_without_clock_or_new_permit() {
     use sqlx::Connection;
-    for (uncertain, skipped_row) in [(false, true), (false, false), (true, false)] {
+    let faults = [
+        (
+            "CREATE TRIGGER admission_fault BEFORE INSERT ON stock_rewrap_admissions BEGIN SELECT RAISE(IGNORE); END",
+            Some(OperationError::StorageFailure),
+        ),
+        (
+            "CREATE TRIGGER admission_fault BEFORE INSERT ON stock_rewrap_admissions BEGIN SELECT RAISE(ABORT, 'admission_fault'); END",
+            Some(OperationError::StorageFailure),
+        ),
+        (
+            "CREATE TRIGGER admission_fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(IGNORE); END",
+            Some(OperationError::RecoveryRequired),
+        ),
+        (
+            "CREATE TABLE admission_deferred_fault(value INTEGER REFERENCES stock_authority(singleton) DEFERRABLE INITIALLY DEFERRED); CREATE TRIGGER admission_fault AFTER INSERT ON stock_rewrap_admissions BEGIN INSERT INTO admission_deferred_fault VALUES(2); END",
+            None,
+        ),
+    ];
+    for (statement, expected) in faults {
         let (r, original, _, outer) = setup(18).await;
         let first = committed_envelope(capture(&r, &original, &outer, None).await.unwrap());
         let mut db = database(&r).await;
@@ -1080,26 +1230,11 @@ async fn rewrapping_admission_statement_and_commit_failures_repair_without_clock
                 id,
             )
         };
-        if uncertain {
-            sqlx::raw_sql("CREATE TABLE admission_deferred_fault(value INTEGER REFERENCES stock_authority(singleton) DEFERRABLE INITIALLY DEFERRED); CREATE TRIGGER admission_fault AFTER INSERT ON stock_rewrap_admissions BEGIN INSERT INTO admission_deferred_fault VALUES(2); END").execute(&mut db).await.unwrap();
-            assert!(matches!(
-                r.store
-                    .prepare_stock_rewrap(request(), proof(&r))
-                    .await
-                    .unwrap(),
-                StockRewrapOutcome::Unknown(_)
-            ));
-        } else {
-            let statement = if skipped_row {
-                "CREATE TRIGGER admission_fault BEFORE INSERT ON stock_rewrap_admissions BEGIN SELECT RAISE(IGNORE); END"
-            } else {
-                "CREATE TRIGGER admission_fault BEFORE INSERT ON stock_rewrap_admissions BEGIN SELECT RAISE(ABORT, 'admission_fault'); END"
-            };
-            sqlx::raw_sql(statement).execute(&mut db).await.unwrap();
-            assert!(matches!(
-                r.store.prepare_stock_rewrap(request(), proof(&r)).await,
-                Err(OperationError::StorageFailure)
-            ));
+        let uncertain = expected.is_none();
+        sqlx::raw_sql(statement).execute(&mut db).await.unwrap();
+        let outcome = r.store.prepare_stock_rewrap(request(), proof(&r)).await;
+        if let Some(error) = expected {
+            assert_eq!(outcome.err(), Some(error), "{statement}");
             assert_eq!(inventory_minimum(&r).await, minimum);
             assert_eq!(
                 sqlx::query_scalar::<_, i64>("SELECT count(*) FROM stock_rewrap_admissions")
@@ -1108,6 +1243,8 @@ async fn rewrapping_admission_statement_and_commit_failures_repair_without_clock
                     .unwrap(),
                 0
             );
+        } else {
+            assert!(matches!(outcome.unwrap(), StockRewrapOutcome::Unknown(_)));
         }
         r.clock.0.store(0, Ordering::SeqCst);
         sqlx::raw_sql("DROP TRIGGER admission_fault")
