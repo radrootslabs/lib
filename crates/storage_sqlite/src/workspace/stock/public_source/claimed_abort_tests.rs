@@ -156,6 +156,15 @@ async fn current_claimed_cleanup_releases_exact_originals_once_and_preserves_eve
             let actual: i64 = sqlx::query_scalar(query).fetch_one(&mut raw).await.unwrap();
             assert_eq!(actual, expected);
         }
+        Box::pin(
+            crate::workspace::stock::inventory::abort::verify_retained_abort(
+                &mut raw,
+                r.enrollment.input(),
+                &r.fixture.crypto(),
+                &first,
+            ),
+        )
+        .await;
         raw.close().await.unwrap();
         r.store.close().await.unwrap();
     }
