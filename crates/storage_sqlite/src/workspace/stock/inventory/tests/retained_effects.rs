@@ -209,3 +209,192 @@ pub(in crate::workspace::stock) async fn verify_retained_effects(
         invalid
     );
 }
+
+#[tokio::test]
+async fn final_inventory_read_requires_unchanged_operation_movement_and_pool_witnesses() {
+    use crate::workspace::fs::Kind;
+    use crate::workspace::tests::{CryptoFixture, participant};
+    use radroots_domain::CommandContextData;
+    use radroots_storage::inventory::InventoryStore;
+    use sqlx::{Connection, sqlite::SqliteConnectOptions};
+
+    struct Clock;
+    impl WorkspaceClock for Clock {
+        fn now(&self) -> Result<UnixSeconds, WorkspaceError> {
+            Ok(UnixSeconds::new(100).unwrap())
+        }
+    }
+
+    let fixture = CryptoFixture::new();
+    let path = fixture.root().join("inventory-read-confirmation");
+    let enrollment = StockEnrollment::prepare(
+        SellerStockConfig::new(
+            participant(),
+            participant(),
+            "inventory confirmation owner",
+            UnixSeconds::new(200).unwrap(),
+        )
+        .unwrap(),
+        &Clock,
+    )
+    .unwrap();
+    let input = enrollment.input().clone();
+    let proof = enrollment
+        .proof()
+        .with_secret(|bytes| AttachmentProof::from_protected_input(bytes))
+        .unwrap();
+    let crypto = fixture.crypto();
+    let store = NativeWorkspace::initialize_seller_stock(
+        &path,
+        &enrollment,
+        fixture.crypto(),
+        Arc::new(Clock),
+    )
+    .await
+    .unwrap();
+    let binding = store.authenticate(input.clone(), &proof).await.unwrap();
+    let minimum = store
+        .stock_authority(input.clone(), &proof)
+        .await
+        .unwrap()
+        .inventory_checkpoint()
+        .unwrap();
+    let operation = OperationId::from_bytes([71; 32]);
+    let pool_id = PoolId::from_bytes([72; 32]);
+    assert_eq!(binding.actor().participant(), participant());
+    let context = CommandContextData::new(
+        operation,
+        binding.actor(),
+        input.workspace_id(),
+        input.authority(),
+        input.route_digest(),
+        None,
+        None,
+        UnixSeconds::new(150).unwrap(),
+        None,
+    )
+    .unwrap();
+    let wire = serde_json::json!({
+        "type": "stock.create_pool",
+        "context": context,
+        "input": {"id": pool_id, "label": "retained proof", "unit": "each", "tick_scale": "0", "initial_quantity": "1"},
+    });
+    let request = InventoryRequest::from_protected_wire(
+        binding.clone(),
+        minimum,
+        &serde_json::to_vec(&wire).unwrap(),
+    )
+    .unwrap();
+    let owned_proof = proof
+        .with_secret(|bytes| AttachmentProof::from_protected_input(bytes))
+        .unwrap();
+    let InventoryOutcome::Committed(receipt) =
+        store.execute_inventory(request, owned_proof).await.unwrap()
+    else {
+        panic!("fixture requires a committed physical inventory operation");
+    };
+    let checkpoint = store
+        .stock_authority(input.clone(), &proof)
+        .await
+        .unwrap()
+        .inventory_checkpoint()
+        .unwrap();
+    assert_eq!(checkpoint, receipt.checkpoint());
+    store.close().await.unwrap();
+
+    let namespace = Namespace::acquire_kind(&path, false, Kind::SellerStock).unwrap();
+    let mut connection = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(namespace.database_path())
+            .foreign_keys(true),
+    )
+    .await
+    .unwrap();
+    let mut uncertain = false;
+    let mut turn = Turn {
+        connection: &mut connection,
+        namespace: &namespace,
+        selected: &input,
+        crypto: &crypto,
+        clock: &Clock,
+        uncertain: &mut uncertain,
+    };
+    let access = turn.access(&binding, checkpoint, &proof).await.unwrap();
+    let retained = read_operation(turn.connection, &input, &crypto, &binding, operation)
+        .await
+        .unwrap()
+        .unwrap();
+    let pool = read_pool(turn.connection, &input, &crypto, pool_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.receipt.attempt(), receipt.attempt());
+    assert_eq!(retained.receipt.pool(), receipt.pool());
+    assert!(retained.movement.is_some());
+    assert!(retained.movement_protected.is_some());
+    turn.confirm(&access, &proof, Some(&retained), Some(&pool), None, None)
+        .await
+        .unwrap();
+    turn.confirm(
+        &access,
+        &proof,
+        None,
+        None,
+        Some(OperationId::from_bytes([73; 32])),
+        Some(PoolId::from_bytes([74; 32])),
+    )
+    .await
+    .unwrap();
+
+    for (absent_operation, absent_pool) in [(Some(operation), None), (None, Some(pool_id))] {
+        assert_eq!(
+            turn.confirm(&access, &proof, None, None, absent_operation, absent_pool)
+                .await,
+            Err(OperationError::RecoveryRequired)
+        );
+    }
+    type ChangeWitness = fn(&mut Retained);
+    let cases: [(&str, ChangeWitness); 3] = [
+        ("operation bytes", |retained| retained.protected[0] ^= 1),
+        ("missing movement", |retained| retained.movement = None),
+        ("movement bytes", |retained| {
+            retained.movement_protected.as_mut().unwrap()[0] ^= 1
+        }),
+    ];
+    for (name, change) in cases {
+        let mut invalid = read_operation(turn.connection, &input, &crypto, &binding, operation)
+            .await
+            .unwrap()
+            .unwrap();
+        change(&mut invalid);
+        assert_eq!(
+            turn.confirm(&access, &proof, Some(&invalid), None, None, None)
+                .await,
+            Err(OperationError::RecoveryRequired),
+            "{name}"
+        );
+    }
+    let mut wrong_pool = read_pool(turn.connection, &input, &crypto, pool_id)
+        .await
+        .unwrap()
+        .unwrap();
+    wrong_pool.protected[0] ^= 1;
+    assert_eq!(
+        turn.confirm(&access, &proof, None, Some(&wrong_pool), None, None)
+            .await,
+        Err(OperationError::RecoveryRequired)
+    );
+
+    turn.confirm(&access, &proof, Some(&retained), Some(&pool), None, None)
+        .await
+        .unwrap();
+    let current = read_operation(turn.connection, &input, &crypto, &binding, operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.receipt.checkpoint(), checkpoint);
+    assert_eq!(current.protected, retained.protected);
+    assert_eq!(current.movement_protected, retained.movement_protected);
+    assert!(!*turn.uncertain);
+    connection.close().await.unwrap();
+}
