@@ -19,10 +19,24 @@ impl MinimumProof {
             .fetch_one(&mut *connection)
             .await
             .map_err(|_| OperationError::RecoveryRequired)?;
+        let statement = if self.multipart {
+            "SELECT actor,grant_id,operation_id,command_digest,transaction_id,pool_id,chain_head,
+                    CASE WHEN length(protected) BETWEEN 1 AND 262144 THEN protected END,
+                    family,order_id,related_operation,subject_grant
+             FROM stock_operations WHERE revision=?"
+        } else {
+            "SELECT actor,grant_id,operation_id,command_digest,transaction_id,pool_id,chain_head,
+                    CASE WHEN length(protected) BETWEEN 1 AND 262144 THEN protected END
+             FROM stock_operations WHERE revision=?"
+        };
         let mut hash = history_hash(self.multipart);
         for revision in (self.lower..=self.upper).rev() {
-            let row=sqlx::query("SELECT actor,grant_id,operation_id,command_digest,transaction_id,pool_id,chain_head,CASE WHEN length(protected) BETWEEN 1 AND 262144 THEN protected END FROM stock_operations WHERE revision=?")
-                .bind(revision as i64).fetch_optional(&mut *connection).await.map_err(|_|OperationError::RecoveryRequired)?.ok_or(OperationError::RecoveryRequired)?;
+            let row = sqlx::query(statement)
+                .bind(revision as i64)
+                .fetch_optional(&mut *connection)
+                .await
+                .map_err(|_| OperationError::RecoveryRequired)?
+                .ok_or(OperationError::RecoveryRequired)?;
             hash.update(revision.to_be_bytes());
             let mut actor = [0_u8; 32];
             let mut operation = [0_u8; 32];
@@ -58,21 +72,19 @@ impl MinimumProof {
             hash.update((protected.len() as u64).to_be_bytes());
             hash.update(protected);
             if self.multipart {
-                let row=sqlx::query("SELECT family,order_id,related_operation,subject_grant FROM stock_operations WHERE actor=? AND operation_id=?")
-                    .bind(actor.as_slice()).bind(operation.as_slice()).fetch_one(&mut *connection).await.map_err(|_|OperationError::RecoveryRequired)?;
                 let code: i64 = row
-                    .try_get(0)
+                    .try_get(8)
                     .map_err(|_| OperationError::RecoveryRequired)?;
                 let family = ledger::history_family(code, catalog)
                     .map_err(|_| OperationError::RecoveryRequired)?;
                 let order: Option<Vec<u8>> = row
-                    .try_get(1)
+                    .try_get(9)
                     .map_err(|_| OperationError::RecoveryRequired)?;
                 let related: Option<Vec<u8>> = row
-                    .try_get(2)
+                    .try_get(10)
                     .map_err(|_| OperationError::RecoveryRequired)?;
                 let subject: Option<Vec<u8>> = row
-                    .try_get(3)
+                    .try_get(11)
                     .map_err(|_| OperationError::RecoveryRequired)?;
                 hash.update(code.to_be_bytes());
                 hash_optional(&mut hash, order.as_deref())?;
