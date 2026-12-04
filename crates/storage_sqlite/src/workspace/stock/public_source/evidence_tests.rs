@@ -493,6 +493,48 @@ async fn lost_capture_observer_drains_owned_input_and_reopens_the_exact_original
 
 #[cfg(test)]
 #[tokio::test]
+async fn retained_signing_evidence_refuses_inconsistent_prefix_and_claim() {
+    use crate::workspace::stock::issuance::evidence::verify_retained_wire;
+
+    let r = Rig::new().await;
+    let receipt = ready(&r).await;
+    let recipient = receipt.rumor().recipients()[0];
+    let (report, raw) = obtained(&r, &receipt, recipient).await;
+    let evidence =
+        StockEvidenceCapture::verify(r.binding.clone(), &report, &raw, NonZeroU64::new(150000))
+            .unwrap();
+    let expected = committed(
+        r.store
+            .capture_stock_signing_evidence(&evidence, r.enrollment.proof())
+            .await
+            .unwrap(),
+    );
+    let input = r.enrollment.input();
+    let mut connection = database(&r).await;
+    let entry: Vec<u8> = sqlx::query_scalar(
+        "SELECT entry_id FROM stock_signing_evidence WHERE actor=? AND operation_id=? AND recipient=?",
+    )
+    .bind(input.participant().as_bytes().as_slice())
+    .bind(report.attempt().operation_id().as_bytes().as_slice())
+    .bind(recipient.as_bytes().as_slice())
+    .fetch_one(&mut connection)
+    .await
+    .unwrap();
+    verify_retained_wire(
+        &mut connection,
+        input,
+        &r.fixture.crypto(),
+        OperationId::from_bytes(entry.try_into().unwrap()),
+        expected,
+        &raw,
+    )
+    .await;
+    connection.close().await.unwrap();
+    r.store.close().await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
 async fn evidence_projection_or_protected_byte_damage_refuses_read_and_replacement() {
     for statement in [
         "DELETE FROM stock_signing_evidence",
