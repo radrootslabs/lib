@@ -165,6 +165,44 @@ async fn fresh_rewrap_requires_an_unselected_original_and_original_recipient() {
         panic!("reconciliation must preserve the original admission without another claim");
     };
     assert_eq!(again, admission);
+    let future = Sequence::new(checkpoint.revision().get() + 1).unwrap();
+    for (source, after, refusal) in [
+        (
+            envelope_request(&r, &original, outer.recipient(), None).await,
+            Some(future),
+            OperationError::StaleState,
+        ),
+        (
+            selected(&r, &original, &outer).await,
+            None,
+            OperationError::InvalidCommand,
+        ),
+        (
+            envelope_request(&r, &original, outside, None).await,
+            None,
+            OperationError::InvalidEvidence,
+        ),
+    ] {
+        assert_eq!(
+            r.store.stock_rewraps(source, after, proof(&r)).await.err(),
+            Some(refusal)
+        );
+    }
+    let page = r
+        .store
+        .stock_rewraps(
+            envelope_request(&r, &original, outer.recipient(), None).await,
+            None,
+            proof(&r),
+        )
+        .await
+        .unwrap();
+    let [listed] = page.entries() else {
+        panic!("only the original admission may be listed");
+    };
+    assert_eq!(listed.admission(), *admission);
+    assert_eq!(page.checkpoint(), checkpoint);
+    assert!(page.next_after().is_none());
     assert_eq!(inventory_minimum(&r).await, checkpoint);
     assert_eq!(
         committed_envelope(capture(&r, &original, &outer, None).await.unwrap()),
@@ -731,6 +769,17 @@ async fn rewrapping_refuses_retained_catalog_seventeen_without_upgrading_it() {
             )
             .await,
         Err(OperationError::UnsupportedOperation)
+    );
+    assert_eq!(
+        r.store
+            .stock_rewraps(
+                envelope_request(&r, &original, outer.recipient(), None).await,
+                None,
+                proof(&r),
+            )
+            .await
+            .err(),
+        Some(OperationError::UnsupportedOperation)
     );
     assert!(matches!(
         r.store
