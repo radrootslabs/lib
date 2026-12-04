@@ -694,6 +694,47 @@ async fn rewrapping_first_delivery_does_not_fabricate_original_envelope_acceptan
     assert_eq!(old.attempt_count(), 1);
     assert_eq!(old.selected_attempt_count(), 0);
     assert_eq!(new_summary.selected_attempt_count(), 1);
+    let checkpoint = inventory_minimum(&r).await;
+    let request_id = attempt.intent().request_id().clone();
+    let retained = r
+        .store
+        .stock_delivery_attempt(
+            selected(&r, &original, &new).await,
+            request_id.clone(),
+            proof(&r),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.transaction_id(), attempt.transaction_id());
+    assert_eq!(retained.intent(), attempt.intent());
+    assert_eq!(retained.source().receipt(), saved);
+    retained
+        .source()
+        .with_json(|raw| assert_eq!(raw, new.raw_json()));
+    assert!(matches!(
+        r.store
+            .stock_delivery_attempt(
+                envelope_request(&r, &original, outer.recipient(), None).await,
+                request_id,
+                proof(&r),
+            )
+            .await,
+        Err(OperationError::InvalidEvidence)
+    ));
+    let never_claimed = delivery_request(&r, &original, &new, 2).await;
+    assert!(
+        r.store
+            .stock_delivery_attempt(
+                selected(&r, &original, &new).await,
+                never_claimed.intent().request_id().clone(),
+                proof(&r),
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(inventory_minimum(&r).await, checkpoint);
     let page = r
         .store
         .stock_delivery_observations(

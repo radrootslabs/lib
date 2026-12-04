@@ -1411,6 +1411,121 @@ async fn acceptance_requires_each_current_preparation_basis_before_holding_stock
 }
 
 #[tokio::test]
+async fn fresh_acceptance_authenticates_both_source_checkpoint_minimums_before_holding_stock() {
+    use radroots_domain::CheckpointDigest;
+    use radroots_storage::workspace::seller_stock::StockSourceCheckpointRef;
+
+    let r = Rig::new().await;
+    seed(&r, "10").await;
+    let command = command(&r, 90, true).await;
+    consent(&r, &command).await;
+    let (source, listing, inventory) = minima(&r).await;
+    assert!(source.authorization().is_some());
+    assert!(listing.authorization().is_some());
+
+    let foreign = Rig::new().await;
+    let foreign_authority = foreign.enrollment.input().authority();
+    assert_ne!(foreign_authority, listing.authority());
+    foreign.store.close().await.unwrap();
+
+    let incorrect_head = Some(CheckpointDigest::from_bytes([0x9b; 32]));
+    assert_ne!(source.head(), incorrect_head);
+    assert_ne!(listing.head(), incorrect_head);
+    let changed_source = |revision, head| {
+        StockSourceCheckpointRef::from_host_metadata(source.authority(), revision, head)
+            .unwrap()
+            .with_optional_authorization(source.authorization())
+    };
+    let changed_listing = |authority, revision, head| {
+        StockListingCheckpointRef::from_host_metadata(authority, revision, head)
+            .unwrap()
+            .with_optional_authorization(listing.authorization())
+    };
+    let stale = WorkspaceError::StaleCheckpoint;
+    for (reason, private, public, refused) in [
+        (
+            "private authorization is absent",
+            source.with_optional_authorization(None),
+            listing,
+            stale,
+        ),
+        (
+            "private minimum is in the future",
+            changed_source(
+                Sequence::new(source.revision().get() + 1).unwrap(),
+                source.head(),
+            ),
+            listing,
+            stale,
+        ),
+        (
+            "private minimum has a different head",
+            changed_source(source.revision(), incorrect_head),
+            listing,
+            stale,
+        ),
+        (
+            "listing authorization is absent",
+            source,
+            listing.with_optional_authorization(None),
+            stale,
+        ),
+        (
+            "listing minimum is in the future",
+            source,
+            changed_listing(
+                listing.authority(),
+                Sequence::new(listing.revision().get() + 1).unwrap(),
+                listing.head(),
+            ),
+            stale,
+        ),
+        (
+            "listing minimum has a different head",
+            source,
+            changed_listing(listing.authority(), listing.revision(), incorrect_head),
+            stale,
+        ),
+        (
+            "listing minimum is from a different authority",
+            source,
+            changed_listing(foreign_authority, listing.revision(), listing.head()),
+            WorkspaceError::StaleAuthority,
+        ),
+    ] {
+        let request = StockAcceptanceRequest::capture(
+            r.binding.clone(),
+            inventory,
+            private,
+            public,
+            &command,
+        )
+        .unwrap();
+        assert_eq!(
+            r.store
+                .prepare_stock_acceptance(request, r.enrollment.proof())
+                .await
+                .unwrap_err(),
+            OperationError::Workspace(refused),
+            "{reason}"
+        );
+        assert_eq!(minima(&r).await, (source, listing, inventory));
+    }
+    assert_pool(&r, 80, 10, 0, 1).await;
+    assert_pool(&r, 81, 10, 0, 1).await;
+
+    let accepted = prepare(&r, &command).await.unwrap();
+    assert_eq!(
+        accepted.attempt().operation_id(),
+        command.context().operation_id()
+    );
+    assert_eq!(accepted.held_pools().len(), 2);
+    assert_pool(&r, 80, 9, 1, 2).await;
+    assert_pool(&r, 81, 8, 2, 2).await;
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn acceptance_consent_requires_the_exact_command_and_pool_scope() {
     let r = Rig::new().await;
     seed(&r, "10").await;

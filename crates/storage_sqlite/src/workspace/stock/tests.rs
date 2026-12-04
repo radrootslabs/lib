@@ -259,9 +259,8 @@ async fn current_grant_set_reopens_with_original_namespace_after_one_grant_chang
             .await
             .unwrap();
     }
-    raw.close().await.unwrap();
     let StockGrantOutcome::Committed(receipt) = store
-        .enroll_stock_grant(binding, minimum, enrollment.proof(), &grant)
+        .enroll_stock_grant(binding.clone(), minimum, enrollment.proof(), &grant)
         .await
         .unwrap()
     else {
@@ -269,6 +268,17 @@ async fn current_grant_set_reopens_with_original_namespace_after_one_grant_chang
     };
     assert_eq!(receipt.transaction_id(), grant.transaction_id());
     assert_eq!(receipt.grant_id(), grant.input().grant_id());
+    Box::pin(grants::verify_retained_change_bindings(
+        &mut raw,
+        &fixture.crypto(),
+        &store,
+        &enrollment,
+        &binding,
+        minimum,
+        &grant,
+    ))
+    .await;
+    raw.close().await.unwrap();
     store.close().await.unwrap();
     std::fs::copy(
         path.join("stock_execution_v1.sqlite"),
