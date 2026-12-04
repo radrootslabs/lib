@@ -1,3 +1,4 @@
+use super::super::ledger::{self, Family};
 use super::*;
 
 /// Constant-memory witness of the exact protected ancestry checked before IO
@@ -59,8 +60,10 @@ impl MinimumProof {
             if self.multipart {
                 let row=sqlx::query("SELECT family,order_id,related_operation,subject_grant FROM stock_operations WHERE actor=? AND operation_id=?")
                     .bind(actor.as_slice()).bind(operation.as_slice()).fetch_one(&mut *connection).await.map_err(|_|OperationError::RecoveryRequired)?;
-                let family: i64 = row
+                let code: i64 = row
                     .try_get(0)
+                    .map_err(|_| OperationError::RecoveryRequired)?;
+                let family = ledger::history_family(code, catalog)
                     .map_err(|_| OperationError::RecoveryRequired)?;
                 let order: Option<Vec<u8>> = row
                     .try_get(1)
@@ -68,94 +71,74 @@ impl MinimumProof {
                 let related: Option<Vec<u8>> = row
                     .try_get(2)
                     .map_err(|_| OperationError::RecoveryRequired)?;
-                if !(0..=if catalog >= 18 {
-                    14
-                } else if catalog >= 17 {
-                    12
-                } else if catalog >= 16 {
-                    10
-                } else if catalog >= 15 {
-                    9
-                } else if catalog >= 14 {
-                    8
-                } else {
-                    7
-                })
-                    .contains(&family)
-                {
-                    return Err(OperationError::RecoveryRequired);
-                }
                 let subject: Option<Vec<u8>> = row
                     .try_get(3)
                     .map_err(|_| OperationError::RecoveryRequired)?;
-                hash.update(family.to_be_bytes());
+                hash.update(code.to_be_bytes());
                 hash_optional(&mut hash, order.as_deref())?;
                 hash_optional(&mut hash, related.as_deref())?;
                 hash_optional(&mut hash, subject.as_deref())?;
                 let (parts, witness) =
-                    super::super::ledger::raw_parts_witness(connection, &actor, &operation).await?;
+                    ledger::raw_parts_witness(connection, &actor, &operation).await?;
                 hash.update([parts]);
                 hash.update(witness);
-                if catalog >= 19 && family == 0 {
-                    hash.update(b"D19");
-                    hash.update(
-                        super::deficit::raw_projection(connection, &actor, &operation).await?,
-                    );
-                }
-                if matches!(family, 11 | 12) {
-                    hash.update(
+                match family {
+                    Family::Inventory if catalog >= 19 => {
+                        hash.update(b"D19");
+                        hash.update(
+                            super::deficit::raw_projection(connection, &actor, &operation).await?,
+                        );
+                    }
+                    Family::DeliveryAttempt | Family::DeliveryObservation => hash.update(
                         super::super::delivery::raw_projection(
-                            connection, &actor, &operation, family,
+                            connection, &actor, &operation, code,
                         )
                         .await?,
-                    );
-                }
-                if family == 10 {
-                    hash.update(
+                    ),
+                    Family::Envelope => hash.update(
                         super::super::envelope::raw_projection(connection, &actor, &operation)
                             .await?,
-                    );
-                }
-                if family == 13 {
-                    hash.update(
+                    ),
+                    Family::RewrapAdmission => hash.update(
                         super::super::envelope::raw_admission_projection(
                             connection, &actor, &operation,
                         )
                         .await?,
-                    );
-                }
-                if family == 14 {
-                    hash.update(
+                    ),
+                    Family::RewrappedEnvelope => hash.update(
                         super::super::envelope::raw_rewrap_projection(
                             connection, &actor, &operation,
                         )
                         .await?,
-                    );
-                }
-                if family == 7 {
-                    hash.update(
+                    ),
+                    Family::AbortedPreparation => hash.update(
                         super::abort::raw_projection(connection, &actor, &operation).await?,
-                    );
-                }
-                if catalog >= 13 && family == 2 {
-                    hash.update(b"P13");
-                    hash.update(
-                        super::acceptance::codec::raw_preparation(connection, &actor, &operation)
+                    ),
+                    Family::Acceptance if catalog >= 13 => {
+                        hash.update(b"P13");
+                        hash.update(
+                            super::acceptance::codec::raw_preparation(
+                                connection, &actor, &operation,
+                            )
                             .await?,
-                    );
-                }
-                if matches!(family, 4 | 5 | 8 | 9) {
-                    hash.update(
+                        );
+                    }
+                    Family::SigningClaim
+                    | Family::SigningEvidence
+                    | Family::OriginalUnissued
+                    | Family::ReplayAdmission => hash.update(
                         super::super::issuance::raw_projection(
-                            connection, &actor, &operation, family,
+                            connection, &actor, &operation, code,
                         )
                         .await?,
-                    );
-                }
-                if family == 6 {
-                    hash.update(
+                    ),
+                    Family::Installation => hash.update(
                         super::installation::raw_projection(connection, &actor, &operation).await?,
-                    );
+                    ),
+                    Family::Inventory
+                    | Family::Acceptance
+                    | Family::Consent
+                    | Family::SigningPlan => {}
                 }
             }
             hash_current_movements(&mut hash, connection, &actor, &operation).await?;

@@ -117,10 +117,15 @@ async fn empty_stock_projections_require_matching_inventory_and_source_checkpoin
 
 #[tokio::test]
 async fn legacy_inventory_reconstructs_its_index_and_original_movement() {
+    for catalog in [5, 7, 8] {
+        verify_retained_inventory_projection(catalog).await;
+    }
+}
+
+async fn verify_retained_inventory_projection(catalog: i64) {
     use inventory::checkpoint::authenticate_minimum;
     use radroots_storage::inventory::{InventoryCheckpointRef, InventoryOutcome};
 
-    let catalog = 5;
     let fixture = CryptoFixture::new();
     let path = fixture.root().join("legacy-inventory-projection");
     let (input, proof) = literal_catalog(&fixture, &path, catalog).await;

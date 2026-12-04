@@ -603,7 +603,7 @@ pub(super) struct HistoryEntry {
     /// Derived only by the independently verified obtained-evidence decoder.
     pub local_record: Option<Box<radroots_protocol::commerce::DecodedRecord>>,
 }
-fn history_family(code: i64, catalog: i64) -> Result<Family, OperationError> {
+pub(super) fn history_family(code: i64, catalog: i64) -> Result<Family, OperationError> {
     match code {
         0 => Ok(Family::Inventory),
         1 => Ok(Family::Consent),
