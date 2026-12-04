@@ -359,18 +359,19 @@ async fn projection_entries(
     operation: OperationId,
     projection: DeliveryProjection,
 ) -> Result<Vec<Option<Vec<u8>>>, OperationError> {
+    // Keep projections with no journal entry so the caller refuses the incomplete history.
     let (limit, query) = match projection {
         DeliveryProjection::Attempts => (
             ATTEMPT_COUNT_MAX,
-            "SELECT CASE WHEN length(d.entry_id)=32 THEN d.entry_id END
-             FROM stock_delivery_attempts d JOIN stock_operations o
+            "SELECT CASE WHEN length(o.operation_id)=32 THEN o.operation_id END
+             FROM stock_delivery_attempts d LEFT JOIN stock_operations o
                ON o.actor=d.actor AND o.operation_id=d.entry_id
              WHERE d.actor=? AND d.operation_id=? ORDER BY o.revision LIMIT ?",
         ),
         DeliveryProjection::Observations => (
             OBSERVATION_COUNT_MAX,
-            "SELECT CASE WHEN length(d.entry_id)=32 THEN d.entry_id END
-             FROM stock_delivery_observations d JOIN stock_operations o
+            "SELECT CASE WHEN length(o.operation_id)=32 THEN o.operation_id END
+             FROM stock_delivery_observations d LEFT JOIN stock_operations o
                ON o.actor=d.actor AND o.operation_id=d.entry_id
              WHERE d.actor=? AND d.operation_id=? ORDER BY o.revision LIMIT ?",
         ),
@@ -409,6 +410,7 @@ mod tests {
                 .unwrap();
         let operation = OperationId::from_bytes([0x41; 32]);
         let other = OperationId::from_bytes([0x42; 32]);
+        let unlinked = OperationId::from_bytes([0x43; 32]);
         let mut db = SqliteConnection::connect("sqlite::memory:").await.unwrap();
         sqlx::raw_sql(
             "CREATE TABLE stock_operations(actor BLOB, operation_id BLOB, revision INTEGER);
@@ -433,18 +435,20 @@ mod tests {
         .await
         .unwrap();
 
-        for (projection, limit, project) in [
+        for (projection, limit, project, insert_unlinked) in [
             (
                 DeliveryProjection::Attempts,
                 ATTEMPT_COUNT_MAX,
                 "INSERT INTO stock_delivery_attempts
                  SELECT actor, ?, operation_id FROM stock_operations WHERE revision BETWEEN ? AND ?",
+                "INSERT INTO stock_delivery_attempts VALUES (?, ?, zeroblob(32))",
             ),
             (
                 DeliveryProjection::Observations,
                 OBSERVATION_COUNT_MAX,
                 "INSERT INTO stock_delivery_observations
                  SELECT actor, ?, operation_id FROM stock_operations WHERE revision BETWEEN ? AND ?",
+                "INSERT INTO stock_delivery_observations VALUES (?, ?, zeroblob(32))",
             ),
         ] {
             sqlx::query(project)
@@ -480,6 +484,17 @@ mod tests {
                 .unwrap();
             assert_eq!(malformed.len(), 1);
             assert_eq!(entry(malformed.pop().unwrap()), Err(OperationError::RecoveryRequired));
+            sqlx::query(insert_unlinked)
+                .bind(actor.as_bytes().as_slice())
+                .bind(unlinked.as_bytes().as_slice())
+                .execute(&mut db)
+                .await
+                .unwrap();
+            let mut entries = projection_entries(&mut db, actor, unlinked, projection)
+                .await
+                .unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entry(entries.pop().unwrap()), Err(OperationError::RecoveryRequired));
             sqlx::query(project)
                 .bind(operation.as_bytes().as_slice())
                 .bind(limit as i64 + 1)
