@@ -91,6 +91,90 @@ async fn capture_request(
 }
 #[cfg(test)]
 #[tokio::test]
+async fn fresh_rewrap_requires_an_unselected_original_and_original_recipient() {
+    let (r, original, _, outer) = setup(18).await;
+    let baseline = inventory_minimum(&r).await;
+    let id = OperationId::from_bytes([0x37; 32]);
+    let explicitly_selected =
+        || async { StockRewrapRequest::new(selected(&r, &original, &outer).await, id) };
+    assert!(matches!(
+        r.store
+            .prepare_stock_rewrap(explicitly_selected().await, proof(&r))
+            .await,
+        Err(OperationError::InvalidCommand)
+    ));
+    assert_eq!(
+        r.store
+            .reconcile_stock_rewrap_admission(explicitly_selected().await, proof(&r))
+            .await,
+        Err(OperationError::InvalidCommand)
+    );
+
+    let unselected = || async {
+        StockRewrapRequest::new(
+            envelope_request(&r, &original, outer.recipient(), None).await,
+            id,
+        )
+    };
+    assert!(matches!(
+        r.store
+            .prepare_stock_rewrap(unselected().await, proof(&r))
+            .await,
+        Err(OperationError::MissingHistory)
+    ));
+    let outside =
+        PublicKey::from_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+            .unwrap();
+    assert!(!original.rumor().recipients().contains(&outside));
+    let unrelated =
+        StockRewrapRequest::new(envelope_request(&r, &original, outside, None).await, id);
+    assert!(matches!(
+        r.store.prepare_stock_rewrap(unrelated, proof(&r)).await,
+        Err(OperationError::InvalidEvidence)
+    ));
+    assert_eq!(inventory_minimum(&r).await, baseline);
+    assert_eq!(
+        r.store
+            .stock_rewrap_attempt(unselected().await, proof(&r))
+            .await
+            .unwrap(),
+        None
+    );
+
+    let original_envelope = committed_envelope(capture(&r, &original, &outer, None).await.unwrap());
+    let StockRewrapOutcome::Claimed(admission) = r
+        .store
+        .prepare_stock_rewrap(unselected().await, proof(&r))
+        .await
+        .unwrap()
+    else {
+        panic!("a recorded original must admit the first request");
+    };
+    assert_eq!(admission.original(), original_envelope);
+    let checkpoint = inventory_minimum(&r).await;
+    r.store
+        .reconcile_stock_rewrap_admission(unselected().await, proof(&r))
+        .await
+        .unwrap();
+    let StockRewrapOutcome::Retained(again) = r
+        .store
+        .prepare_stock_rewrap(unselected().await, proof(&r))
+        .await
+        .unwrap()
+    else {
+        panic!("reconciliation must preserve the original admission without another claim");
+    };
+    assert_eq!(again, admission);
+    assert_eq!(inventory_minimum(&r).await, checkpoint);
+    assert_eq!(
+        committed_envelope(capture(&r, &original, &outer, None).await.unwrap()),
+        original_envelope
+    );
+    r.store.close().await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
 async fn retained_rewrap_admission_requires_exact_original_and_consent_relationships() {
     let (r, original, _, outer) = setup(18).await;
     let first = committed_envelope(capture(&r, &original, &outer, None).await.unwrap());
@@ -636,6 +720,18 @@ async fn rewrapping_refuses_retained_catalog_seventeen_without_upgrading_it() {
     let (r, original, _, outer) = setup(17).await;
     let first = committed_envelope(capture(&r, &original, &outer, None).await.unwrap());
     let new = additional(&r, &original, first).await;
+    assert_eq!(
+        r.store
+            .reconcile_stock_rewrap_admission(
+                StockRewrapRequest::new(
+                    envelope_request(&r, &original, outer.recipient(), None).await,
+                    new.id,
+                ),
+                proof(&r),
+            )
+            .await,
+        Err(OperationError::UnsupportedOperation)
+    );
     assert!(matches!(
         r.store
             .capture_stock_rewrap(capture_request(&r, &original, &new).await, proof(&r), &new)
