@@ -1300,3 +1300,77 @@ pub(in crate::workspace::stock) async fn verify_retained_projections(
         tx.rollback().await.unwrap();
     }
 }
+
+#[cfg(test)]
+pub(in crate::workspace::stock) async fn verify_retained_replacement_releases(
+    connection: &mut SqliteConnection,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+    retained: &Retained,
+) {
+    use radroots_domain::stock::StockTicks;
+
+    let decode = || super::super::super::closed_record::<Body<'_>>(&retained.frame.body).unwrap();
+    let body = decode();
+    let basis = body.replacement.as_ref().unwrap();
+    assert_eq!(basis.originals.len(), 1);
+    assert_eq!(basis.releases.len(), 1);
+    let draw = &basis.originals[0];
+    let scheduled = basis.releases[0];
+    assert_eq!(scheduled.pool_id(), draw.allocation.pool_id());
+    assert_eq!(scheduled.line_id(), draw.allocation.line_id());
+    assert_eq!(scheduled.ticks().get(), 2);
+    let revision = retained.frame.header.revision.get().checked_add(1).unwrap();
+    let release = replacement::releases(&body, connection, input, crypto, revision)
+        .await
+        .unwrap();
+    assert_eq!(release.len(), 1);
+    let planned = &release[0];
+    assert_eq!(planned.acceptance, draw.acceptance);
+    assert_eq!(planned.installation, draw.installation);
+    assert_eq!(planned.pool, scheduled.pool_id());
+    assert_eq!(planned.line, scheduled.line_id());
+    assert_eq!(planned.backed, scheduled.ticks());
+    assert_eq!(planned.deficit, StockTicks::ZERO);
+    assert_eq!(planned.before.remaining().get(), 3);
+    assert_eq!(planned.after.remaining().get(), 1);
+
+    type ChangeBasis = fn(&mut replacement::Basis<'_>);
+    let cases: [(&str, ChangeBasis, OperationError); 3] = [
+        (
+            "duplicate release for the same pool and line",
+            |basis| basis.releases.push(basis.releases[0]),
+            OperationError::RecoveryRequired,
+        ),
+        (
+            "remaining release with no original backing",
+            |basis| basis.originals.clear(),
+            OperationError::RecoveryRequired,
+        ),
+        (
+            "stale frozen quantity on the original draw",
+            |basis| {
+                let draw = &mut basis.originals[0];
+                draw.current = draw
+                    .current
+                    .release_residual(StockTicks::new(1).unwrap(), StockTicks::ZERO)
+                    .unwrap();
+            },
+            OperationError::StaleState,
+        ),
+    ];
+    for (name, change, expected) in cases {
+        let mut invalid = decode();
+        change(invalid.replacement.as_mut().unwrap());
+        let observed = replacement::releases(&invalid, connection, input, crypto, revision).await;
+        assert_eq!(observed.err(), Some(expected), "{name}");
+    }
+
+    let repeat = replacement::releases(&body, connection, input, crypto, revision)
+        .await
+        .unwrap();
+    assert_eq!(repeat.len(), release.len());
+    assert!(repeat[0].before == planned.before);
+    assert!(repeat[0].after == planned.after);
+    retained.confirm(connection).await.unwrap();
+}
