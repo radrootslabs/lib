@@ -452,6 +452,33 @@ async fn retained_public_observation_requires_consistent_metadata_and_projection
     assert!(header.before.is_some());
     assert!(header.minimum_head.is_some());
 
+    let other = Rig::new().await;
+    let mut wrong_namespace = header.clone();
+    wrong_namespace.namespace = SellerAuthoritySelection::from_attachment(other.enrollment.input());
+    assert!(!wrong_namespace.namespace.matches_attachment(input));
+    wrong_namespace.head = Some(wrong_namespace.calculate_head().unwrap());
+    assert_eq!(
+        wrong_namespace.validate(input, administrator),
+        Err(OperationError::RecoveryRequired)
+    );
+    other.store.close().await.unwrap();
+
+    let mut wrong_author = header.clone();
+    let listing = header.manifest.listing;
+    let participant =
+        PublicKey::from_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+            .unwrap();
+    assert_ne!(participant, input.participant());
+    wrong_author.manifest.listing = ListingRevision::new(
+        ListingCoordinate::new(participant, listing.coordinate().d()),
+        listing.event_id(),
+    );
+    wrong_author.head = Some(wrong_author.calculate_head().unwrap());
+    assert_eq!(
+        wrong_author.validate(input, administrator),
+        Err(OperationError::RecoveryRequired)
+    );
+
     type HeaderChange = fn(&mut record::Header);
     let checks: &[(&str, HeaderChange)] = &[
         ("format version", |header| header.version = 2),
@@ -532,11 +559,16 @@ async fn retained_public_event_requires_each_index_field_to_match() {
         .unwrap();
     assert_eq!(retained.header.receipt().unwrap(), receipt);
 
+    sqlx::query("PRAGMA ignore_check_constraints=ON")
+        .execute(&mut connection)
+        .await
+        .unwrap();
     for change in [
         "UPDATE stock_public_events SET listing_author=zeroblob(32)",
         "UPDATE stock_public_events SET listing_d=zeroblob(16)",
         "UPDATE stock_public_events SET created_at=zeroblob(8)",
         "UPDATE stock_public_events SET transaction_id=zeroblob(32)",
+        "UPDATE stock_public_events SET revision=0",
         "UPDATE stock_public_events SET revision=revision+1",
         "UPDATE stock_public_events SET chain_head=zeroblob(32)",
     ] {
@@ -558,6 +590,51 @@ async fn retained_public_event_requires_each_index_field_to_match() {
         );
         transaction.rollback().await.unwrap();
     }
+    sqlx::query("PRAGMA ignore_check_constraints=OFF")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+
+    let different_event = r
+        .capture("listing_unsupported")
+        .listing_revision()
+        .event_id();
+    assert_ne!(different_event, event);
+    let protected = crypto
+        .seal_stock_record(
+            input,
+            "public_event",
+            different_event.as_bytes(),
+            &serde_json::to_vec(&retained.header).unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    assert_eq!(
+        sqlx::query("UPDATE stock_public_events SET event_id=?, protected=? WHERE event_id=?")
+            .bind(different_event.as_bytes().as_slice())
+            .bind(protected)
+            .bind(event.as_bytes().as_slice())
+            .execute(&mut *transaction)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    assert_eq!(
+        record::read(
+            &mut transaction,
+            input,
+            &crypto,
+            input.grant_id(),
+            different_event
+        )
+        .await
+        .err(),
+        Some(OperationError::RecoveryRequired)
+    );
+    transaction.rollback().await.unwrap();
+
     let recovered = record::read(&mut connection, input, &crypto, input.grant_id(), event)
         .await
         .unwrap()
@@ -629,6 +706,37 @@ async fn retained_public_parts_and_head_must_match_the_original_observation() {
     record::confirm_head(&mut connection, coordinate, Some(&head))
         .await
         .unwrap();
+    sqlx::query("PRAGMA ignore_check_constraints=ON")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    for change in [
+        "UPDATE stock_public_heads SET event_id=zeroblob(32)",
+        "UPDATE stock_public_heads SET revision=0",
+        "UPDATE stock_public_heads SET revision=revision+1",
+    ] {
+        let mut transaction = connection.begin().await.unwrap();
+        assert_eq!(
+            sqlx::query(change)
+                .execute(&mut *transaction)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        assert_eq!(
+            record::read_head(&mut transaction, input, &crypto, coordinate)
+                .await
+                .err(),
+            Some(OperationError::RecoveryRequired),
+            "{change}"
+        );
+        transaction.rollback().await.unwrap();
+    }
+    sqlx::query("PRAGMA ignore_check_constraints=OFF")
+        .execute(&mut connection)
+        .await
+        .unwrap();
     assert!(matches!(
         record::confirm_head(&mut connection, coordinate, None).await,
         Err(OperationError::RecoveryRequired)
@@ -660,6 +768,21 @@ async fn retained_public_parts_and_head_must_match_the_original_observation() {
         .unwrap();
     transaction.rollback().await.unwrap();
 
+    let mut without_parts = connection.begin().await.unwrap();
+    assert_eq!(
+        sqlx::query("DELETE FROM stock_public_parts")
+            .execute(&mut *without_parts)
+            .await
+            .unwrap()
+            .rows_affected(),
+        4
+    );
+    assert_eq!(
+        record::parts_witness(&mut without_parts, event).await,
+        Err(OperationError::RecoveryRequired)
+    );
+    without_parts.rollback().await.unwrap();
+
     assert_eq!(
         record::parts_witness(&mut connection, event).await.unwrap(),
         (4, parts.witness)
@@ -667,6 +790,71 @@ async fn retained_public_parts_and_head_must_match_the_original_observation() {
     record::confirm_head(&mut connection, coordinate, Some(&head))
         .await
         .unwrap();
+    connection.close().await.unwrap();
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn retained_public_parts_require_the_original_signed_event() {
+    use sha2::{Digest, Sha256};
+
+    let r = Rig::new().await;
+    let original = r.capture("listing_fixed");
+    let different = r.capture("listing_unsupported");
+    assert_eq!(
+        original.listing_revision().coordinate(),
+        different.listing_revision().coordinate()
+    );
+    let event = original.listing_revision().event_id();
+    assert_ne!(event, different.listing_revision().event_id());
+    assert!(original.raw.len() < record::PART_BYTES);
+    assert!(different.raw.len() < record::PART_BYTES);
+    let receipt = r.retain(&original).await;
+    let input = r.enrollment.input();
+    let crypto = r.fixture.crypto();
+    let mut connection = database(&r).await;
+    let retained = record::read(&mut connection, input, &crypto, input.grant_id(), event)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.header.receipt().unwrap(), receipt);
+    assert_eq!(retained.header.manifest.parts, 1);
+    let witness = record::parts_witness(&mut connection, event).await.unwrap();
+    let mut changed = retained.header.clone();
+    changed.manifest.bytes = u32::try_from(different.raw.len()).unwrap();
+    changed.manifest.digest = Sha256::digest(different.raw.as_slice()).into();
+    let protected = crypto
+        .seal_stock_record(
+            input,
+            "public_part",
+            &record::part_id(event, 0),
+            &different.raw,
+        )
+        .await
+        .unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    assert_eq!(
+        sqlx::query("UPDATE stock_public_parts SET protected=? WHERE event_id=? AND part=0")
+            .bind(protected)
+            .bind(event.as_bytes().as_slice())
+            .execute(&mut *transaction)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    assert_eq!(
+        record::read_parts(&mut transaction, input, &crypto, &changed)
+            .await
+            .err(),
+        Some(OperationError::RecoveryRequired)
+    );
+    transaction.rollback().await.unwrap();
+    let parts = record::read_parts(&mut connection, input, &crypto, &retained.header)
+        .await
+        .unwrap();
+    assert_eq!(parts.raw.as_slice(), original.raw.as_slice());
+    assert_eq!((1, parts.witness), witness);
     connection.close().await.unwrap();
     r.store.close().await.unwrap();
 }
