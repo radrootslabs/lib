@@ -248,6 +248,144 @@ fn change_digest(change: &Change) -> Result<CheckpointDigest, WorkspaceError> {
     Ok(CheckpointDigest::from_bytes(hash.finalize().into()))
 }
 
+#[cfg(test)]
+pub(super) async fn verify_retained_change_bindings(
+    connection: &mut SqliteConnection,
+    crypto: &WorkspaceCrypto,
+    store: &NativeWorkspace,
+    enrollment: &StockEnrollment,
+    binding: &WorkspaceBinding,
+    minimum: radroots_storage::inventory::InventoryCheckpointRef,
+    grant: &StockGrantEnrollment,
+) {
+    let transaction = grant.transaction_id();
+    let input = enrollment.input();
+    let protected: Vec<u8> =
+        sqlx::query_scalar("SELECT protected FROM stock_grant_changes WHERE transaction_id=?")
+            .bind(transaction.as_bytes().as_slice())
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+    let clear = crypto
+        .open_stock_record(input, "grant_change", transaction.as_bytes(), &protected)
+        .await
+        .unwrap();
+    let decode = || {
+        clear
+            .expose_secret(|bytes| super::closed_record::<ChangeWire>(bytes))
+            .unwrap()
+    };
+    let original = decode();
+    assert_eq!(original.transaction, transaction);
+    assert_eq!(original.target, grant.input().grant_id());
+    assert_eq!(original.caller, input.grant_id());
+    assert_ne!(original.target, original.caller);
+    let mut other_transaction = *transaction.as_bytes();
+    other_transaction[0] ^= 1;
+    let mut other_digest = *original.digest.as_bytes();
+    other_digest[0] ^= 1;
+    let future = StockAuthorizationRef::from_host_metadata(
+        Sequence::new(original.authorization.generation().get() + 1).unwrap(),
+        original.authorization.digest(),
+    )
+    .unwrap();
+    let replace = "UPDATE stock_grant_changes SET protected=? WHERE transaction_id=?";
+    for (field, changed) in [
+        (
+            "version",
+            ChangeWire {
+                version: 0,
+                ..decode()
+            },
+        ),
+        (
+            "transaction",
+            ChangeWire {
+                transaction: TransactionId::from_bytes(other_transaction),
+                ..decode()
+            },
+        ),
+        (
+            "target",
+            ChangeWire {
+                target: original.caller,
+                ..decode()
+            },
+        ),
+        (
+            "caller",
+            ChangeWire {
+                caller: original.target,
+                ..decode()
+            },
+        ),
+        (
+            "command digest",
+            ChangeWire {
+                digest: CheckpointDigest::from_bytes(other_digest),
+                ..decode()
+            },
+        ),
+        (
+            "authorization after the current generation",
+            ChangeWire {
+                authorization: future,
+                ..decode()
+            },
+        ),
+    ] {
+        let bytes = zeroize::Zeroizing::new(serde_json::to_vec(&changed).unwrap());
+        let different = crypto
+            .seal_stock_record(input, "grant_change", transaction.as_bytes(), &bytes)
+            .await
+            .unwrap();
+        assert_eq!(
+            sqlx::query(replace)
+                .bind(different)
+                .bind(transaction.as_bytes().as_slice())
+                .execute(&mut *connection)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        let result = store
+            .enroll_stock_grant(binding.clone(), minimum, enrollment.proof(), grant)
+            .await;
+        assert_eq!(
+            sqlx::query(replace)
+                .bind(&protected)
+                .bind(transaction.as_bytes().as_slice())
+                .execute(&mut *connection)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        assert_eq!(result, Err(WorkspaceError::InvalidInput), "{field}");
+    }
+    assert_eq!(
+        store
+            .enroll_stock_grant(binding.clone(), minimum, enrollment.proof(), grant)
+            .await,
+        Ok(StockGrantOutcome::Committed(StockGrantReceipt {
+            transaction,
+            grant: original.target,
+            authorization: original.authorization,
+        }))
+    );
+    assert_eq!(
+        store
+            .stock_authority(input.clone(), enrollment.proof())
+            .await
+            .unwrap()
+            .inventory_checkpoint()
+            .unwrap()
+            .authorization(),
+        Some(original.authorization)
+    );
+}
+
 impl NativeWorkspace {
     pub async fn enroll_stock_grant(
         &self,
