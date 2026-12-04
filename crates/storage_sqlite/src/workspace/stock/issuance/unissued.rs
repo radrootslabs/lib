@@ -231,6 +231,47 @@ impl Retained {
         }
     }
 }
+struct OriginalReference {
+    entry: OperationId,
+    transaction: TransactionId,
+    head: CheckpointDigest,
+}
+
+impl OriginalReference {
+    fn decode(family: ledger::Family, raw: &[u8]) -> Result<Self, OperationError> {
+        if family != ledger::Family::OriginalUnissued || raw.len() != BYTES || &raw[..8] != MAGIC {
+            return Err(OperationError::RecoveryRequired);
+        }
+        let word = |start, end| {
+            raw[start..end]
+                .try_into()
+                .map_err(|_| OperationError::RecoveryRequired)
+        };
+        Ok(Self {
+            entry: OperationId::from_bytes(word(8, 40)?),
+            transaction: TransactionId::from_bytes(word(40, 72)?),
+            head: CheckpointDigest::from_bytes(word(72, 104)?),
+        })
+    }
+
+    fn confirm(
+        &self,
+        header: &ledger::Header,
+        original: &ledger::Header,
+        raw: &[u8],
+    ) -> Result<(), OperationError> {
+        if original.transaction != self.transaction
+            || original.head != self.head
+            || header.actor != original.actor
+            || !header.continues_order(original)
+            || head(header, raw) != header.head
+        {
+            return Err(OperationError::RecoveryRequired);
+        }
+        Ok(())
+    }
+}
+
 pub(in crate::workspace::stock) async fn read_entry(
     connection: &mut SqliteConnection,
     input: &AttachmentInput,
@@ -241,33 +282,16 @@ pub(in crate::workspace::stock) async fn read_entry(
         return Ok(None);
     };
     let raw = frame.body.as_slice();
-    if frame.header.family != ledger::Family::OriginalUnissued
-        || raw.len() != BYTES
-        || &raw[..8] != MAGIC
-    {
-        return Err(OperationError::RecoveryRequired);
-    }
-    let array = |start, end| {
-        raw[start..end]
-            .try_into()
-            .map_err(|_| OperationError::RecoveryRequired)
-    };
+    let reference = OriginalReference::decode(frame.header.family, raw)?;
     let original = Box::pin(claim::read_entry(
         connection,
         input,
         crypto,
-        OperationId::from_bytes(array(8, 40)?),
+        reference.entry,
     ))
     .await?
     .ok_or(OperationError::RecoveryRequired)?;
-    if original.frame.header.transaction != TransactionId::from_bytes(array(40, 72)?)
-        || original.frame.header.head != CheckpointDigest::from_bytes(array(72, 104)?)
-        || frame.header.actor != original.frame.header.actor
-        || !frame.header.continues_order(&original.frame.header)
-        || head(&frame.header, raw) != frame.header.head
-    {
-        return Err(OperationError::RecoveryRequired);
-    }
+    reference.confirm(&frame.header, &original.frame.header, raw)?;
     let reason = RefusalReason::from_wire(raw[104])?;
     let projection = Projection {
         operation: original.report.attempt().operation_id(),
@@ -570,6 +594,95 @@ impl super::super::NativeWorkspace {
             )
             .await
     }
+}
+
+#[cfg(test)]
+pub(in crate::workspace::stock) async fn verify_retained_original_reference(
+    connection: &mut SqliteConnection,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+    receipt: StockUnissuedReceipt,
+) {
+    let entry: Vec<u8> = sqlx::query_scalar(
+        "SELECT entry_id FROM stock_original_unissued WHERE actor=? AND operation_id=? AND recipient=?",
+    )
+    .bind(input.participant().as_bytes().as_slice())
+    .bind(receipt.attempt().operation_id().as_bytes().as_slice())
+    .bind(receipt.recipient().as_bytes().as_slice())
+    .fetch_one(&mut *connection)
+    .await
+    .unwrap();
+    let frame = ledger::read(
+        connection,
+        input,
+        crypto,
+        OperationId::from_bytes(entry.try_into().unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let raw = frame.body.as_slice();
+    let reference = OriginalReference::decode(frame.header.family, raw).unwrap();
+    assert_eq!(
+        reference.entry.as_bytes(),
+        receipt.signing_attempt_id().as_bytes()
+    );
+    let original = ledger::read(connection, input, crypto, reference.entry)
+        .await
+        .unwrap()
+        .unwrap();
+    reference
+        .confirm(&frame.header, &original.header, raw)
+        .unwrap();
+    assert!(matches!(
+        OriginalReference::decode(ledger::Family::SigningClaim, raw),
+        Err(OperationError::RecoveryRequired)
+    ));
+    assert!(matches!(
+        OriginalReference::decode(frame.header.family, &raw[..BYTES - 1]),
+        Err(OperationError::RecoveryRequired)
+    ));
+    let mut bad_magic = Zeroizing::new(raw.to_vec());
+    bad_magic[0] ^= 1;
+    assert!(matches!(
+        OriginalReference::decode(frame.header.family, &bad_magic),
+        Err(OperationError::RecoveryRequired)
+    ));
+    for offset in [40, 72] {
+        let mut different = Zeroizing::new(raw.to_vec());
+        different[offset] ^= 1;
+        let changed = OriginalReference::decode(frame.header.family, &different).unwrap();
+        assert_eq!(
+            changed.confirm(&frame.header, &original.header, &different),
+            Err(OperationError::RecoveryRequired),
+            "original reference at {offset}",
+        );
+    }
+
+    let mut changed = frame.header;
+    let actor = changed.actor;
+    changed.actor = radroots_domain::ActorRef::new(
+        actor.participant(),
+        actor.role(),
+        None,
+        Some(GrantId::from_bytes([0xf2; 32])),
+    );
+    assert_eq!(
+        reference.confirm(&changed, &original.header, raw),
+        Err(OperationError::RecoveryRequired),
+    );
+    changed.actor = actor;
+    let related = changed.related_operation.take();
+    assert_eq!(
+        reference.confirm(&changed, &original.header, raw),
+        Err(OperationError::RecoveryRequired),
+    );
+    changed.related_operation = related;
+    changed.head = CheckpointDigest::from_bytes([0xf3; 32]);
+    assert_eq!(
+        reference.confirm(&changed, &original.header, raw),
+        Err(OperationError::RecoveryRequired),
+    );
 }
 
 #[cfg(test)]

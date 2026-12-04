@@ -19,6 +19,80 @@ async fn snapshot(r: &Rig, receipt: &StockAcceptanceReceipt) -> StockOperationSn
         .await
         .unwrap()
 }
+
+#[tokio::test]
+async fn retained_catalog_snapshots_preserve_original_plan_and_only_supported_facts() {
+    for catalog in 10..=20 {
+        let mut r = Rig::with_catalog(catalog).await;
+        let (_, preparation) = prepared(&r).await;
+        let minimum = inventory_minimum(&r).await;
+        let initial = r
+            .store
+            .stock_operation_snapshot(request(&r, &preparation).await, r.enrollment.proof())
+            .await;
+        if catalog == 10 {
+            assert_eq!(initial.unwrap_err(), OperationError::UnsupportedOperation);
+            assert_eq!(inventory_minimum(&r).await, minimum);
+            r.store.close().await.unwrap();
+            continue;
+        }
+        let initial = initial.unwrap();
+        assert_eq!(initial.preparation().attempt(), preparation.attempt());
+        assert_eq!(initial.checkpoint(), minimum);
+        assert!(initial.signing_plan().is_none());
+        assert!(
+            initial
+                .recipients()
+                .iter()
+                .all(|recipient| recipient.progress() == Progress::Unbound)
+        );
+
+        let plan = bound(bind(&r, &preparation, 42).await.unwrap());
+        let minimum = inventory_minimum(&r).await;
+        reopen_plain(&mut r).await;
+        let recovered = snapshot(&r, &preparation).await;
+        assert_eq!(recovered.preparation().attempt(), preparation.attempt());
+        assert_eq!(recovered.preparation().order_id(), preparation.order_id());
+        assert_eq!(recovered.checkpoint(), minimum);
+        assert_eq!(
+            recovered.signing_plan().unwrap().plan().protected_wire(),
+            plan.plan().protected_wire()
+        );
+        for (recipient, original) in recovered
+            .recipients()
+            .iter()
+            .zip(preparation.rumor().recipients())
+        {
+            assert_eq!(recipient.recipient(), *original, "catalog {catalog}");
+            let seal = plan
+                .plan()
+                .seals()
+                .iter()
+                .find(|seal| seal.recipient() == *original)
+                .unwrap();
+            assert_eq!(recipient.expected_event_id(), Some(seal.event_id()));
+            assert_eq!(recipient.progress(), Progress::Bound);
+            assert!(recipient.claim().is_none());
+            assert!(recipient.first_evidence().is_none());
+            assert_eq!(recipient.evidence_count().get(), 0);
+            assert!(recipient.original_unissued().is_none());
+            assert!(recipient.replay_admission().is_none());
+        }
+        assert!(recovered.installation().is_none());
+        assert!(recovered.aborted().is_none());
+        assert_eq!(recovered.delivery().is_some(), catalog >= 17);
+        assert_eq!(inventory_minimum(&r).await, minimum);
+        let mut raw = database(&r).await;
+        let retained: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut raw)
+            .await
+            .unwrap();
+        assert_eq!(retained, catalog);
+        raw.close().await.unwrap();
+        r.store.close().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn original_t0_t1_unknown_and_partial_obtained_states_form_one_coherent_reopened_view() {
     let mut r = Rig::new().await;

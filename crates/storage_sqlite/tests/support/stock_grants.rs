@@ -550,6 +550,92 @@ async fn scoped_grants_execute_and_replay_original_inventory_without_reallocatio
 }
 
 #[tokio::test]
+async fn original_inventory_lookup_requires_current_operation_and_pool_scope() {
+    let f = Fixture::new();
+    let (store, enrollment, owner) = create(&f).await;
+    let original = request(&owner, 91, 92, "retained operation");
+    let digest = original.command().digest();
+    let receipt = committed(
+        store
+            .execute_inventory(original, proof(enrollment.proof()))
+            .await
+            .unwrap(),
+    );
+    let namespace = SellerAuthoritySelection::from_attachment(owner.input());
+    let operation = OperationId::from_bytes([91; 32]);
+    let absent = OperationId::from_bytes([96; 32]);
+    let mismatched_digest = request(&owner, 91, 92, "different operation")
+        .command()
+        .digest();
+    assert_ne!(mismatched_digest, digest);
+
+    for (action, pool, admitted) in [
+        (StockAction::ReadPools, 92, false),
+        (StockAction::ReadOperations, 93, false),
+        (StockAction::ReadOperations, 92, true),
+    ] {
+        let expected_absence = if action == StockAction::ReadOperations {
+            Ok(None)
+        } else {
+            Err(OperationError::Unauthorized)
+        };
+        let delegated = StockGrantEnrollment::prepare(
+            &namespace,
+            "operation lookup device".into(),
+            UnixSeconds::new(200).unwrap(),
+            StockGrantScope::new(
+                StockResources::pools(vec![PoolId::from_bytes([pool; 32])]).unwrap(),
+                vec![action],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let minimum = checkpoint(&store, owner.input(), enrollment.proof()).await;
+        grant_committed(
+            store
+                .enroll_stock_grant(owner.clone(), minimum, enrollment.proof(), &delegated)
+                .await
+                .unwrap(),
+        );
+        let current = checkpoint(&store, owner.input(), enrollment.proof()).await;
+        let device = store
+            .authenticate(delegated.input().clone(), delegated.proof())
+            .await
+            .unwrap();
+        let query = |id, selected_digest| {
+            store.inventory_operation(
+                device.clone(),
+                current,
+                id,
+                selected_digest,
+                proof(delegated.proof()),
+            )
+        };
+        if admitted {
+            assert_eq!(
+                query(operation, Some(digest)).await,
+                Ok(Some(receipt.clone()))
+            );
+            assert_eq!(
+                query(operation, Some(mismatched_digest)).await,
+                Err(OperationError::IdempotencyConflict),
+            );
+        } else {
+            assert_eq!(
+                query(operation, Some(digest)).await,
+                Err(OperationError::Unauthorized),
+            );
+        }
+        assert_eq!(query(absent, None).await, expected_absence);
+        assert_eq!(
+            checkpoint(&store, owner.input(), enrollment.proof()).await,
+            current
+        );
+    }
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn acknowledged_revocation_refuses_a_complete_older_database_and_partial_grant_restore() {
     let f = Fixture::new();
     let (store, enrollment, owner) = create(&f).await;
