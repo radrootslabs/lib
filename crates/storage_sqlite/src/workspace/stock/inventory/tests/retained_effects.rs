@@ -210,6 +210,128 @@ pub(in crate::workspace::stock) async fn verify_retained_effects(
     );
 }
 
+pub(in crate::workspace::stock) async fn verify_retained_inventory_lineage(
+    connection: &mut SqliteConnection,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+    binding: &WorkspaceBinding,
+    operation: OperationId,
+    alternate_actor: radroots_domain::ActorRef,
+) {
+    use crate::workspace::stock::ledger;
+    use sqlx::Connection;
+
+    let original = read_operation(connection, input, crypto, binding, operation)
+        .await
+        .unwrap()
+        .unwrap();
+    let frame = ledger::read(connection, input, crypto, operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame.header.revision.get(), 2);
+    assert_eq!(frame.header.actor, binding.actor());
+    assert_eq!(
+        alternate_actor.participant(),
+        frame.header.actor.participant()
+    );
+    assert_ne!(alternate_actor.grant_id(), frame.header.actor.grant_id());
+    let header_bytes = serde_json::to_vec(&frame.header).unwrap();
+    let restore_header = || serde_json::from_slice::<ledger::Header>(&header_bytes).unwrap();
+    let mut alternate_grant = restore_header();
+    alternate_grant.actor = alternate_actor;
+    let mut alternate_previous = restore_header();
+    alternate_previous.previous = Some(CheckpointDigest::from_bytes([0x95; 32]));
+    assert_ne!(alternate_previous.previous, frame.header.previous);
+
+    let wire = std::str::from_utf8(&frame.body).unwrap();
+    let original_head = format!(
+        "\"head\":{}",
+        serde_json::to_string(&frame.header.head).unwrap()
+    );
+    let different_head = CheckpointDigest::from_bytes([0x96; 32]);
+    assert_ne!(different_head, frame.header.head);
+    let changed_head = format!(
+        "\"head\":{}",
+        serde_json::to_string(&different_head).unwrap()
+    );
+    assert_eq!(wire.matches(&original_head).count(), 1);
+    let changed_body = wire.replacen(&original_head, &changed_head, 1);
+    let cases = [
+        (
+            "alternate actor grant",
+            alternate_grant,
+            frame.body.as_slice(),
+        ),
+        (
+            "alternate predecessor",
+            alternate_previous,
+            frame.body.as_slice(),
+        ),
+        (
+            "alternate body head",
+            restore_header(),
+            changed_body.as_bytes(),
+        ),
+    ];
+
+    for (name, header, body) in cases {
+        let changed = ledger::prepare(crypto, input, header, body).await.unwrap();
+        let mut tx = connection.begin().await.unwrap();
+        sqlx::query("PRAGMA defer_foreign_keys=ON")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        for (statement, count) in [
+            (
+                "DELETE FROM stock_operation_parts WHERE actor=? AND operation_id=?",
+                u64::from(frame.header.parts),
+            ),
+            (
+                "DELETE FROM stock_operations WHERE actor=? AND operation_id=?",
+                1,
+            ),
+        ] {
+            assert_eq!(
+                sqlx::query(statement)
+                    .bind(input.participant().as_bytes().as_slice())
+                    .bind(operation.as_bytes().as_slice())
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap()
+                    .rows_affected(),
+                count,
+                "{name}"
+            );
+        }
+        changed.insert_record(&mut tx).await.unwrap();
+        let reframed = ledger::read(&mut tx, input, crypto, operation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reframed.header.actor, changed.header.actor, "{name}");
+        assert_eq!(reframed.header.previous, changed.header.previous, "{name}");
+        assert_eq!(reframed.body.as_slice(), body, "{name}");
+        assert_eq!(
+            read_operation(&mut tx, input, crypto, binding, operation)
+                .await
+                .err(),
+            Some(OperationError::RecoveryRequired),
+            "{name}"
+        );
+        tx.rollback().await.unwrap();
+    }
+    let restored = read_operation(connection, input, crypto, binding, operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.receipt.attempt(), original.receipt.attempt());
+    assert_eq!(restored.receipt.checkpoint(), original.receipt.checkpoint());
+    assert_eq!(restored.receipt.pool(), original.receipt.pool());
+    assert_eq!(restored.protected, original.protected);
+    assert_eq!(restored.movement_protected, original.movement_protected);
+}
+
 #[tokio::test]
 async fn final_inventory_read_requires_unchanged_operation_movement_and_pool_witnesses() {
     use crate::workspace::fs::Kind;

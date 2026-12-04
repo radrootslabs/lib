@@ -81,6 +81,51 @@ async fn retained_inventory_preserves_the_pool_effect_and_original_movement() {
     db.close().await.unwrap();
     r.store.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn retained_inventory_requires_the_original_actor_predecessor_and_body_head() {
+    let r = Rig::new().await;
+    seed(&r, "10").await;
+    let grant = StockGrantEnrollment::prepare(
+        &SellerAuthoritySelection::from_attachment(r.enrollment.input()),
+        "inventory lineage fixture".into(),
+        UnixSeconds::new(230).unwrap(),
+        StockGrantScope::full_inventory(),
+    )
+    .unwrap();
+    assert!(matches!(
+        r.store
+            .enroll_stock_grant(
+                r.binding.clone(),
+                inventory_minimum(&r).await,
+                r.enrollment.proof(),
+                &grant,
+            )
+            .await
+            .unwrap(),
+        StockGrantOutcome::Committed(_)
+    ));
+    let alternate = r
+        .store
+        .authenticate(grant.input().clone(), grant.proof())
+        .await
+        .unwrap();
+    let checkpoint = inventory_minimum(&r).await;
+    let mut db = database(&r).await;
+    crate::workspace::stock::inventory::verify_retained_inventory_lineage(
+        &mut db,
+        r.enrollment.input(),
+        &r.fixture.crypto(),
+        &r.binding,
+        OperationId::from_bytes([81; 32]),
+        alternate.actor(),
+    )
+    .await;
+    db.close().await.unwrap();
+    assert_eq!(inventory_minimum(&r).await, checkpoint);
+    r.store.close().await.unwrap();
+}
+
 async fn inspect(r: &Rig) -> StockRequestSnapshot {
     let (private, public, _inventory) = minima(r).await;
     r.store
