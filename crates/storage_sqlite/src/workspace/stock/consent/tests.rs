@@ -498,6 +498,34 @@ async fn retained_consent_scope_requires_each_original_relationship() {
         invalid.validate_scope(header, &namespace, administrator, &retained.command),
         Err(OperationError::RecoveryRequired)
     ));
+    let different_administrator = other.input.grant_id();
+    assert_ne!(different_administrator, administrator);
+    assert!(matches!(
+        read(
+            &mut connection,
+            &r.input,
+            &r.fixture.crypto(),
+            different_administrator,
+            receipt.control_operation_id(),
+        )
+        .await,
+        Err(OperationError::RecoveryRequired)
+    ));
+    assert_eq!(
+        read(
+            &mut connection,
+            &r.input,
+            &r.fixture.crypto(),
+            administrator,
+            receipt.control_operation_id(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .receipt()
+        .unwrap(),
+        receipt
+    );
     other.store.close().await.unwrap();
     connection.close().await.unwrap();
     r.store.close().await.unwrap();
@@ -1101,6 +1129,145 @@ async fn exact_resources_are_immutable_and_current_access_precedes_replay() {
             )
             .await,
         Err(OperationError::Workspace(WorkspaceError::GrantExpired))
+    );
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn fresh_recovery_consent_obeys_the_issuance_window_and_both_grant_limits() {
+    let r = Rig::new().await;
+    let namespace = SellerAuthoritySelection::from_attachment(&r.input);
+    let subject_deadline = UnixSeconds::new(185).unwrap();
+    let subject = StockGrantEnrollment::prepare(
+        &namespace,
+        "short-lived recovery grant".into(),
+        subject_deadline,
+        StockGrantScope::full_inventory(),
+    )
+    .unwrap();
+    assert!(matches!(
+        r.store
+            .enroll_stock_grant(r.binding.clone(), r.minimum, &r.proof, &subject)
+            .await
+            .unwrap(),
+        StockGrantOutcome::Committed(_)
+    ));
+    let minimum = r
+        .store
+        .stock_authority(r.input.clone(), &r.proof)
+        .await
+        .unwrap()
+        .inventory_checkpoint()
+        .unwrap();
+    let subject = subject.input().grant_id();
+    let missing = GrantId::from_bytes([0x75; 32]);
+    assert_ne!(missing, subject);
+    assert_ne!(missing, r.input.grant_id());
+    let capture = |target, expires| {
+        StockConsentCapture::prepare(
+            namespace.clone(),
+            target,
+            StockConsentMode::RecoverOnly,
+            StockResources::all_pools(),
+            UnixSeconds::new(expires).unwrap(),
+            r.command(&r.binding, 0x31),
+        )
+        .unwrap()
+    };
+    for (case, now, target, expires, error) in [
+        (
+            "administrator expiry",
+            100,
+            subject,
+            201,
+            OperationError::DeadlineExceeded,
+        ),
+        (
+            "missing subject",
+            100,
+            missing,
+            180,
+            OperationError::Unauthorized,
+        ),
+        (
+            "subject expiry",
+            100,
+            subject,
+            186,
+            OperationError::Unauthorized,
+        ),
+        (
+            "issuance at expiry",
+            160,
+            subject,
+            160,
+            OperationError::DeadlineExceeded,
+        ),
+    ] {
+        r.clock.0.store(now, Ordering::SeqCst);
+        let admin = r
+            .store
+            .authenticate(r.input.clone(), &r.proof)
+            .await
+            .unwrap();
+        let capture = capture(target, expires);
+        assert_eq!(
+            r.store
+                .issue_stock_consent(admin.clone(), minimum, &capture, &r.proof)
+                .await,
+            Err(error),
+            "{case}",
+        );
+        assert_eq!(
+            r.store
+                .stock_consent(
+                    admin,
+                    minimum,
+                    capture.command().context().operation_id(),
+                    target,
+                    &r.proof,
+                )
+                .await
+                .unwrap(),
+            None,
+            "{case}",
+        );
+        assert_eq!(
+            r.store
+                .stock_authority(r.input.clone(), &r.proof)
+                .await
+                .unwrap()
+                .inventory_checkpoint(),
+            Some(minimum),
+            "{case}",
+        );
+    }
+    let admin = r
+        .store
+        .authenticate(r.input.clone(), &r.proof)
+        .await
+        .unwrap();
+    let capture = capture(subject, subject_deadline.get());
+    let receipt = committed(
+        r.store
+            .issue_stock_consent(admin.clone(), minimum, &capture, &r.proof)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(receipt.expires_at(), subject_deadline);
+    assert_eq!(receipt.mode(), StockConsentMode::RecoverOnly);
+    assert_eq!(
+        r.store
+            .stock_consent(
+                admin,
+                receipt.checkpoint(),
+                capture.command().context().operation_id(),
+                subject,
+                &r.proof,
+            )
+            .await
+            .unwrap(),
+        Some(receipt)
     );
     r.store.close().await.unwrap();
 }
