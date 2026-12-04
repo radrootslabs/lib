@@ -156,6 +156,48 @@ async fn fresh_attempt_existing_request_and_reopen_keep_original_outer_and_stock
 
 #[cfg(test)]
 #[tokio::test]
+async fn retained_delivery_reducer_requires_contiguous_attempts_and_matching_outcomes() {
+    let (r, original, _, outer) = setup(17).await;
+    committed_envelope(capture(&r, &original, &outer, None).await.unwrap());
+    let first = claim(&r, &original, &outer, 1).await;
+    let later = claim(&r, &original, &outer, 2).await;
+    let outcome = observed(&later, DeliveryOutcome::accepted(), None);
+    let other_targets =
+        TargetSet::new(vec![Target::nostr_relay("wss://other.example").unwrap()]).unwrap();
+    let different_policy = DeliveryIntent::new(
+        first.intent().request_id().as_str(),
+        outer.event_id(),
+        &other_targets,
+        first.intent().policy(),
+        first.intent().deadline_unix_ms(),
+    )
+    .unwrap();
+    crate::workspace::stock::delivery::verify_retained_reduction(
+        &first,
+        &later,
+        &outcome,
+        r.enrollment.input().participant(),
+        &different_policy,
+    );
+    let saved = save(&r, &outcome).await;
+    assert_eq!(saved.observation(), &outcome);
+    let current = r
+        .store
+        .stock_delivery_summary(
+            envelope_request(&r, &original, outer.recipient(), None).await,
+            proof(&r),
+        )
+        .await
+        .unwrap();
+    assert_eq!(current.attempt_count(), 2);
+    assert_eq!(current.targets()[0].potential_attempts(), 2);
+    assert!(current.targets()[0].accepted());
+    balances(&r, 80, 9, 0, 1, 3).await;
+    r.store.close().await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
 async fn first_null_observation_is_immutable_other_classes_append_and_acceptance_is_sticky() {
     let (mut r, original, _, outer) = setup(17).await;
 
