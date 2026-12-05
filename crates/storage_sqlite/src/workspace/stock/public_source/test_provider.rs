@@ -1,4 +1,6 @@
 use super::*;
+#[path = "grant_provider_tests.rs"]
+mod grants;
 #[path = "history_tests.rs"]
 mod history;
 use radroots_secrets::{
