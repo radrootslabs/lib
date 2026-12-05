@@ -687,6 +687,18 @@ async fn authorized_reduction_of_a_known_deficit_does_not_manufacture_available_
     installed(install(&r, &initial).await.unwrap());
     physical(&r,serde_json::json!({"type":"stock.spoil","context":context(&r,91),"input":{"pool_id":pool(80),"expected_version":"3","amount":"9","reason":"known loss before mutually authorized reduction"}})).await;
     balances(&r, 80, 0, 0, 1, 4).await;
+    let checkpoint = inventory_minimum(&r).await;
+    let mut db = database(&r).await;
+    crate::workspace::stock::inventory::deficit::verify_retained_deficit_lineage(
+        &mut db,
+        r.enrollment.input(),
+        &r.fixture.crypto(),
+        initial.attempt().operation_id(),
+        OperationId::from_bytes([91; 32]),
+    )
+    .await;
+    db.close().await.unwrap();
+    assert_eq!(inventory_minimum(&r).await, checkpoint);
     let command = proposal(&r, &initial, amount(&terms, "1"), false).await;
     let amended = prepare_terms(&r, &command).await.unwrap();
     bound(bind(&r, &amended, 43).await.unwrap());
