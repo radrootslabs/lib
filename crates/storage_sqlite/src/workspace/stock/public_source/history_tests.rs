@@ -567,11 +567,12 @@ async fn causal_reads_recheck_real_canonical_rumor_and_listing_rows_after_succes
 #[tokio::test]
 async fn causal_snapshot_reports_the_actual_final_checked_time_and_rejects_expiry_after_provider_io()
  {
-    for at in [299, 300] {
+    for at in [152, 299, 300] {
         let mut r = Rig::new().await;
         base(&r).await;
         let provider = reopen(&mut r).await;
         let (private, public, inventory) = minima(&r).await;
+        r.clock.0.store(155, Ordering::SeqCst);
         provider.gate.arm(
             Direction::Unwrap,
             "radroots.seller_stock.public_source_part.v1",
@@ -590,10 +591,20 @@ async fn causal_snapshot_reports_the_actual_final_checked_time_and_rejects_expir
         r.clock.0.store(at, Ordering::SeqCst);
         provider.gate.release();
         let result = future.await;
-        if at == 299 {
-            assert_eq!(result.unwrap().observed_at().get(), 299);
-        } else {
-            assert_eq!(result.unwrap_err().code(), "grant_expired");
+        match at {
+            152 => {
+                assert_eq!(
+                    result.unwrap_err(),
+                    OperationError::Workspace(WorkspaceError::Unavailable)
+                );
+                assert_eq!(minima(&r).await, (private, public, inventory));
+                r.clock.0.store(155, Ordering::SeqCst);
+                let snapshot = history(&r).await;
+                assert_eq!(snapshot.observed_at().get(), 155);
+                assert_eq!(snapshot.analysis().readiness(), CausalReadiness::Complete);
+            }
+            299 => assert_eq!(result.unwrap().observed_at().get(), 299),
+            _ => assert_eq!(result.unwrap_err().code(), "grant_expired"),
         }
         r.store.close().await.unwrap();
     }
