@@ -142,6 +142,104 @@ async fn all_independent_sources_have_their_exact_original_authenticated_profile
 }
 
 #[tokio::test]
+async fn independent_stock_owners_refuse_each_others_captures_bindings_and_enrollments() {
+    let owner = Rig::new().await;
+    let other = Rig::new().await;
+    assert_eq!(
+        owner.binding.actor().participant(),
+        other.binding.actor().participant()
+    );
+    assert_ne!(
+        owner.binding.input().workspace_id(),
+        other.binding.input().workspace_id()
+    );
+    base(&owner).await;
+    base(&other).await;
+    let (private, public, inventory) = minima(&owner).await;
+    let other_checkpoints = minima(&other).await;
+    let foreign_listing = other.capture("listing_fixed");
+    let foreign_source = capture_source(&other, "request").await;
+    let owner_proof = owner.enrollment.proof();
+    let foreign_proof = other.enrollment.proof();
+
+    assert_eq!(
+        owner
+            .store
+            .retain_stock_listing(owner.binding.clone(), public, &foreign_listing, owner_proof)
+            .await
+            .err(),
+        Some(OperationError::Unauthorized)
+    );
+    assert_eq!(
+        owner
+            .store
+            .retain_stock_source(owner.binding.clone(), private, &foreign_source, owner_proof)
+            .await
+            .err(),
+        Some(OperationError::Unauthorized)
+    );
+    assert_eq!(
+        owner
+            .store
+            .stock_listing_head(
+                other.binding.clone(),
+                public,
+                foreign_listing.listing_revision().coordinate(),
+                foreign_proof,
+            )
+            .await
+            .err(),
+        Some(OperationError::Unauthorized)
+    );
+    assert_eq!(
+        owner
+            .store
+            .stock_order_history(
+                other.binding.clone(),
+                inventory,
+                private,
+                public,
+                scope(),
+                foreign_proof,
+            )
+            .await
+            .err(),
+        Some(OperationError::Unauthorized)
+    );
+    let child = StockGrantEnrollment::prepare(
+        &SellerAuthoritySelection::from_attachment(other.enrollment.input()),
+        "separate-stock-device".into(),
+        UnixSeconds::new(250).unwrap(),
+        StockGrantScope::full_inventory(),
+    )
+    .unwrap();
+    assert_eq!(
+        owner
+            .store
+            .enroll_stock_grant(other.binding.clone(), inventory, foreign_proof, &child)
+            .await,
+        Err(WorkspaceError::WrongNamespace)
+    );
+    assert_eq!(
+        owner
+            .store
+            .enroll_stock_grant(owner.binding.clone(), inventory, owner_proof, &child)
+            .await,
+        Err(WorkspaceError::Unauthorized)
+    );
+
+    assert_eq!(minima(&owner).await, (private, public, inventory));
+    assert_eq!(minima(&other).await, other_checkpoints);
+    for workspace in [owner, other] {
+        assert_eq!(
+            history(&workspace).await.analysis().readiness(),
+            CausalReadiness::Complete
+        );
+        workspace.store.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn retained_private_source_requires_consistent_manifest_and_index() {
     let r = Rig::new().await;
     base(&r).await;
