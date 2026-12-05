@@ -1229,6 +1229,109 @@ async fn final_clock_recheck_refuses_expiry_and_rollback_after_protection_withou
 }
 
 #[tokio::test]
+async fn consent_checks_owner_subject_and_final_expiry_before_advancing_the_ledger() {
+    let mut r = Rig::new().await;
+    seed(&r, "10").await;
+    let command = command(&r, 90, true).await;
+    let namespace = SellerAuthoritySelection::from_attachment(r.enrollment.input());
+    let child = StockGrantEnrollment::prepare(
+        &namespace,
+        "consent-recovery-device".into(),
+        UnixSeconds::new(200).unwrap(),
+        StockGrantScope::full_inventory(),
+    )
+    .unwrap();
+    assert!(matches!(
+        r.store
+            .enroll_stock_grant(
+                r.binding.clone(),
+                inventory_minimum(&r).await,
+                r.enrollment.proof(),
+                &child,
+            )
+            .await
+            .unwrap(),
+        StockGrantOutcome::Committed(_)
+    ));
+    let subject = child.input().grant_id();
+    let make_consent = |expires| {
+        StockConsentCapture::prepare(
+            namespace.clone(),
+            subject,
+            StockConsentMode::RecoverOnly,
+            StockResources::all_pools(),
+            UnixSeconds::new(expires).unwrap(),
+            CapturedOrderAcceptance::parse(command.protected_wire()).unwrap(),
+        )
+        .unwrap()
+    };
+    let before = inventory_minimum(&r).await;
+    for (expires, error) in [
+        (301, OperationError::DeadlineExceeded),
+        (201, OperationError::Unauthorized),
+    ] {
+        let scope = make_consent(expires);
+        assert_eq!(
+            r.store
+                .issue_stock_consent(r.binding.clone(), before, &scope, r.enrollment.proof())
+                .await,
+            Err(error)
+        );
+        assert_eq!(inventory_minimum(&r).await, before);
+    }
+
+    let scope = make_consent(160);
+    let provider = reopen(&mut r).await;
+    r.clock.0.store(155, Ordering::SeqCst);
+    provider.gate.arm_root_seal(r.authority_schema());
+    let proof = r.enrollment.proof();
+    let mut pending =
+        Box::pin(
+            r.store
+                .issue_stock_consent(r.binding.clone(), before, &scope, proof),
+        );
+    assert!(futures::poll!(pending.as_mut()).is_pending());
+    provider.gate.entered();
+    r.clock.0.store(160, Ordering::SeqCst);
+    provider.gate.release();
+    assert_eq!(pending.await, Err(OperationError::DeadlineExceeded));
+    assert_eq!(inventory_minimum(&r).await, before);
+    let operation = command.context().operation_id();
+    assert!(
+        r.store
+            .stock_consent(r.binding.clone(), before, operation, subject, proof)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    r.clock.0.store(155, Ordering::SeqCst);
+    let StockConsentOutcome::Committed(receipt) = r
+        .store
+        .issue_stock_consent(r.binding.clone(), before, &scope, proof)
+        .await
+        .unwrap()
+    else {
+        panic!("the original consent must commit before its expiry");
+    };
+    let after = inventory_minimum(&r).await;
+    assert_eq!(after, receipt.checkpoint());
+    assert_eq!(receipt.transaction_id(), scope.transaction_id());
+    assert_eq!(receipt.expires_at().get(), 160);
+
+    r.clock.0.store(160, Ordering::SeqCst);
+    assert_eq!(
+        r.store
+            .issue_stock_consent(r.binding.clone(), after, &scope, proof)
+            .await
+            .unwrap(),
+        StockConsentOutcome::Committed(receipt)
+    );
+    assert_eq!(inventory_minimum(&r).await, after);
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn competing_orders_share_one_pool_and_cannot_both_acquire_its_last_available_stock() {
     let r = Rig::new().await;
     seed(&r, "4").await;
