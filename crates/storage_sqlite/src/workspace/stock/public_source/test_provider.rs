@@ -1,4 +1,6 @@
 use super::*;
+#[path = "grant_provider_tests.rs"]
+mod grants;
 #[path = "history_tests.rs"]
 mod history;
 use radroots_secrets::{
@@ -255,6 +257,48 @@ async fn public_source_writes_recheck_expiry_and_head_rows_after_actual_protecti
         raw.close().await.unwrap();
         r.store.close().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn public_source_clock_reversal_during_protection_keeps_the_original_listing_checkpoint() {
+    let mut r = Rig::new().await;
+    r.retain(&r.capture("listing_fixed")).await;
+    let provider = reopen(&mut r).await;
+    let capture = r.capture("listing_unsupported");
+    let minimum = r.minimum().await;
+    assert_eq!(r.binding.observed_at().get(), 150);
+    r.clock.0.store(155, Ordering::SeqCst);
+    // Opening the authority checks the key by wrapping first. Pause the
+    // next root wrap, which seals the already authorized new checkpoint.
+    provider.gate.arm(Direction::Wrap, r.authority_schema(), 1);
+    let mut future = Box::pin(r.store.retain_stock_listing(
+        r.binding.clone(),
+        minimum,
+        &capture,
+        r.enrollment.proof(),
+    ));
+    assert!(futures::poll!(future.as_mut()).is_pending());
+    provider.gate.entered();
+    r.clock.0.store(152, Ordering::SeqCst);
+    provider.gate.release();
+    assert_eq!(
+        future.await,
+        Err(OperationError::Workspace(WorkspaceError::Unavailable))
+    );
+    assert_eq!(r.minimum().await, minimum);
+    let mut raw = database(&r).await;
+    let events: i64 = sqlx::query_scalar("SELECT count(*) FROM stock_public_events")
+        .fetch_one(&mut raw)
+        .await
+        .unwrap();
+    assert_eq!(events, 1);
+    raw.close().await.unwrap();
+
+    r.clock.0.store(155, Ordering::SeqCst);
+    let receipt = r.retain(&capture).await;
+    assert_eq!(receipt.transaction_id(), capture.transaction_id());
+    assert_ne!(r.minimum().await, minimum);
+    r.store.close().await.unwrap();
 }
 
 #[tokio::test]

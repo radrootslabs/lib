@@ -327,3 +327,96 @@ async fn failure_while_binding_delivery_rolls_back_the_first_signed_fact() {
     store.execute_authored(command).await.unwrap();
     store.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn repeated_signed_bytes_from_successive_original_claims_keep_cancelled_delivery() {
+    let temp = TempDir::new().unwrap();
+    let (store, event, first_claim) = prepared(&temp).await;
+    let (_, artifact_id, plan_id) = ids();
+    let claimed = store.authored_artifact(artifact_id).await.unwrap().unwrap();
+    let second_claim = claim(claimed.revision(), 6, 33);
+    store
+        .execute_authored(AuthoredAtomicCommand::Claim(ClaimAuthoredWork::new(
+            ClaimAuthoredTarget::ArtifactSigning(artifact_id),
+            second_claim.clone(),
+        )))
+        .await
+        .unwrap();
+    let plan = store
+        .authored_delivery_plan(plan_id)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .execute_authored(AuthoredAtomicCommand::Cancel(
+            CancelAuthoredWork::new(
+                CancelAuthoredTarget::DeliveryPlan(plan_id),
+                plan.revision(),
+                35,
+            )
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    let cancelled = store
+        .authored_delivery_plan(plan_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cancelled.state(), AuthoredDeliveryState::Cancelled);
+    assert_eq!(cancelled.stop_requested_at_unix_ms(), Some(35));
+    assert!(cancelled.request().is_none());
+    assert!(cancelled.attempts().is_empty());
+
+    let first = record(event.clone(), first_claim, 40);
+    let second = record(event, second_claim, 42);
+    assert_ne!(first.commit_id(), second.commit_id());
+    let first_receipt = store.execute_authored(first).await.unwrap();
+    assert_eq!(
+        first_receipt.disposition(),
+        AtomicCommitDisposition::Committed
+    );
+    let original = store.authored_artifact(artifact_id).await.unwrap().unwrap();
+    assert_eq!(original.signed().unwrap().event().raw_json(), RAW);
+    assert_eq!(original.updated_at_unix_ms(), 40);
+    assert_eq!(
+        store
+            .authored_delivery_plan(plan_id)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&cancelled)
+    );
+    let second_receipt = store.execute_authored(second).await.unwrap();
+    assert_eq!(
+        second_receipt.disposition(),
+        AtomicCommitDisposition::Committed
+    );
+    assert_eq!(second_receipt.outcome(), first_receipt.outcome());
+    assert_eq!(
+        store.authored_artifact(artifact_id).await.unwrap().as_ref(),
+        Some(&original)
+    );
+    store.close().await.unwrap();
+
+    let store = open(&temp, OpenMode::ReadWriteExisting).await;
+    assert_eq!(
+        store.authored_artifact(artifact_id).await.unwrap().as_ref(),
+        Some(&original)
+    );
+    assert_eq!(
+        store
+            .authored_delivery_plan(plan_id)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&cancelled)
+    );
+    for receipt in [first_receipt, second_receipt] {
+        assert_eq!(
+            store.authored_receipt(receipt.commit_id()).await.unwrap(),
+            Some(receipt)
+        );
+    }
+    store.close().await.unwrap();
+}

@@ -1,7 +1,8 @@
 //! Actual current cleanup, replay risk and retained contradictory evidence.
 use super::*;
 use crate::workspace::{
-    StockDispatchOutcome, StockEvidenceCapture, StockSigningAttempt, StockUnissuedOutcome,
+    StockDispatchOutcome, StockEvidenceCapture, StockSigningAttempt, StockUnissuedInvocation,
+    StockUnissuedOutcome,
 };
 use radroots_signing::issuance::{ExactIssuer, ExactRecoveryKind, OutcomeKind};
 use radroots_storage::inventory::StockEvidenceOutcome;
@@ -34,16 +35,14 @@ fn local() -> LocalSigner {
     .unwrap()
 }
 #[cfg(test)]
-async fn refused(
+async fn original_refusal(
     r: &Rig,
     receipt: &StockAcceptanceReceipt,
     recipient: PublicKey,
-    persist: bool,
-) -> StockSigningAttempt {
+) -> StockUnissuedInvocation {
     let StockClaimOutcome::Fresh(permit) = claim(r, receipt, recipient).await.unwrap() else {
         panic!("original claim")
     };
-    let report = permit.report().clone();
     let cancellation = CancellationSignal::new();
     cancellation.cancel();
     let signer = local();
@@ -52,6 +51,16 @@ async fn refused(
     else {
         panic!("actual original local refusal")
     };
+    value
+}
+#[cfg(test)]
+async fn refused(
+    r: &Rig,
+    receipt: &StockAcceptanceReceipt,
+    recipient: PublicKey,
+    persist: bool,
+) -> StockSigningAttempt {
+    let value = original_refusal(r, receipt, recipient).await;
     if persist {
         assert!(matches!(
             r.store
@@ -61,7 +70,7 @@ async fn refused(
             StockUnissuedOutcome::Committed(_)
         ));
     }
-    report
+    value.attempt().clone()
 }
 #[cfg(test)]
 async fn snapshot(
@@ -81,6 +90,95 @@ async fn snapshot(
         .await
         .unwrap()
 }
+#[cfg(test)]
+#[tokio::test]
+async fn unissued_reconciliation_rejects_other_owners_and_retains_the_original_refusal() {
+    let r = Rig::new().await;
+    let receipt = Box::pin(replay_ready(&r)).await;
+    let recipient = receipt.rumor().recipients()[0];
+    let refusal = original_refusal(&r, &receipt, recipient).await;
+    let original_checkpoint = inventory_minimum(&r).await;
+    let (outbox, ordinary_input, ordinary_proof) = ordinary_outbox(&r).await;
+    let ordinary = outbox
+        .authenticate(ordinary_input.clone(), &ordinary_proof)
+        .await
+        .unwrap();
+    let alternate = Rig::new().await;
+    let alternate_checkpoint = inventory_minimum(&alternate).await;
+
+    for (store, proof, error) in [
+        (
+            &outbox,
+            &ordinary_proof,
+            OperationError::UnsupportedOperation,
+        ),
+        (
+            &alternate.store,
+            alternate.enrollment.proof(),
+            OperationError::Unauthorized,
+        ),
+    ] {
+        assert_eq!(
+            store
+                .reconcile_stock_original_unissued(r.binding.clone(), &refusal, proof)
+                .await
+                .err(),
+            Some(error)
+        );
+    }
+    let owner_proof = r.enrollment.proof();
+    assert_eq!(inventory_minimum(&r).await, original_checkpoint);
+    assert_eq!(inventory_minimum(&alternate).await, alternate_checkpoint);
+    assert!(
+        outbox
+            .authenticate(ordinary_input, &ordinary_proof)
+            .await
+            .unwrap()
+            == ordinary
+    );
+    assert!(
+        r.store
+            .stock_original_unissued(selector(&r, &receipt, recipient).await, owner_proof)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let StockUnissuedOutcome::Committed(saved) = r
+        .store
+        .reconcile_stock_original_unissued(r.binding.clone(), &refusal, owner_proof)
+        .await
+        .unwrap()
+    else {
+        panic!("the original owner must confirm the refusal");
+    };
+    assert_eq!(saved.signing_attempt_id(), refusal.attempt().attempt_id());
+    assert_eq!(saved.recipient(), recipient);
+    assert_eq!(saved.reason(), refusal.reason());
+    let acknowledged = inventory_minimum(&r).await;
+    let StockUnissuedOutcome::Committed(replay) = r
+        .store
+        .reconcile_stock_original_unissued(r.binding.clone(), &refusal, owner_proof)
+        .await
+        .unwrap()
+    else {
+        panic!("the original owner must recover the exact refusal");
+    };
+    assert_eq!(replay.attempt(), saved.attempt());
+    assert_eq!(inventory_minimum(&r).await, acknowledged);
+    assert_eq!(
+        released(abort(&r, &receipt).await.unwrap())
+            .attempt()
+            .operation_id(),
+        receipt.attempt().operation_id()
+    );
+    balances(&r, 80, 10, 0, 0, 3).await;
+    balances(&r, 81, 10, 0, 0, 3).await;
+    outbox.close().await.unwrap();
+    alternate.store.close().await.unwrap();
+    r.store.close().await.unwrap();
+}
+
 #[cfg(test)]
 #[tokio::test]
 async fn current_claimed_cleanup_releases_exact_originals_once_and_preserves_every_fact() {

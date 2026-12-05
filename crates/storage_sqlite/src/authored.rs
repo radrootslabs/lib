@@ -2089,7 +2089,7 @@ mod tests {
                 .is_none()
         );
 
-        let (command, _) = prepare();
+        let (command, event_plan) = prepare();
         store.execute_authored(command.clone()).await.unwrap();
         assert_eq!(
             store.execute_authored(command).await.unwrap().disposition(),
@@ -2113,6 +2113,80 @@ mod tests {
                 .await,
             Err(Error::AtomicCommitConflict)
         );
+
+        let (operation_id, artifact_id, _) = ids();
+        let original_operation = store
+            .authored_operation(operation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let original_artifact = store.authored_artifact(artifact_id).await.unwrap().unwrap();
+        let other_id = OperationInstanceId::new([4; 16]).unwrap();
+        let other_artifact_id = AuthoredArtifactId::new([5; 16]).unwrap();
+        let other_artifact =
+            AuthoredArtifact::planned(other_artifact_id, other_id, 0, &event_plan, 10).unwrap();
+        let other_operation =
+            AuthoredOperation::new(other_id, vec![other_artifact_id], 10).unwrap();
+        let other = PrepareAuthoredOperation::new(
+            other_operation.clone(),
+            vec![other_artifact],
+            Vec::new(),
+            AtomicCommitDigest::new([9; 32]),
+            10,
+        )
+        .unwrap();
+        store
+            .execute_authored(AuthoredAtomicCommand::Prepare(other))
+            .await
+            .unwrap();
+        for (label, candidate_owner) in [
+            ("incorrect ordinal on the original operation", operation_id),
+            ("artifact belongs to another operation", other_id),
+        ] {
+            let crossed =
+                AuthoredArtifact::planned(artifact_id, candidate_owner, 1, &event_plan, 10)
+                    .unwrap();
+            let mut tx = store.pool.begin().await.unwrap();
+            persist_artifact(&mut tx, &crossed).await.unwrap();
+            tx.commit().await.unwrap();
+            let row = sqlx::query(
+                "SELECT * FROM radroots_runtime_authored_artifacts WHERE artifact_id = ?",
+            )
+            .bind(artifact_id.as_bytes().as_slice())
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+            assert_eq!(decode_artifact_row(&row).unwrap(), crossed);
+            assert_eq!(
+                store.authored_artifact(artifact_id).await,
+                Err(Error::InvalidAuthoredArtifact),
+                "{label}"
+            );
+            assert_eq!(
+                store.authored_operation(operation_id).await,
+                Err(Error::InvalidAuthoredOperation),
+                "{label}"
+            );
+            let mut tx = store.pool.begin().await.unwrap();
+            persist_artifact(&mut tx, &original_artifact).await.unwrap();
+            tx.commit().await.unwrap();
+            assert_eq!(
+                store
+                    .authored_operation(operation_id)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(&original_operation)
+            );
+            assert_eq!(
+                store.authored_artifact(artifact_id).await.unwrap().as_ref(),
+                Some(&original_artifact)
+            );
+            assert_eq!(
+                store.authored_operation(other_id).await.unwrap().as_ref(),
+                Some(&other_operation)
+            );
+        }
 
         sqlx::query("DELETE FROM radroots_runtime_authored_artifacts WHERE artifact_id = ?")
             .bind(ids().1.as_bytes().as_slice())
