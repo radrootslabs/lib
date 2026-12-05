@@ -1,7 +1,80 @@
 //! Closed, non-short-circuit aggregation for the release preflight.
 
+use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+use std::path::Path;
+use std::{fmt, fs};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CoverageRequirement<'a> {
+    Required(Option<&'a Path>),
+    Deferred,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CoverageMode {
+    Required,
+    Deferred,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DevelopmentCoveragePolicy {
+    schema_version: u32,
+    mode: CoverageMode,
+    scopes: Vec<String>,
+    reason: String,
+    restore_at: String,
+}
+
+pub(crate) fn development_coverage<'a>(
+    path: &Path,
+    scope: &str,
+    summary: Option<&'a Path>,
+) -> Result<CoverageRequirement<'a>, String> {
+    let raw = fs::read_to_string(path).map_err(|error| {
+        format!(
+            "read development coverage policy {}: {error}",
+            path.display()
+        )
+    })?;
+    let policy: DevelopmentCoveragePolicy = toml::from_str(&raw).map_err(|error| {
+        format!(
+            "parse development coverage policy {}: {error}",
+            path.display()
+        )
+    })?;
+    if policy.schema_version != 1 {
+        return Err(format!(
+            "unsupported development coverage policy schema {}",
+            policy.schema_version
+        ));
+    }
+    let scopes: BTreeSet<_> = policy.scopes.iter().map(String::as_str).collect();
+    if scopes.is_empty()
+        || scopes.len() != policy.scopes.len()
+        || scopes
+            .iter()
+            .any(|scope| scope.is_empty() || scope.trim() != *scope)
+        || policy.reason.trim().is_empty()
+        || policy.restore_at.trim().is_empty()
+    {
+        return Err("development coverage policy requires distinct scopes, a reason and a restoration point".into());
+    }
+    if !scopes.contains(scope) {
+        return Err(format!(
+            "development coverage policy does not apply to {scope}"
+        ));
+    }
+    match policy.mode {
+        CoverageMode::Required => Ok(CoverageRequirement::Required(summary)),
+        CoverageMode::Deferred if summary.is_none() => Ok(CoverageRequirement::Deferred),
+        CoverageMode::Deferred => {
+            Err("deferred coverage does not accept a coverage summary".into())
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum LaneId {
@@ -240,6 +313,71 @@ pub(crate) fn self_test() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const COVERAGE_POLICY: &str = r#"
+schema_version = 1
+mode = "deferred"
+scopes = ["owner", "integration"]
+reason = "Development adoption"
+restore_at = "Formal release qualification"
+"#;
+
+    #[test]
+    fn development_coverage_selects_an_explicit_scope_and_mode() {
+        let directory = tempfile::tempdir().expect("policy directory");
+        let path = directory.path().join("coverage.toml");
+        fs::write(&path, COVERAGE_POLICY).expect("deferred policy");
+        for scope in ["owner", "integration"] {
+            assert_eq!(
+                development_coverage(&path, scope, None),
+                Ok(CoverageRequirement::Deferred)
+            );
+        }
+        assert!(
+            development_coverage(&path, "outside", None)
+                .expect_err("unlisted scope")
+                .contains("does not apply")
+        );
+        let summary = Path::new("coverage-refresh.tsv");
+        assert!(
+            development_coverage(&path, "owner", Some(summary))
+                .expect_err("deferred reports are not coverage evidence")
+                .contains("does not accept a coverage summary")
+        );
+
+        fs::write(&path, COVERAGE_POLICY.replace("deferred", "required")).expect("required policy");
+        assert_eq!(
+            development_coverage(&path, "owner", Some(summary)),
+            Ok(CoverageRequirement::Required(Some(summary)))
+        );
+        assert_eq!(
+            development_coverage(&path, "owner", None),
+            Ok(CoverageRequirement::Required(None))
+        );
+    }
+
+    #[test]
+    fn development_coverage_rejects_incomplete_or_unknown_authority() {
+        let directory = tempfile::tempdir().expect("policy directory");
+        let path = directory.path().join("coverage.toml");
+        assert!(development_coverage(&path, "owner", None).is_err());
+        for (original, replacement) in [
+            ("schema_version = 1", "schema_version = 2"),
+            ("mode = \"deferred\"", "mode = \"off\""),
+            ("[\"owner\", \"integration\"]", "[]"),
+            ("[\"owner\", \"integration\"]", "[\"owner\", \"owner\"]"),
+            ("Development adoption", "  "),
+            ("Formal release qualification", ""),
+            ("restore_at =", "unexpected ="),
+        ] {
+            fs::write(&path, COVERAGE_POLICY.replace(original, replacement))
+                .expect("invalid policy");
+            assert!(
+                development_coverage(&path, "owner", None).is_err(),
+                "accepted invalid policy with {original:?} replaced by {replacement:?}"
+            );
+        }
+    }
 
     fn all_pass() -> Vec<LaneOutcome> {
         REQUIRED_LANES

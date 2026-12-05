@@ -12,6 +12,7 @@ pub(crate) use registry_v7::{
 };
 
 use crate::coverage::{CoveragePolicyFile, CoverageThresholds, read_coverage_policy};
+use crate::release_preflight::CoverageRequirement;
 use admission_authority::validate_admission_operation_authority;
 use artifact_bundle::{
     GeneratedArtifact, read_regular_file, validate_canonical_json_artifact,
@@ -9247,18 +9248,18 @@ enum OperationAuthorityProfile {
 
 pub fn validate_release_preflight(
     workspace_root: &Path,
-    coverage_summary: Option<&Path>,
+    coverage: CoverageRequirement<'_>,
 ) -> Result<(), String> {
     validate_release_preflight_with_profile(
         workspace_root,
-        coverage_summary,
+        coverage,
         OperationAuthorityProfile::CapsuleCanonical,
     )
 }
 
 fn validate_release_preflight_with_profile(
     workspace_root: &Path,
-    coverage_summary: Option<&Path>,
+    coverage: CoverageRequirement<'_>,
     authority_profile: OperationAuthorityProfile,
 ) -> Result<(), String> {
     let bundle = load_contract_bundle(workspace_root)?;
@@ -9290,12 +9291,14 @@ fn validate_release_preflight_with_profile(
         .expect("validated contract enforces unique required.crates");
     validate_publishable_dto_tooling_sources(workspace_root, &publish_crates)?;
     validate_publish_package_metadata(workspace_root, &publish_crates)?;
-    validate_required_coverage_summary_with_policy(
-        workspace_root,
-        &required_crates,
-        &policy,
-        coverage_summary,
-    )?;
+    if let CoverageRequirement::Required(summary) = coverage {
+        validate_required_coverage_summary_with_policy(
+            workspace_root,
+            &required_crates,
+            &policy,
+            summary,
+        )?;
+    }
     Ok(())
 }
 
@@ -9694,7 +9697,7 @@ sqlx = { version = "1" }
     fn validate_generic_release_preflight(workspace_root: &Path) -> Result<(), String> {
         validate_release_preflight_with_profile(
             workspace_root,
-            None,
+            CoverageRequirement::Required(None),
             OperationAuthorityProfile::Generic,
         )
     }
@@ -14428,6 +14431,13 @@ edition = "2024"
         let publish_metadata_err = validate_generic_release_preflight(&publish_metadata)
             .expect_err("publish metadata validation");
         assert!(publish_metadata_err.contains("must define a non-empty package.description"));
+        let deferred_metadata_err = validate_release_preflight_with_profile(
+            &publish_metadata,
+            CoverageRequirement::Deferred,
+            OperationAuthorityProfile::Generic,
+        )
+        .expect_err("development preflight still checks publish metadata");
+        assert_eq!(deferred_metadata_err, publish_metadata_err);
         let _ = fs::remove_dir_all(&publish_metadata);
 
         let missing_coverage_row = create_synthetic_workspace("preflight_missing_coverage_row");
@@ -14441,6 +14451,12 @@ edition = "2024"
         let missing_coverage_row_err = validate_generic_release_preflight(&missing_coverage_row)
             .expect_err("required coverage refresh row missing");
         assert!(missing_coverage_row_err.contains("missing from coverage-refresh.tsv"));
+        validate_release_preflight_with_profile(
+            &missing_coverage_row,
+            CoverageRequirement::Deferred,
+            OperationAuthorityProfile::Generic,
+        )
+        .expect("development preflight can defer the coverage evidence");
         let _ = fs::remove_dir_all(&missing_coverage_row);
     }
 

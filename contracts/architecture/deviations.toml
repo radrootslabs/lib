@@ -2,6 +2,25 @@ schema_version = 1
 architecture_id = "radroots.crates.release.v1"
 
 [[deviation]]
+id = "RCRV1-DEV-059"
+date = "2026-12-05"
+status = "active"
+approval = "The owner approved explicit required and deferred coverage modes for development qualification."
+affected_steps = ["130", "140"]
+spec_anchors = ["contracts/crates/release_v1/radroots_crates_release_v1.toml#quality_policy.coverage"]
+source_evidence = [
+  "The development adoption path reused release preflight and blocked source integration on coverage percentages after the complete SQLite regression suite passed.",
+]
+replacement_action = "Expose a development preflight that uses an explicit versioned coverage decision for a named scope. Required mode and canonical release preflight consume measured coverage evidence. Deferred mode runs preflight hygiene without requiring measured reports."
+verification = [
+  "Show that required mode rejects a missing report, deferred mode admits the same otherwise valid input, unknown scopes and malformed policies fail closed, and package metadata failures still reject deferred preflight.",
+  "Run xtask tests, locked checking, strict lint and architecture validation. Exercise the actual development preflight with the active integration policy and the canonical release preflight with a missing report.",
+]
+unresolved_risk = "A deferred development run leaves coverage evidence outstanding for release qualification."
+normative_architecture_change = false
+adr_required = false
+
+[[deviation]]
 id = "RCRV1-DEV-058"
 date = "2026-10-23"
 status = "active"
