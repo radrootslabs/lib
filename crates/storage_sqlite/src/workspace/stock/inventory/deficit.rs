@@ -287,6 +287,101 @@ pub(super) async fn insert(
 }
 
 #[cfg(test)]
+pub(in crate::workspace::stock) async fn verify_retained_deficit_lineage(
+    connection: &mut SqliteConnection,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+    acceptance_operation: OperationId,
+    loss_operation: OperationId,
+) {
+    use super::super::ledger::{self, Family, Header};
+    use radroots_domain::stock::StockAllocation;
+
+    let prepared = super::acceptance::codec::read(connection, input, crypto, acceptance_operation)
+        .await
+        .unwrap()
+        .unwrap();
+    let allocations = prepared.original_allocations().unwrap();
+    assert_eq!(allocations.len(), 1);
+    let installation: Vec<u8> = sqlx::query_scalar(
+        "SELECT entry_id FROM stock_agreements WHERE actor=? AND operation_id=?",
+    )
+    .bind(input.participant().as_bytes().as_slice())
+    .bind(acceptance_operation.as_bytes().as_slice())
+    .fetch_one(&mut *connection)
+    .await
+    .unwrap();
+    let original = InstalledAllocation {
+        acceptance: acceptance_operation,
+        installation: OperationId::from_bytes(installation.try_into().unwrap()),
+        allocation: allocations[0],
+    };
+    let catalog: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+    let frame = ledger::read(connection, input, crypto, loss_operation)
+        .await
+        .unwrap()
+        .unwrap();
+    let loss = retained_loss(&frame, &original, catalog).unwrap();
+    assert_eq!(loss.quantity().unwrap().get(), 2);
+    assert_eq!(loss.after.remaining().get(), 3);
+    assert_eq!(loss.after.deficit().get(), 2);
+
+    type Change = fn(&mut Header);
+    let changes: [(&str, Change); 5] = [
+        ("family", |header| header.family = Family::SigningPlan),
+        ("operation", |header| {
+            header.operation = OperationId::from_bytes([0xbd; 32])
+        }),
+        ("digest", |header| {
+            header.digest = CommandDigest::from_bytes([0xbd; 32])
+        }),
+        ("revision", |header| {
+            header.revision = Sequence::new(header.revision.get() + 1).unwrap()
+        }),
+        ("head", |header| {
+            header.head = CheckpointDigest::from_bytes([0xbd; 32])
+        }),
+    ];
+    for (field, change) in changes {
+        let mut crossed = ledger::read(connection, input, crypto, loss_operation)
+            .await
+            .unwrap()
+            .unwrap();
+        change(&mut crossed.header);
+        assert!(
+            matches!(
+                retained_loss(&crossed, &original, catalog),
+                Err(OperationError::RecoveryRequired)
+            ),
+            "{field}"
+        );
+    }
+    let other_pool = InstalledAllocation {
+        acceptance: original.acceptance,
+        installation: original.installation,
+        allocation: StockAllocation::new(
+            original.allocation.line_id(),
+            PoolId::from_bytes([0xbd; 32]),
+            original.allocation.ticks(),
+        )
+        .unwrap(),
+    };
+    assert!(matches!(
+        retained_loss(&frame, &other_pool, catalog),
+        Err(OperationError::RecoveryRequired)
+    ));
+    let restored = ledger::read(connection, input, crypto, loss_operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(restored.body == frame.body);
+    assert!(retained_loss(&restored, &original, catalog).unwrap() == loss);
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -396,5 +491,55 @@ mod tests {
             quantity(&batch),
             Err(OperationError::Workspace(WorkspaceError::Capacity))
         ));
+    }
+
+    #[tokio::test]
+    async fn retained_deficit_projection_verifies_the_exact_loss_limit_in_sqlite() {
+        let actor = crate::workspace::tests::participant();
+        let operation = OperationId::from_bytes([42; 32]);
+        let pool = PoolId::from_bytes([43; 32]);
+        let one = StockTicks::new(1).unwrap();
+        let ordered: Vec<_> = (1..=32).map(|id| loss(id, one, one)).collect();
+        let reversed: Vec<_> = ordered.iter().rev().cloned().collect();
+        let expected = digest(pool, &ordered).unwrap();
+        for catalog in [19, 20] {
+            let options = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(":memory:")
+                .foreign_keys(false);
+            let mut db = SqliteConnection::connect_with(&options).await.unwrap();
+            for (_, _, _, sql) in schema::objects(catalog).unwrap() {
+                sqlx::raw_sql(sql).execute(&mut db).await.unwrap();
+            }
+            insert(&mut db, actor, operation, pool, &reversed)
+                .await
+                .unwrap();
+            assert_eq!(
+                raw_projection(&mut db, actor.as_bytes(), operation.as_bytes())
+                    .await
+                    .unwrap(),
+                expected
+            );
+
+            let mut transaction = db.begin().await.unwrap();
+            assert_eq!(
+                insert(
+                    &mut transaction,
+                    actor,
+                    operation,
+                    pool,
+                    &[loss(33, one, one)]
+                )
+                .await,
+                Err(OperationError::RecoveryRequired)
+            );
+            transaction.rollback().await.unwrap();
+            assert_eq!(
+                raw_projection(&mut db, actor.as_bytes(), operation.as_bytes())
+                    .await
+                    .unwrap(),
+                expected
+            );
+            db.close().await.unwrap();
+        }
     }
 }
