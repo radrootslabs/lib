@@ -402,6 +402,87 @@ async fn replacement_refuses_stale_expectations_without_creating_a_preparation()
 }
 
 #[tokio::test]
+async fn pending_replacement_blocks_another_preparation_until_its_abort_survives_reopen() {
+    use crate::workspace::stock::inventory::acceptance::codec;
+
+    let mut r = Rig::new().await;
+    seed(&r, "10").await;
+    let terms = inspect(&r).await.terms().clone();
+    let command = command(&r, 90, false).await;
+    consent(&r, &command).await;
+    let original = prepare(&r, &command).await.unwrap();
+    bound(bind(&r, &original, 42).await.unwrap());
+    let recipient = peer(&r, &original);
+    retain(&r, &original, recipient).await;
+    let existing = installed(install(&r, &original).await.unwrap());
+
+    let first = proposal(&r, &original, amount(&terms, "5"), true).await;
+    let pending = prepare_terms(&r, &first).await.unwrap();
+    balances(&r, 80, 5, 2, 3, 4).await;
+
+    let mut wire: serde_json::Value = serde_json::from_slice(first.protected_wire()).unwrap();
+    let competing_id = OperationId::from_bytes([111; 32]);
+    wire["context"]["operation_id"] = serde_json::json!(competing_id);
+    let next = approved_terms_installation(wire);
+    consent_terms(&r, &next).await.unwrap();
+    let before = minima(&r).await;
+    assert_eq!(
+        submit_terms(&r, &next).await.err(),
+        Some(OperationError::StaleState)
+    );
+    assert_eq!(minima(&r).await, before);
+    let mut db = database(&r).await;
+    assert!(
+        codec::read(
+            &mut db,
+            r.enrollment.input(),
+            &r.fixture.crypto(),
+            competing_id
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    db.close().await.unwrap();
+    assert_eq!(
+        submit_terms(&r, &first).await.unwrap().attempt(),
+        pending.attempt()
+    );
+    balances(&r, 80, 5, 2, 3, 4).await;
+
+    let aborted = super::aborts::released(super::aborts::abort(&r, &pending).await.unwrap());
+    assert_eq!(
+        aborted.attempt().operation_id(),
+        pending.attempt().operation_id()
+    );
+    balances(&r, 80, 7, 0, 3, 5).await;
+    let after_abort = inventory_minimum(&r).await;
+    reopen_plain(&mut r).await;
+    let recovered = super::aborts::released(super::aborts::abort(&r, &pending).await.unwrap());
+    assert_eq!(recovered.attempt(), aborted.attempt());
+    assert_eq!(inventory_minimum(&r).await, after_abort);
+
+    let resumed = submit_terms(&r, &next).await.unwrap();
+    assert_eq!(resumed.attempt().operation_id(), competing_id);
+    assert_eq!(resumed.order_id(), pending.order_id());
+    balances(&r, 80, 5, 2, 3, 6).await;
+    let resumed_checkpoint = inventory_minimum(&r).await;
+    assert_eq!(
+        submit_terms(&r, &next).await.unwrap().attempt(),
+        resumed.attempt()
+    );
+    assert_eq!(inventory_minimum(&r).await, resumed_checkpoint);
+    let retained_installation = r
+        .store
+        .stock_agreement_installation(super::request(&r, &original).await, r.enrollment.proof())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained_installation.record_id(), existing.record_id());
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn positive_replacement_holds_only_the_delta_then_installs_through_original_signing_owner() {
     let r = Rig::new().await;
     seed(&r, "10").await;
