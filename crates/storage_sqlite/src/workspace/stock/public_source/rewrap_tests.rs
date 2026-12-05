@@ -358,7 +358,9 @@ async fn retained_rewrap_admission_requires_exact_original_and_consent_relations
 #[cfg(test)]
 #[tokio::test]
 async fn ordinary_outbox_refuses_retained_stock_signing_installation_and_transport_jobs() {
-    use crate::workspace::{StockClaimRequest, StockInstallationRequest, StockSnapshotRequest};
+    use crate::workspace::{
+        StockClaimRequest, StockInstallationRequest, StockSigningPlanRequest, StockSnapshotRequest,
+    };
 
     let (r, original, installed, outer) = setup(18).await;
     let first = committed_envelope(capture(&r, &original, &outer, None).await.unwrap());
@@ -368,7 +370,11 @@ async fn ordinary_outbox_refuses_retained_stock_signing_installation_and_transpo
     let operation = original.attempt().operation_id();
     let digest = original.attempt().command_digest();
     let recipient = outer.recipient();
-    let (outbox, _, outbox_proof) = ordinary_outbox(&r).await;
+    let (outbox, outbox_input, outbox_proof) = ordinary_outbox(&r).await;
+    let ordinary_binding = outbox
+        .authenticate(outbox_input.clone(), &outbox_proof)
+        .await
+        .unwrap();
     let copy = || {
         outbox_proof
             .with_secret(|secret| AttachmentProof::from_protected_input(secret))
@@ -391,7 +397,44 @@ async fn ordinary_outbox_refuses_retained_stock_signing_installation_and_transpo
     let read_installation =
         || StockInstallationRequest::new(r.binding.clone(), minimum, operation, digest);
     let observation = observed(&attempt, DeliveryOutcome::accepted(), None);
+    let signing_plan = StockSigningPlanRequest::new(
+        r.binding.clone(),
+        minimum,
+        candidate(&r, &original, 42).await,
+    )
+    .unwrap();
     let refusals = [
+        (
+            "bind signing intents",
+            outbox
+                .bind_stock_signing_intents(signing_plan, &outbox_proof)
+                .await
+                .err(),
+        ),
+        (
+            "claim signing attempt",
+            outbox
+                .claim_stock_signing_attempt(signing(), &outbox_proof)
+                .await
+                .err(),
+        ),
+        (
+            "install agreement",
+            outbox
+                .install_stock_agreement(read_installation(), &outbox_proof)
+                .await
+                .err(),
+        ),
+        (
+            "prepare fresh delivery",
+            outbox
+                .prepare_stock_delivery_attempt(
+                    delivery_request(&r, &original, &outer, 2).await,
+                    copy(),
+                )
+                .await
+                .err(),
+        ),
         (
             "signing plan",
             outbox
@@ -499,6 +542,13 @@ async fn ordinary_outbox_refuses_retained_stock_signing_installation_and_transpo
     for (job, result) in refusals {
         assert_eq!(result, Some(OperationError::UnsupportedOperation), "{job}");
     }
+    assert!(
+        outbox
+            .authenticate(outbox_input, &outbox_proof)
+            .await
+            .unwrap()
+            == ordinary_binding
+    );
 
     let owner_proof = r.enrollment.proof();
     let retained = r
@@ -530,6 +580,21 @@ async fn ordinary_outbox_refuses_retained_stock_signing_installation_and_transpo
     assert_eq!(retained.source(), Some(first));
     assert_eq!(retained.attempt_count(), 1);
     assert!(!retained.acceptance_satisfied().unwrap());
+    assert!(
+        r.store
+            .stock_delivery_attempt(
+                envelope(),
+                delivery_request(&r, &original, &outer, 2)
+                    .await
+                    .intent()
+                    .request_id()
+                    .clone(),
+                proof(&r),
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(inventory_minimum(&r).await, minimum);
     outbox.close().await.unwrap();
     r.store.close().await.unwrap();
