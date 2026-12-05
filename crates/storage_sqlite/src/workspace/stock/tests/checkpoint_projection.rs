@@ -124,6 +124,7 @@ async fn legacy_inventory_reconstructs_its_index_and_original_movement() {
 
 async fn verify_retained_inventory_projection(catalog: i64) {
     use inventory::checkpoint::authenticate_minimum;
+    use radroots_domain::AuthorityRef;
     use radroots_storage::inventory::{InventoryCheckpointRef, InventoryOutcome};
 
     let fixture = CryptoFixture::new();
@@ -255,6 +256,52 @@ async fn verify_retained_inventory_projection(catalog: i64) {
         .await,
         Err(OperationError::Workspace(WorkspaceError::StaleCheckpoint))
     ));
+    let other_authority = AuthorityRef::new(
+        ExecutorId::from_bytes([0xbc; 32]),
+        retained.authority().generation(),
+    );
+    assert_ne!(retained.authority(), other_authority);
+    let wrong_authority = InventoryCheckpointRef::from_host_metadata(
+        other_authority,
+        Sequence::new(0).unwrap(),
+        None,
+    )
+    .unwrap();
+    let future = InventoryCheckpointRef::from_host_metadata(
+        retained.authority(),
+        Sequence::new(retained.revision().get() + 1).unwrap(),
+        retained.head(),
+    )
+    .unwrap();
+    for (candidate, expected) in [
+        (wrong_authority, WorkspaceError::StaleAuthority),
+        (future, WorkspaceError::StaleCheckpoint),
+    ] {
+        assert!(
+            matches!(
+                authenticate_minimum(
+                    &mut connection,
+                    &input,
+                    &crypto,
+                    &binding,
+                    &authority,
+                    candidate,
+                )
+                .await,
+                Err(OperationError::Workspace(error)) if error == expected
+            ),
+            "catalog {catalog}"
+        );
+    }
+    inventory::verify_pool_projection_witnesses(
+        &mut connection,
+        &input,
+        &crypto,
+        &binding,
+        &authority,
+        receipt.pool(),
+    )
+    .await;
 
     for statement in [
         "UPDATE stock_operations SET grant_id=zeroblob(32)",

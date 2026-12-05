@@ -2,6 +2,66 @@
 use super::*;
 use radroots_domain::stock::StockTicks;
 
+pub(in crate::workspace::stock) async fn verify_pool_projection_witnesses(
+    connection: &mut SqliteConnection,
+    input: &AttachmentInput,
+    crypto: &WorkspaceCrypto,
+    binding: &WorkspaceBinding,
+    authority: &Authority,
+    original: PoolSnapshot,
+) {
+    let absent = PoolId::from_bytes([0xaf; 32]);
+    let unbacked = PoolSnapshot::new(
+        absent,
+        original.unit(),
+        original.balances(),
+        original.version(),
+    );
+    let stale = PoolSnapshot::new(
+        original.id(),
+        original.unit(),
+        original.balances(),
+        Sequence::new(0).unwrap(),
+    );
+    for (id, projected) in [(original.id(), Some(original)), (absent, None)] {
+        let witness =
+            authenticate_projection(connection, input, crypto, binding, authority, id, projected)
+                .await
+                .unwrap();
+        witness.confirm(connection).await.unwrap();
+    }
+    for (label, id, projection) in [
+        ("missing existing projection", original.id(), None),
+        ("stale existing projection", original.id(), Some(stale)),
+        ("unbacked projection", absent, Some(unbacked)),
+    ] {
+        assert!(
+            matches!(
+                authenticate_projection(
+                    connection, input, crypto, binding, authority, id, projection
+                )
+                .await,
+                Err(OperationError::RecoveryRequired)
+            ),
+            "{label}"
+        );
+    }
+    authenticate_projection(
+        connection,
+        input,
+        crypto,
+        binding,
+        authority,
+        original.id(),
+        Some(original),
+    )
+    .await
+    .unwrap()
+    .confirm(connection)
+    .await
+    .unwrap();
+}
+
 #[cfg(test)]
 pub(in crate::workspace::stock) async fn verify_retained_effects(
     connection: &mut SqliteConnection,
@@ -442,6 +502,15 @@ async fn final_inventory_read_requires_unchanged_operation_movement_and_pool_wit
         uncertain: &mut uncertain,
     };
     let access = turn.access(&binding, checkpoint, &proof).await.unwrap();
+    verify_pool_projection_witnesses(
+        turn.connection,
+        &input,
+        &crypto,
+        &binding,
+        &access.authority,
+        receipt.pool(),
+    )
+    .await;
     let retained = read_operation(turn.connection, &input, &crypto, &binding, operation)
         .await
         .unwrap()

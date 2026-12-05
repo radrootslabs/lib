@@ -1220,5 +1220,5 @@ fn chain_head(value: ChainInput<'_>) -> Result<CheckpointDigest, OperationError>
 mod retained_effects;
 #[cfg(test)]
 pub(in crate::workspace::stock) use retained_effects::{
-    verify_retained_effects, verify_retained_inventory_lineage,
+    verify_pool_projection_witnesses, verify_retained_effects, verify_retained_inventory_lineage,
 };
