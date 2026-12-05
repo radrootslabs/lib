@@ -1,7 +1,10 @@
 //! Signing, durable enqueue, delivery, and satisfaction orchestration.
 
 use core::num::{NonZeroU32, NonZeroU64};
-use radroots_event::admission::RawEvent;
+use radroots_event::{
+    admission::RawEvent,
+    contract::{RegistryVersion, registry_v8::PROFILE_METADATA_EDIT_CONTRACT_ID},
+};
 use radroots_event_codec::{
     authoring::AuthoredEventPlan,
     verify::{self, Nip01SignatureVerifier},
@@ -900,8 +903,19 @@ impl Engine {
             .decode()
             .map_err(map_storage_error)?
             .into_plan();
-        let contract_id = persisted_plan.body().contract().contract_id().as_str();
-        let admission = match outbound_admission(&event, contract_id, now) {
+        let authored_contract = persisted_plan.body().contract();
+        let wire_contract = match (
+            authored_contract.registry_version(),
+            authored_contract.contract_id().as_str(),
+        ) {
+            // V8 governs complete-profile authoring. The signed kind-0
+            // event is still a canonical profile metadata wire event.
+            (RegistryVersion::V8, PROFILE_METADATA_EDIT_CONTRACT_ID) => {
+                "radroots.profile.metadata.v1"
+            }
+            (_, contract_id) => contract_id,
+        };
+        let admission = match outbound_admission(&event, wire_contract, now) {
             Ok(admission) => admission,
             Err(error) => {
                 let failure = WorkFailure::new(
@@ -921,7 +935,7 @@ impl Engine {
             self.storage.as_ref(),
             admission,
             &event,
-            contract_id,
+            wire_contract,
             now,
             expected,
         )
