@@ -594,7 +594,7 @@ async fn capture_rechecks_original_claim_plan_root_and_grant_after_provider_io()
             StockEvidenceCapture::verify(r.binding.clone(), &report, &raw, None).unwrap();
         let provider = reopen(&mut r).await;
         let mut rawdb = database(&r).await;
-        provider.gate.arm(Direction::Wrap, r.authority_schema(), 0);
+        provider.gate.arm_root_seal(r.authority_schema());
         let mut pending = Box::pin(
             r.store
                 .capture_stock_signing_evidence(&evidence, r.enrollment.proof()),
@@ -603,7 +603,11 @@ async fn capture_rechecks_original_claim_plan_root_and_grant_after_provider_io()
         provider.gate.entered();
         sqlx::raw_sql(statement).execute(&mut rawdb).await.unwrap();
         provider.gate.release();
-        assert!(pending.await.is_err(), "{statement}");
+        assert_eq!(
+            pending.await.unwrap_err().code(),
+            "recovery_required",
+            "{statement}"
+        );
         evidence.with_json(|value| assert_eq!(value, raw));
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT count(*) FROM stock_operations WHERE family=5")

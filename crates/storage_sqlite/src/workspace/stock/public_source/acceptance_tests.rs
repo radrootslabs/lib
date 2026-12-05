@@ -1167,7 +1167,7 @@ async fn source_mapping_pool_order_and_grant_rows_are_rechecked_after_final_prov
         let request = request(&r, &command).await;
         let provider = reopen(&mut r).await;
         let mut raw = database(&r).await;
-        provider.gate.arm(Direction::Wrap, r.authority_schema(), 0);
+        provider.gate.arm_root_seal(r.authority_schema());
         let mut pending = Box::pin(
             r.store
                 .prepare_stock_acceptance(request, r.enrollment.proof()),
@@ -1195,14 +1195,15 @@ async fn source_mapping_pool_order_and_grant_rows_are_rechecked_after_final_prov
 
 #[tokio::test]
 async fn final_clock_recheck_refuses_expiry_and_rollback_after_protection_without_reserving() {
-    for at in [149, 230, 300] {
+    for at in [149, 152, 230, 300] {
         let mut r = Rig::new().await;
         seed(&r, "10").await;
         let command = command(&r, 90, true).await;
         consent(&r, &command).await;
         let request = request(&r, &command).await;
         let provider = reopen(&mut r).await;
-        provider.gate.arm(Direction::Wrap, r.authority_schema(), 0);
+        r.clock.0.store(155, Ordering::SeqCst);
+        provider.gate.arm_root_seal(r.authority_schema());
         let mut pending = Box::pin(
             r.store
                 .prepare_stock_acceptance(request, r.enrollment.proof()),
@@ -1215,7 +1216,7 @@ async fn final_clock_recheck_refuses_expiry_and_rollback_after_protection_withou
         assert_eq!(
             error.code(),
             match at {
-                149 => "workspace_unavailable",
+                149 | 152 => "workspace_unavailable",
                 230 => "deadline_exceeded",
                 _ => "grant_expired",
             }

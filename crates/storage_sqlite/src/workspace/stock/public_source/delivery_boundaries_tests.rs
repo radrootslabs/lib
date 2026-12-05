@@ -216,7 +216,7 @@ async fn fresh_delivery_rechecks_the_deadline_after_protecting_the_attempt() {
     let checkpoint = inventory_minimum(&r).await;
     r.clock.0.store(179, Ordering::SeqCst);
     let selected = request(&r, &original, &outer, 43).await;
-    provider.gate.arm(Direction::Wrap, r.authority_schema(), 0);
+    provider.gate.arm_root_seal(r.authority_schema());
     let mut pending = Box::pin(r.store.prepare_stock_delivery_attempt(selected, proof(&r)));
     assert!(futures::poll!(pending.as_mut()).is_pending());
     provider.gate.entered();

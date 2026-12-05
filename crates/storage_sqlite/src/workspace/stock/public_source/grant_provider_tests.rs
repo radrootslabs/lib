@@ -43,7 +43,7 @@ async fn grant_enrollment_rechecks_expiry_and_time_reversal_after_protection() {
         (160, WorkspaceError::GrantExpired),
     ] {
         r.clock.0.store(155, Ordering::SeqCst);
-        provider.gate.arm(Direction::Wrap, r.authority_schema(), 1);
+        provider.gate.arm_root_seal(r.authority_schema());
         let mut pending =
             Box::pin(
                 r.store
