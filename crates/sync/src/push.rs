@@ -28,7 +28,7 @@ use radroots_storage::{
         AuthoredDeliveryPlanId, AuthoredDeliveryState, DELIVERY_PLAN_ATTEMPTS_MAX,
         DeliveryAttemptOutcome,
     },
-    event::{AdmissionDisposition, EventAdmission},
+    event::{AdmissionDisposition, EventAdmission, EventSourceToken},
     journal::{IdempotencyKey, OperationInstanceId},
 };
 use radroots_transport::{
@@ -485,6 +485,26 @@ impl Engine {
 
     /// Claims and executes one prepared signing artifact.
     pub async fn sign_prepared(&self, request: PushRequest) -> Result<SigningRunReceipt, Error> {
+        self.sign_prepared_inner(request, None).await
+    }
+
+    /// Executes fresh signing only after checking the caller's canonical fence.
+    ///
+    /// Previously signed artifacts can replay at a changed fence. If source
+    /// truth changes during a signer call, its evidence is still retained.
+    pub async fn sign_prepared_at(
+        &self,
+        request: PushRequest,
+        expected: EventSourceToken,
+    ) -> Result<SigningRunReceipt, Error> {
+        self.sign_prepared_inner(request, Some(expected)).await
+    }
+
+    async fn sign_prepared_inner(
+        &self,
+        request: PushRequest,
+        expected: Option<EventSourceToken>,
+    ) -> Result<SigningRunReceipt, Error> {
         self.prepare_push(request.clone()).await?;
         let status = self
             .push_status(request.operation_id)
@@ -494,6 +514,7 @@ impl Engine {
             self.cancel_push(request.operation_id).await?;
             return Err(Error::SigningCancelled);
         }
+        let delivery_plan_id = status.delivery_plan().plan_id();
         let artifact = status.artifact;
         match artifact.signing_state() {
             SigningState::Signed => {
@@ -538,8 +559,22 @@ impl Engine {
             }
         }
 
+        if let Some(expected) = expected {
+            let authority = self
+                .storage
+                .authored_signing_authority(artifact.artifact_id(), delivery_plan_id)
+                .await
+                .map_err(map_push_source_error)?;
+            if authority.stopped() {
+                return Err(Error::SigningCancelled);
+            }
+            if authority.source() != expected {
+                return Err(Error::SourceEpochChanged);
+            }
+        }
         let signer_status = signer.status().await.map_err(|_| Error::SignerFailed)?;
         let replay_capability = signer_replay_capability(&signer_status)?;
+        self.require_push_source(expected).await?;
         let (claimed, fence) = self
             .claim_artifact(
                 artifact,
@@ -573,6 +608,59 @@ impl Engine {
         )
         .map_err(|_| Error::InvalidPushRequest)?;
 
+        if let Some(expected) = expected {
+            let authority = match self
+                .storage
+                .authored_signing_authority(claimed.artifact_id(), delivery_plan_id)
+                .await
+            {
+                Ok(authority) => authority,
+                Err(error) => {
+                    // The signer has not been called. Settle only the still-live
+                    // claim; the durable fence rejects a concurrent stop or owner.
+                    if let Ok(at) = self.clock.now_unix_ms()
+                        && signing_claim.matches_fence(
+                            fence.token(),
+                            fence.generation(),
+                            fence.row_revision(),
+                            at,
+                        )
+                    {
+                        let _ = self
+                            .defer_unstarted_signing(
+                                &claimed,
+                                fence,
+                                "signing_source_unavailable",
+                                at,
+                            )
+                            .await;
+                    }
+                    return Err(map_push_source_error(error));
+                }
+            };
+            if authority.stopped() || sign_request.cancellation_signal().is_cancelled() {
+                return Err(Error::SigningCancelled);
+            }
+            let at = self
+                .clock
+                .now_unix_ms()?
+                .max(authority.updated_at_unix_ms());
+            if authority.claim() != Some(&signing_claim)
+                || !signing_claim.matches_fence(
+                    fence.token(),
+                    fence.generation(),
+                    fence.row_revision(),
+                    at,
+                )
+            {
+                return Err(Error::WorkClaimConflict);
+            }
+            if authority.source() != expected {
+                self.defer_unstarted_signing(&claimed, fence, "signing_source_changed", at)
+                    .await?;
+                return Err(Error::SourceEpochChanged);
+            }
+        }
         let expected_request = sign_request.clone();
         let signer_result = match signer.sign_authored_evidence(sign_request).await {
             Ok(receipt) => {
@@ -740,6 +828,26 @@ impl Engine {
 
     /// Claims and executes local admission for one durably signed artifact.
     pub async fn admit_signed(&self, operation_id: SyncId) -> Result<AdmissionRunReceipt, Error> {
+        self.admit_signed_inner(operation_id, None).await
+    }
+
+    /// Admits a durably signed artifact at the caller's verified canonical fence.
+    ///
+    /// Previously recorded admission can replay at a changed fence. A fresh
+    /// write compares the token in the canonical provider's transaction.
+    pub async fn admit_signed_at(
+        &self,
+        operation_id: SyncId,
+        expected: EventSourceToken,
+    ) -> Result<AdmissionRunReceipt, Error> {
+        self.admit_signed_inner(operation_id, Some(expected)).await
+    }
+
+    async fn admit_signed_inner(
+        &self,
+        operation_id: SyncId,
+        expected: Option<EventSourceToken>,
+    ) -> Result<AdmissionRunReceipt, Error> {
         let status = self
             .push_status(operation_id)
             .await?
@@ -772,6 +880,7 @@ impl Engine {
         {
             return Err(Error::WorkClaimConflict);
         }
+        self.require_push_source(expected).await?;
         let (claimed, fence) = self
             .claim_artifact(
                 artifact,
@@ -814,6 +923,7 @@ impl Engine {
             &event,
             contract_id,
             now,
+            expected,
         )
         .await
         {
@@ -834,12 +944,21 @@ impl Engine {
                             .ok_or(Error::DeadlineOverflow)?,
                     )
                 };
+                let source_changed = expected.is_some()
+                    && matches!(
+                        error,
+                        radroots_storage::Error::SourceEpochChanged
+                            | radroots_storage::Error::SourceGenerationChanged
+                    );
+                let code = if source_changed {
+                    "admission_source_changed"
+                } else if terminal {
+                    "admission_conflict"
+                } else {
+                    "admission_storage_unavailable"
+                };
                 let failure = WorkFailure::new(
-                    if terminal {
-                        "admission_conflict"
-                    } else {
-                        "admission_storage_unavailable"
-                    },
+                    code,
                     WorkPhase::Admission,
                     if terminal {
                         FailureClass::Terminal
@@ -861,6 +980,7 @@ impl Engine {
                 .await?;
                 return Err(match error {
                     radroots_storage::Error::SpaceInsufficient => Error::StorageSpaceInsufficient,
+                    _ if source_changed => Error::SourceEpochChanged,
                     _ => Error::AdmissionFailed,
                 });
             }
@@ -888,6 +1008,46 @@ impl Engine {
             artifact: artifact.clone(),
             replay: false,
         })
+    }
+
+    async fn defer_unstarted_signing(
+        &self,
+        artifact: &AuthoredArtifact,
+        fence: WorkFence,
+        reason: &'static str,
+        at: u64,
+    ) -> Result<(), Error> {
+        let retry_at = at
+            .checked_add(WORK_RETRY_DELAY_MS)
+            .ok_or(Error::DeadlineOverflow)?;
+        let failure = WorkFailure::new(
+            reason,
+            WorkPhase::Signing,
+            FailureClass::Retryable,
+            Some(retry_at),
+            None,
+        )
+        .map_err(map_storage_error)?;
+        let retry = retry_schedule(artifact.signing_retry(), &failure, Some(retry_at))?;
+        self.apply_artifact_failure(artifact.artifact_id(), fence, failure, retry, at)
+            .await?;
+        Ok(())
+    }
+
+    async fn require_push_source(&self, expected: Option<EventSourceToken>) -> Result<(), Error> {
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        if self
+            .storage
+            .source_token()
+            .await
+            .map_err(map_push_source_error)?
+            != expected
+        {
+            return Err(Error::SourceEpochChanged);
+        }
+        Ok(())
     }
 
     async fn claim_artifact(
@@ -1257,6 +1417,14 @@ fn map_storage_error(error: radroots_storage::Error) -> Error {
         | radroots_storage::Error::OutboxPlanConflict
         | radroots_storage::Error::AtomicCommitConflict => Error::StorageConflict,
         _ => Error::StorageFailed,
+    }
+}
+
+fn map_push_source_error(error: radroots_storage::Error) -> Error {
+    match error {
+        radroots_storage::Error::SourceGenerationChanged
+        | radroots_storage::Error::SourceEpochChanged => Error::SourceEpochChanged,
+        other => map_storage_error(other),
     }
 }
 

@@ -5,7 +5,10 @@ mod visibility_index_tests;
 mod visibility_reads;
 #[cfg(test)]
 mod visibility_reads_tests;
-use radroots_event::SignedEvent;
+use radroots_event::{
+    SignedEvent,
+    envelope::event_head::{CurrentEventHead, EventHeadCoordinate},
+};
 use radroots_event_codec::Codec;
 use radroots_storage::{
     Error, EventStore,
@@ -18,7 +21,7 @@ use radroots_storage::{
     },
     status::{EventStoreHealth, EventStoreMode, EventStoreStatus},
 };
-use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
+use sqlx::{QueryBuilder, Row, Sqlite, SqliteExecutor, SqlitePool};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -49,6 +52,45 @@ struct StoredEventRow {
 }
 
 impl SqliteStorage {
+    pub(crate) async fn source_token_from<'connection>(
+        &self,
+        executor: impl SqliteExecutor<'connection>,
+    ) -> Result<EventSourceToken, Error> {
+        let epoch = sqlx::query_scalar::<_, i64>(
+            "SELECT mutation_epoch FROM radroots_runtime_source_generations
+             WHERE generation = ? AND state = 'active'",
+        )
+        .bind(self.generation.as_bytes().as_slice())
+        .fetch_optional(executor)
+        .await
+        .map_err(map_backend)?
+        .ok_or(Error::SourceGenerationChanged)?;
+        Ok(EventSourceToken::new(self.generation, u64_from_i64(epoch)?))
+    }
+
+    async fn admit_with_source(
+        &self,
+        admission: EventAdmission,
+        expected: Option<EventSourceToken>,
+    ) -> Result<AdmissionReceipt, Error> {
+        if self.mode == EventStoreMode::ReadOnly {
+            return Err(Error::BackendUnavailable);
+        }
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(map_backend)?;
+        if let Some(expected) = expected
+            && self.source_token_from(&mut *transaction).await? != expected
+        {
+            return Err(Error::SourceEpochChanged);
+        }
+        let receipt = self.admit_transaction(&mut transaction, admission).await?;
+        transaction.commit().await.map_err(map_backend)?;
+        Ok(receipt)
+    }
+
     #[allow(dead_code)] // Single-pool in-memory scaffold retained for focused backend tests.
     pub(crate) fn new(
         pool: SqlitePool,
@@ -428,21 +470,7 @@ impl EventStore for SqliteStorage {
     }
 
     fn source_token(&self) -> BoxFuture<'_, Result<EventSourceToken, Error>> {
-        Box::pin(async move {
-            let epoch = sqlx::query_scalar::<_, i64>(
-                "SELECT mutation_epoch FROM radroots_runtime_source_generations
-                 WHERE generation = ? AND state = 'active'",
-            )
-            .bind(self.generation.as_bytes().as_slice())
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(map_backend)?
-            .ok_or(Error::SourceGenerationChanged)?;
-            Ok(EventSourceToken::new(
-                self.generation,
-                u64::try_from(epoch).map_err(|_| Error::CorruptStoredEvent)?,
-            ))
-        })
+        Box::pin(self.source_token_from(&self.pool))
     }
 
     fn status(&self) -> BoxFuture<'_, Result<EventStoreStatus, Error>> {
@@ -455,19 +483,23 @@ impl EventStore for SqliteStorage {
     }
 
     fn admit(&self, admission: EventAdmission) -> BoxFuture<'_, Result<AdmissionReceipt, Error>> {
-        Box::pin(async move {
-            if self.mode == EventStoreMode::ReadOnly {
-                return Err(Error::BackendUnavailable);
-            }
-            let mut transaction = self
-                .pool
-                .begin_with("BEGIN IMMEDIATE")
-                .await
-                .map_err(map_backend)?;
-            let receipt = self.admit_transaction(&mut transaction, admission).await?;
-            transaction.commit().await.map_err(map_backend)?;
-            Ok(receipt)
-        })
+        Box::pin(self.admit_with_source(admission, None))
+    }
+
+    fn admit_at(
+        &self,
+        admission: EventAdmission,
+        expected: EventSourceToken,
+    ) -> BoxFuture<'_, Result<AdmissionReceipt, Error>> {
+        Box::pin(self.admit_with_source(admission, Some(expected)))
+    }
+
+    fn replaceable_head_at(
+        &self,
+        coordinate: EventHeadCoordinate,
+        expected: EventSourceToken,
+    ) -> BoxFuture<'_, Result<Option<CurrentEventHead>, Error>> {
+        Box::pin(self.indexed_replaceable_head(coordinate, expected))
     }
 
     fn query_raw(

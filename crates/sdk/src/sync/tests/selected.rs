@@ -1,4 +1,5 @@
 use super::*;
+use radroots_storage::EventStore;
 use radroots_transport::{
     DeliveryReceipt, DeliveryRequest, EventSink, SinkFailure,
     outcome::DeliveryOutcome,
@@ -80,7 +81,7 @@ async fn sdk_selected_delivery_preserves_subset_and_full_durable_request() {
         .build()
         .unwrap();
     let client = ClientBuilder::new()
-        .storage(storage)
+        .storage(storage.clone())
         .sync_engine(engine)
         .build()
         .unwrap();
@@ -119,9 +120,15 @@ async fn sdk_selected_delivery_preserves_subset_and_full_durable_request() {
     )
     .unwrap();
     let id = request.operation_id();
-    operations.submit_push(request).await.unwrap();
+    let fence = storage.source_token().await.unwrap();
+    operations.sign_prepared_at(request, fence).await.unwrap();
+    operations.admit_signed_at(id, fence).await.unwrap();
     let original = operations.push_status(id).await.unwrap().unwrap();
     let original_request = original.delivery_plan().request().unwrap();
+    assert_eq!(
+        operations.deliver_push_at(id, fence).await.unwrap_err(),
+        Error::SourceEpochChanged
+    );
     assert_eq!(
         operations
             .deliver_push_selected(

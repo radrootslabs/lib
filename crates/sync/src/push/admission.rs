@@ -2,7 +2,7 @@ use radroots_event::SignedEvent;
 use radroots_event::wire::{EventWireLimits, Nip01EventWire};
 use radroots_storage::{
     Error, EventStore,
-    event::{AdmissionReceipt, EventAdmission, EventQuery, EventQueryBounds},
+    event::{AdmissionReceipt, EventAdmission, EventQuery, EventQueryBounds, EventSourceToken},
 };
 
 use crate::policy::SyncStorage;
@@ -13,8 +13,9 @@ pub(super) async fn admit(
     original: &SignedEvent,
     contract_id: &str,
     observed_at_unix_ms: u64,
+    expected: Option<EventSourceToken>,
 ) -> Result<AdmissionReceipt, Error> {
-    match EventStore::admit(storage, admission).await {
+    match admit_to_source(storage, admission, expected).await {
         Err(Error::EventConflict) => {}
         result => return result,
     }
@@ -34,7 +35,18 @@ pub(super) async fn admit(
     }
     let canonical = super::outbound_admission(stored.event(), contract_id, observed_at_unix_ms)
         .map_err(|_| Error::EventConflict)?;
-    EventStore::admit(storage, canonical).await
+    admit_to_source(storage, canonical, expected).await
+}
+
+async fn admit_to_source(
+    storage: &dyn SyncStorage,
+    admission: EventAdmission,
+    expected: Option<EventSourceToken>,
+) -> Result<AdmissionReceipt, Error> {
+    match expected {
+        Some(expected) => storage.admit_at(admission, expected).await,
+        None => storage.admit(admission).await,
+    }
 }
 
 fn exact_wire(event: &SignedEvent) -> bool {

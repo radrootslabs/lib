@@ -4,11 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use radroots_event::{
     EventId, SignedEvent,
-    envelope::event_head::{
-        CurrentEventHead, EventHeadCandidateResult, EventHeadCoordinate, EventHeadDecision,
-        event_head_candidate_for_nip01_event, select_event_head,
+    envelope::{
+        EventKind, EventKindClass,
+        event_head::{
+            CurrentEventHead, EventHeadCandidateResult, EventHeadCoordinate, EventHeadDecision,
+            event_head_candidate_for_nip01_event, select_event_head,
+        },
+        kind::KIND_DELETION_REQUEST,
     },
-    envelope::kind::KIND_DELETION_REQUEST,
     id::Nip01Coordinate,
 };
 use sha2::{Digest, Sha256};
@@ -95,6 +98,21 @@ pub struct VisibilityEventMetadata {
     pub address_targets: BTreeSet<String>,
 }
 
+/// Shared provider key for the replaceable coordinate in the visibility index.
+#[doc(hidden)]
+pub fn replaceable_head_key(coordinate: &EventHeadCoordinate) -> Result<[u8; 37], Error> {
+    let EventHeadCoordinate::Replaceable { kind, pubkey } = coordinate else {
+        return Err(Error::InvalidReplaceableEventCoordinate);
+    };
+    if EventKind::new(*kind).class() != EventKindClass::Replaceable {
+        return Err(Error::InvalidReplaceableEventCoordinate);
+    }
+    let mut key = [0; 37];
+    key[1..5].copy_from_slice(&kind.to_be_bytes());
+    key[5..].copy_from_slice(pubkey.as_bytes());
+    Ok(key)
+}
+
 impl VisibilityEventMetadata {
     #[doc(hidden)]
     pub fn from_event(event: &SignedEvent, stage: AdmissionStage) -> Result<Self, Error> {
@@ -104,24 +122,25 @@ impl VisibilityEventMetadata {
         } else {
             match event_head_candidate_for_nip01_event(envelope) {
                 EventHeadCandidateResult::Candidate(candidate) => {
-                    let mut key = Vec::new();
-                    match candidate.coordinate {
-                        EventHeadCoordinate::Replaceable { kind, pubkey } => {
-                            key.push(0);
-                            key.extend_from_slice(&kind.to_be_bytes());
-                            key.extend_from_slice(pubkey.as_bytes());
+                    let key = match &candidate.coordinate {
+                        EventHeadCoordinate::Replaceable { .. } => {
+                            replaceable_head_key(&candidate.coordinate)
+                                .map_err(|_| Error::CorruptStoredEvent)?
+                                .to_vec()
                         }
                         EventHeadCoordinate::Addressable {
                             kind,
                             pubkey,
                             d_tag,
                         } => {
+                            let mut key = Vec::new();
                             key.push(1);
                             key.extend_from_slice(&kind.to_be_bytes());
                             key.extend_from_slice(pubkey.as_bytes());
                             key.extend_from_slice(d_tag.as_bytes());
+                            key
                         }
-                    }
+                    };
                     (Some(key), false)
                 }
                 EventHeadCandidateResult::NotHeadSelected => (None, false),

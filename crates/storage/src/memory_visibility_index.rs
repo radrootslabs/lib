@@ -7,6 +7,7 @@ use crate::{
         VisibilityIndexProgress,
     },
 };
+use radroots_event::envelope::event_head::{CurrentEventHead, EventHeadCoordinate};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Default)]
@@ -50,6 +51,22 @@ impl Index {
             deletion_addresses: BTreeMap::new(),
             pending: BTreeSet::new(),
         }
+    }
+
+    pub(super) fn selected_head(
+        &self,
+        key: &[u8],
+        coordinate: EventHeadCoordinate,
+    ) -> Result<Option<CurrentEventHead>, Error> {
+        let Some(sequence) = self.heads.get(key) else {
+            return Ok(None);
+        };
+        let event = self.events.get(sequence).ok_or(Error::CorruptStoredEvent)?;
+        Ok(Some(CurrentEventHead {
+            coordinate,
+            event_id: event.event_id,
+            created_at: event.created_at,
+        }))
     }
 
     fn refresh(&mut self, position: u64) {

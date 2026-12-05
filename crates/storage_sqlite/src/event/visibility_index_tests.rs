@@ -1,6 +1,6 @@
 use super::tests::{observed, signed_event_with, unprepared_store as store, verified, visible};
 use super::*;
-use radroots_storage::event::VisibilityIndexBounds;
+use radroots_storage::{event::VisibilityIndexBounds, memory::MemoryStorage};
 
 fn generation() -> SourceGeneration {
     SourceGeneration::new([81; 32]).unwrap()
@@ -18,7 +18,7 @@ fn admitted(event: SignedEvent) -> EventAdmission {
     EventAdmission::visible(observed(event.clone(), 100, None), visible(&event)).unwrap()
 }
 
-async fn finish(storage: &SqliteStorage) {
+async fn finish(storage: &dyn EventStore) {
     for _ in 0..100 {
         if storage
             .maintain_visibility(bounds(2))
@@ -30,6 +30,260 @@ async fn finish(storage: &SqliteStorage) {
         }
     }
     panic!("bounded fixture index did not finish");
+}
+
+fn profile_coordinate(event: &SignedEvent) -> EventHeadCoordinate {
+    EventHeadCoordinate::Replaceable {
+        kind: 0,
+        pubkey: *event.envelope().author(),
+    }
+}
+
+#[tokio::test]
+async fn replaceable_head_fence_keeps_empty_verified_and_deleted_heads_distinct() {
+    let sqlite = store(generation()).await;
+    let memory = MemoryStorage::new(generation());
+    let old = profile("old", 10);
+    let tie_a = profile("tie A", 20);
+    let tie_b = profile("tie B", 20);
+    let winner = if tie_a.id() < tie_b.id() {
+        &tie_a
+    } else {
+        &tie_b
+    };
+    let coordinate = profile_coordinate(&old);
+    let token = sqlite.source_token().await.unwrap();
+    assert_eq!(
+        sqlite.replaceable_head_at(coordinate.clone(), token).await,
+        Err(Error::VisibilityRebuilding)
+    );
+
+    for storage in [&sqlite as &dyn EventStore, &memory] {
+        let initial = storage.source_token().await.unwrap();
+        finish(storage).await;
+        assert_eq!(
+            storage
+                .replaceable_head_at(coordinate.clone(), initial)
+                .await,
+            Ok(None)
+        );
+        let invalid = EventHeadCoordinate::Replaceable {
+            kind: 1,
+            pubkey: *old.envelope().author(),
+        };
+        assert_eq!(
+            storage.replaceable_head_at(invalid, initial).await,
+            Err(Error::InvalidReplaceableEventCoordinate)
+        );
+        let wrong =
+            EventSourceToken::new(SourceGeneration::new([79; 32]).unwrap(), initial.epoch());
+        assert_eq!(
+            storage.replaceable_head_at(coordinate.clone(), wrong).await,
+            Err(Error::SourceEpochChanged)
+        );
+
+        storage.admit(raw(profile("raw only", 999))).await.unwrap();
+        finish(storage).await;
+        let current = storage.source_token().await.unwrap();
+        assert_eq!(
+            storage
+                .replaceable_head_at(coordinate.clone(), current)
+                .await,
+            Ok(None)
+        );
+        for event in [&old, &tie_b, &tie_a] {
+            storage.admit(admitted(event.clone())).await.unwrap();
+        }
+        finish(storage).await;
+        assert_eq!(
+            storage
+                .replaceable_head_at(coordinate.clone(), current)
+                .await,
+            Err(Error::SourceEpochChanged)
+        );
+        let current = storage.source_token().await.unwrap();
+        let selected = CurrentEventHead {
+            coordinate: coordinate.clone(),
+            event_id: *winner.id(),
+            created_at: 20,
+        };
+        let query =
+            EventQuery::for_ids(EventQueryBounds::first(1).unwrap(), vec![*winner.id()]).unwrap();
+        assert_eq!(
+            storage
+                .replaceable_head_at(coordinate.clone(), current)
+                .await,
+            Ok(Some(selected.clone()))
+        );
+        assert_eq!(
+            storage
+                .query_visible_at(query.clone(), current)
+                .await
+                .unwrap()
+                .items()
+                .len(),
+            1
+        );
+
+        let delete = signed_event_with(
+            "delete",
+            false,
+            30,
+            5,
+            vec![vec!["e".to_owned(), winner.id().to_hex()]],
+        );
+        storage.admit(admitted(delete)).await.unwrap();
+        finish(storage).await;
+        let current = storage.source_token().await.unwrap();
+        assert_eq!(
+            storage
+                .replaceable_head_at(coordinate.clone(), current)
+                .await,
+            Ok(Some(selected))
+        );
+        assert!(
+            storage
+                .query_visible_at(query, current)
+                .await
+                .unwrap()
+                .items()
+                .is_empty()
+        );
+
+        let unsupported = profile("verified only", 40);
+        storage
+            .admit(
+                EventAdmission::verified(
+                    observed(unsupported.clone(), 100, None),
+                    verified(&unsupported),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        finish(storage).await;
+        let current = storage.source_token().await.unwrap();
+        let unsupported_id = *unsupported.id();
+        assert_eq!(
+            storage
+                .replaceable_head_at(coordinate.clone(), current)
+                .await,
+            Ok(Some(CurrentEventHead {
+                coordinate: coordinate.clone(),
+                event_id: unsupported_id,
+                created_at: 40,
+            }))
+        );
+        let query =
+            EventQuery::for_ids(EventQueryBounds::first(1).unwrap(), vec![unsupported_id]).unwrap();
+        assert!(
+            storage
+                .query_visible_at(query, current)
+                .await
+                .unwrap()
+                .items()
+                .is_empty()
+        );
+    }
+
+    sqlite.work.take();
+    let current = sqlite.source_token().await.unwrap();
+    assert!(
+        sqlite
+            .replaceable_head_at(coordinate.clone(), current)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let work = sqlite.work.take();
+    assert_eq!(work.aggregate_rows_returned, 1);
+    assert_eq!(work.key_requests, 1);
+    assert_eq!(work.key_rows_returned, 1);
+    assert_eq!(work.codec_inputs, 0);
+    assert_eq!(work.materialization_requests, 0);
+    let key = radroots_storage::event::replaceable_head_key(&coordinate).unwrap();
+    let sql = sqlite.work.template(work::Read::Keys);
+    let mut explain = QueryBuilder::<Sqlite>::new("EXPLAIN QUERY PLAN ");
+    explain.push(sql);
+    let plans: Vec<String> = explain
+        .build()
+        .bind(generation().as_bytes().as_slice())
+        .bind(key.as_slice())
+        .fetch_all(&sqlite.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get("detail"))
+        .collect();
+    assert!(
+        plans
+            .iter()
+            .any(|line| line.contains("SEARCH head USING PRIMARY KEY")),
+        "{plans:?}"
+    );
+    assert!(
+        plans
+            .iter()
+            .any(|line| line.contains("SEARCH metadata USING PRIMARY KEY")),
+        "{plans:?}"
+    );
+    assert!(
+        plans
+            .iter()
+            .all(|line| !line.contains("SCAN ") && !line.contains("USE TEMP B-TREE")),
+        "{plans:?}"
+    );
+}
+
+#[tokio::test]
+async fn conditional_admission_serializes_writers_and_replays_without_advancing_source() {
+    let sqlite = store(generation()).await;
+    let memory = MemoryStorage::new(generation());
+    let first = profile("first candidate", 10);
+    let second = profile("second candidate", 11);
+    for storage in [&sqlite as &dyn EventStore, &memory] {
+        let token = storage.source_token().await.unwrap();
+        let wrong = EventSourceToken::new(SourceGeneration::new([79; 32]).unwrap(), token.epoch());
+        assert_eq!(
+            storage.admit_at(admitted(first.clone()), wrong).await,
+            Err(Error::SourceEpochChanged)
+        );
+        let (a, b) = tokio::join!(
+            storage.admit_at(admitted(first.clone()), token),
+            storage.admit_at(admitted(second.clone()), token),
+        );
+        let (receipt, winner, loser) = match (a, b) {
+            (Ok(receipt), Err(Error::SourceEpochChanged)) => (receipt, &first, &second),
+            (Err(Error::SourceEpochChanged), Ok(receipt)) => (receipt, &second, &first),
+            other => panic!("one writer must win the source fence: {other:?}"),
+        };
+        assert_eq!(receipt.disposition(), AdmissionDisposition::Inserted);
+        assert_eq!(receipt.event_id(), winner.id());
+        let next = storage.source_token().await.unwrap();
+        assert_eq!(next.epoch(), token.epoch() + 1);
+        let observed_later = EventAdmission::raw(observed(winner.clone(), 101, None));
+        assert_eq!(
+            storage.admit_at(observed_later, token).await,
+            Err(Error::SourceEpochChanged)
+        );
+        let bounds = EventQueryBounds::first(5).unwrap();
+        let provenance = storage
+            .query_provenance(*winner.id(), bounds)
+            .await
+            .unwrap();
+        assert_eq!(provenance.items().len(), 1);
+        assert_eq!(
+            storage.query_provenance(*loser.id(), bounds).await,
+            Err(Error::EventNotFound)
+        );
+        let replay = storage
+            .admit_at(admitted(winner.clone()), next)
+            .await
+            .unwrap();
+        assert_eq!(replay.disposition(), AdmissionDisposition::Duplicate);
+        assert_eq!(receipt.position(), replay.position());
+        assert_eq!(storage.source_token().await.unwrap(), next);
+    }
 }
 
 async fn indexed_visible(storage: &SqliteStorage) -> Vec<EventId> {

@@ -9,7 +9,10 @@ mod visibility_index;
 #[path = "memory_mutation_tests.rs"]
 mod mutation_tests;
 
-use radroots_event::EventId;
+use radroots_event::{
+    EventId,
+    envelope::event_head::{CurrentEventHead, EventHeadCoordinate},
+};
 use radroots_protocol::runtime::v1::OperationId;
 use radroots_transport::{BoxFuture, source::EventProvenance};
 use std::sync::{Mutex, MutexGuard};
@@ -23,9 +26,9 @@ use crate::{
     authored::{AdmissionState, FailureClass, WorkFailure, WorkPhase},
     authored_atomic::{
         AuthoredAtomicCommand, AuthoredAtomicOutcome, AuthoredAtomicReceipt, AuthoredAtomicStorage,
-        AuthoredWorkTarget, CancelAuthoredTarget, ClaimAuthoredTarget,
+        AuthoredSigningAuthority, AuthoredWorkTarget, CancelAuthoredTarget, ClaimAuthoredTarget,
     },
-    authored_delivery::DeliveryAttemptOutcome,
+    authored_delivery::{AuthoredDeliveryHistory, AuthoredDeliveryPlanId, DeliveryAttemptOutcome},
     authored_draft::{
         AUTHORED_DRAFT_QUERY_LIMIT_MAX, AuthoredDraft, AuthoredDraftId, AuthoredDraftRevision,
         AuthoredDraftStore, DraftAppendDisposition, DraftAppendReceipt,
@@ -39,7 +42,7 @@ use crate::{
         EventPosition, EventQuery, EventQueryBounds, EventSequence, EventSourceToken,
         SourceGeneration, StoredEventProvenance, StoredRawEvent, StoredVerifiedEvent,
         StoredVisibleEvent, VisibilityEvaluation, VisibilityInput, VisibilitySnapshot,
-        evaluate_visibility,
+        evaluate_visibility, replaceable_head_key,
     },
     journal::{
         IdempotencyKey, JournalStage, JournalTransition, OperationInstanceId, OperationRecord,
@@ -215,6 +218,24 @@ impl MemoryStorage {
         Ok((selected, next))
     }
 
+    fn source_token_locked(&self, state: &State) -> EventSourceToken {
+        EventSourceToken::new(self.generation, state.event_mutation_epoch)
+    }
+
+    fn require_visibility(
+        &self,
+        state: &State,
+        expected: Option<EventSourceToken>,
+    ) -> Result<(), Error> {
+        if expected.is_some_and(|token| token != self.source_token_locked(state)) {
+            return Err(Error::SourceEpochChanged);
+        }
+        if !state.visibility_index.ready {
+            return Err(Error::VisibilityRebuilding);
+        }
+        Ok(())
+    }
+
     fn visible_page_locked(
         &self,
         state: &State,
@@ -228,14 +249,7 @@ impl MemoryStorage {
         {
             return Err(Error::SourceGenerationChanged);
         }
-        if expected.is_some_and(|token| {
-            token != EventSourceToken::new(self.generation, state.event_mutation_epoch)
-        }) {
-            return Err(Error::SourceEpochChanged);
-        }
-        if !state.visibility_index.ready {
-            return Err(Error::VisibilityRebuilding);
-        }
+        self.require_visibility(state, expected)?;
         let after = query
             .bounds()
             .cursor()
@@ -579,10 +593,7 @@ impl EventStore for MemoryStorage {
     fn source_token(&self) -> BoxFuture<'_, Result<EventSourceToken, Error>> {
         Box::pin(async move {
             let state = self.state()?;
-            Ok(EventSourceToken::new(
-                self.generation,
-                state.event_mutation_epoch,
-            ))
+            Ok(self.source_token_locked(&state))
         })
     }
 
@@ -608,6 +619,33 @@ impl EventStore for MemoryStorage {
         Box::pin(async move {
             let mut state = self.state()?;
             self.admit_locked(&mut state, admission)
+        })
+    }
+
+    fn admit_at(
+        &self,
+        admission: EventAdmission,
+        expected: EventSourceToken,
+    ) -> BoxFuture<'_, Result<AdmissionReceipt, Error>> {
+        Box::pin(async move {
+            let mut state = self.state()?;
+            if self.source_token_locked(&state) != expected {
+                return Err(Error::SourceEpochChanged);
+            }
+            self.admit_locked(&mut state, admission)
+        })
+    }
+
+    fn replaceable_head_at(
+        &self,
+        coordinate: EventHeadCoordinate,
+        expected: EventSourceToken,
+    ) -> BoxFuture<'_, Result<Option<CurrentEventHead>, Error>> {
+        Box::pin(async move {
+            let key = replaceable_head_key(&coordinate)?;
+            let state = self.state()?;
+            self.require_visibility(&state, Some(expected))?;
+            state.visibility_index.selected_head(&key, coordinate)
         })
     }
 
@@ -1805,6 +1843,39 @@ fn prepare_authored_memory(
 }
 
 impl AuthoredAtomicStorage for MemoryStorage {
+    fn authored_signing_authority(
+        &self,
+        artifact_id: crate::authored::AuthoredArtifactId,
+        plan_id: AuthoredDeliveryPlanId,
+    ) -> BoxFuture<'_, Result<AuthoredSigningAuthority, Error>> {
+        Box::pin(async move {
+            let state = self.state()?;
+            let artifact = state
+                .authored_artifacts
+                .iter()
+                .find(|artifact| artifact.artifact_id() == artifact_id)
+                .ok_or(Error::InvalidAuthoredArtifact)?;
+            let plan = state
+                .authored_delivery_plans
+                .iter()
+                .find(|plan| plan.plan_id() == plan_id)
+                .ok_or(Error::InvalidAuthoredDeliveryPlan)?;
+            AuthoredSigningAuthority::from_durable(self.source_token_locked(&state), artifact, plan)
+        })
+    }
+
+    fn authored_delivery_history_with_source(
+        &self,
+        plan_id: AuthoredDeliveryPlanId,
+    ) -> BoxFuture<'_, Result<(AuthoredDeliveryHistory, EventSourceToken), Error>> {
+        Box::pin(async move {
+            let state = self.state()?;
+            let history = delivery_history::history(&state, plan_id)?
+                .ok_or(Error::InvalidAuthoredDeliveryPlan)?;
+            Ok((history, self.source_token_locked(&state)))
+        })
+    }
+
     fn authored_delivery_history(
         &self,
         plan_id: crate::authored_delivery::AuthoredDeliveryPlanId,

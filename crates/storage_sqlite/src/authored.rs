@@ -13,12 +13,14 @@ use radroots_storage::{
     },
     authored_atomic::{
         AuthoredAtomicCommand, AuthoredAtomicOutcome, AuthoredAtomicReceipt, AuthoredAtomicStorage,
-        AuthoredWorkTarget, CancelAuthoredTarget, ClaimAuthoredTarget, WorkFence,
+        AuthoredSigningAuthority, AuthoredWorkTarget, CancelAuthoredTarget, ClaimAuthoredTarget,
+        WorkFence,
     },
     authored_delivery::{
-        AuthoredDeliveryPlan, AuthoredDeliveryPlanId, AuthoredDeliveryState, DeliveryAttemptOutcome,
+        AuthoredDeliveryHistory, AuthoredDeliveryPlan, AuthoredDeliveryPlanId,
+        AuthoredDeliveryState, DeliveryAttemptOutcome,
     },
-    event::BoxFuture,
+    event::{BoxFuture, EventSourceToken},
     journal::OperationInstanceId,
 };
 use radroots_transport::{SinkFailure, outcome::Retryability, policy::SatisfactionState};
@@ -33,6 +35,36 @@ struct ReceiptSnapshot {
 }
 
 impl AuthoredAtomicStorage for SqliteStorage {
+    fn authored_signing_authority(
+        &self,
+        artifact_id: AuthoredArtifactId,
+        plan_id: AuthoredDeliveryPlanId,
+    ) -> BoxFuture<'_, Result<AuthoredSigningAuthority, Error>> {
+        Box::pin(async move {
+            let mut transaction = self.pool().begin().await.map_err(map_backend)?;
+            let source = self.source_token_from(&mut *transaction).await?;
+            let artifact = load_artifact_tx(&mut transaction, artifact_id).await?;
+            let plan = load_plan_tx(&mut transaction, plan_id).await?;
+            transaction.rollback().await.map_err(map_backend)?;
+            AuthoredSigningAuthority::from_durable(source, &artifact, &plan)
+        })
+    }
+
+    fn authored_delivery_history_with_source(
+        &self,
+        plan_id: AuthoredDeliveryPlanId,
+    ) -> BoxFuture<'_, Result<(AuthoredDeliveryHistory, EventSourceToken), Error>> {
+        Box::pin(async move {
+            let mut transaction = self.pool().begin().await.map_err(map_backend)?;
+            let source = self.source_token_from(&mut *transaction).await?;
+            let history = delivery_reconciliation::history(&mut transaction, plan_id)
+                .await?
+                .ok_or(Error::InvalidAuthoredDeliveryPlan)?;
+            transaction.rollback().await.map_err(map_backend)?;
+            Ok((history, source))
+        })
+    }
+
     fn authored_delivery_history(
         &self,
         plan_id: AuthoredDeliveryPlanId,

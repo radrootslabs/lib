@@ -2,6 +2,28 @@ schema_version = 1
 architecture_id = "radroots.crates.release.v1"
 
 [[deviation]]
+id = "RCRV1-DEV-060"
+date = "2026-12-05"
+status = "active"
+approval = "The owner authorized necessary in-scope Radroots Tera alignment repairs, prospective contract changes, verified commits and normal source pushes."
+affected_steps = ["050", "060", "070", "130", "140"]
+spec_anchors = ["contracts/crates/release_v1/radroots_crates_release_v1.toml#package.radroots_storage", "contracts/crates/release_v1/radroots_crates_release_v1.toml#package.radroots_storage_sqlite", "contracts/crates/release_v1/radroots_crates_release_v1.toml#package.radroots_sync", "contracts/crates/release_v1/radroots_crates_release_v1.toml#package.radroots_sdk"]
+source_evidence = [
+  "The profile edit codec requires the real selected baseline. Public visibility reads can test a known identifier, while an empty page cannot distinguish an absent replaceable head from a verified unsupported or deleted head.",
+  "The selected replaceable head is already indexed in Memory and SQLite. Local authored admission currently runs in a separate operation after a caller observes canonical source.",
+  "The canonical event epoch tracks event changes. Durable stops and claim changes belong to authored state. Guarded signing and delivery require both in the same pre-effect observation.",
+]
+replacement_action = "Expose bounded selected replaceable-head lookup under the canonical source token and conditional event admission under the same semantic fence. Carry fresh-effect fencing through the existing Sync and SDK path. Keep unconditional admission, first canonical wire identity, existing signing artifacts and retained delivery facts."
+verification = [
+  "Execute exact head absence, ties, unsupported and deleted winners, stale tokens and accepted conditional admission against both owning providers.",
+  "Execute stale and successful guarded Sync effects, durable replay and SDK forwarding through the current ordinary package and portable lanes. Review the exact generated public API surfaces and keep required independent source acceptance.",
+  "Exercise a stop, lease expiry, read failure and late delivery facts at the guarded provider snapshot.",
+]
+unresolved_risk = "Application baseline capture, actual media proof, explicit edits and exact consumer adoption remain separate application and integration work."
+normative_architecture_change = false
+adr_required = false
+
+[[deviation]]
 id = "RCRV1-DEV-059"
 date = "2026-12-05"
 status = "active"

@@ -26,6 +26,7 @@ pub enum Error {
     EmptyEventQueryIds,
     TooManyEventQueryIds,
     DuplicateEventQueryId,
+    InvalidReplaceableEventCoordinate,
     AdmissionEventMismatch,
     AdmissionRegression,
     EventConflict,
@@ -168,6 +169,9 @@ impl fmt::Display for Error {
             Self::EmptyEventQueryIds => "storage event id query is empty",
             Self::TooManyEventQueryIds => "storage event id query exceeds its limit",
             Self::DuplicateEventQueryId => "storage event id query contains a duplicate",
+            Self::InvalidReplaceableEventCoordinate => {
+                "storage replaceable event coordinate is invalid"
+            }
             Self::AdmissionEventMismatch => "storage admission event identities do not match",
             Self::AdmissionRegression => "storage admission cannot regress event state",
             Self::EventConflict => "storage contains conflicting data for the event id",
@@ -333,6 +337,7 @@ mod tests {
             EmptyEventQueryIds,
             TooManyEventQueryIds,
             DuplicateEventQueryId,
+            InvalidReplaceableEventCoordinate,
             AdmissionEventMismatch,
             AdmissionRegression,
             EventConflict,

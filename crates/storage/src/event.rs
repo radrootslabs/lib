@@ -1,7 +1,11 @@
 //! Canonical event persistence contracts.
 
 pub use radroots_event::EventId;
-use radroots_event::{SignedEvent, VerifiedEvent, admission::VisibleEvent};
+use radroots_event::{
+    SignedEvent, VerifiedEvent,
+    admission::VisibleEvent,
+    envelope::event_head::{CurrentEventHead, EventHeadCoordinate},
+};
 pub use radroots_transport::BoxFuture;
 use radroots_transport::{
     TransportId,
@@ -16,6 +20,8 @@ mod visibility;
 mod visibility_index;
 #[doc(hidden)]
 pub use visibility::VisibilityEventMetadata;
+#[doc(hidden)]
+pub use visibility::replaceable_head_key;
 #[doc(hidden)]
 pub use visibility::{VisibilityEvaluation, VisibilityInput, evaluate_visibility};
 pub use visibility_index::{VisibilityIndexBounds, VisibilityIndexProgress};
@@ -654,6 +660,31 @@ pub trait EventStore: radroots_transport::host::HostBound {
 
     /// Durably admits or advances one canonical event observation.
     fn admit(&self, admission: EventAdmission) -> BoxFuture<'_, Result<AdmissionReceipt, Error>>;
+
+    /// Admits one observation only if the expected canonical source fence still matches.
+    ///
+    /// The comparison and mutation share one write transaction. A mismatch
+    /// returns [`Error::SourceEpochChanged`] without changing events or provenance.
+    fn admit_at(
+        &self,
+        _admission: EventAdmission,
+        _expected: EventSourceToken,
+    ) -> BoxFuture<'_, Result<AdmissionReceipt, Error>> {
+        Box::pin(async { Err(Error::BackendUnavailable) })
+    }
+
+    /// Reads the selected replaceable head from a ready index at the expected fence.
+    ///
+    /// A selected head can be unsupported or suppressed. Use
+    /// [`Self::query_visible_at`] at the same fence to inspect its admitted
+    /// payload. An empty result means that no verified head has been selected.
+    fn replaceable_head_at(
+        &self,
+        _coordinate: EventHeadCoordinate,
+        _expected: EventSourceToken,
+    ) -> BoxFuture<'_, Result<Option<CurrentEventHead>, Error>> {
+        Box::pin(async { Err(Error::BackendUnavailable) })
+    }
 
     /// Queries retained raw events.
     fn query_raw(

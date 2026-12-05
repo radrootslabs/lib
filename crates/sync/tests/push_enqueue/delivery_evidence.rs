@@ -80,6 +80,74 @@ fn accept((request, sender): Pending) -> DeliveryReceipt {
 }
 
 #[test]
+fn guarded_delivery_reconciles_facts_arriving_with_a_changed_canonical_source() {
+    let storage = Arc::new(FaultStorage::new(191));
+    let clock = Arc::new(TestClock(AtomicU64::new(1_800_000_200_000)));
+    let sink = Arc::new(HeldSink::default());
+    let signer = Arc::new(MockSigner::new(SignBehavior::Success {
+        completed_at_unix_ms: 1_800_000_200_500,
+    }));
+    let engine = Arc::new(
+        Engine::builder(
+            storage.clone(),
+            clock.clone(),
+            Arc::new(TestIds(AtomicU64::new(10))),
+            DeadlinePolicy::new(10_000, 10_000, 10_000).unwrap(),
+        )
+        .sink(sink.clone())
+        .signer(signer)
+        .build()
+        .unwrap(),
+    );
+    let push = request(191, "wss://relay.example");
+    let id = push.operation_id();
+    execute_to_admitted(&engine, &push);
+    let source = block_on(storage.source_token()).unwrap();
+    let first_worker = engine.clone();
+    let mut first = Box::pin(async move { first_worker.deliver_push(id).await });
+    assert!(
+        first
+            .poll_unpin(&mut std::task::Context::from_waker(noop_waker_ref()))
+            .is_pending()
+    );
+    let pending = sink.take();
+    let claimed = block_on(engine.push_status(id)).unwrap().unwrap();
+    let expires = claimed
+        .delivery_plan()
+        .claim_evidence()
+        .unwrap()
+        .expires_at_unix_ms();
+    clock.0.store(expires, Ordering::Relaxed);
+
+    let backend = storage.inner.clone();
+    let mutation = unrelated_canonical_admission();
+    *storage.before_effect_snapshot.lock().unwrap() = Some((
+        1,
+        Box::new(move || {
+            Box::pin(async move {
+                accept(pending);
+                let late = first.await.unwrap();
+                assert_eq!(late.plan().attempt_count(), 0);
+                assert_eq!(late.plan().pending_delivery_facts().count(), 1);
+                backend.admit(mutation).await?;
+                Ok(())
+            })
+        }),
+    ));
+
+    let receipt = block_on(engine.deliver_push_at(id, source)).unwrap();
+    assert!(receipt.is_replay());
+    assert_eq!(receipt.plan().state(), AuthoredDeliveryState::Satisfied);
+    assert_eq!(receipt.plan().attempt_count(), 1);
+    assert_eq!(receipt.plan().pending_delivery_facts().count(), 0);
+    assert_eq!(sink.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        block_on(storage.source_token()).unwrap().epoch(),
+        source.epoch() + 1
+    );
+}
+
+#[test]
 fn capacity_delivery_receipt_failure_retains_claim_and_known_or_unknown_effects() {
     for after in [false, true] {
         let storage = Arc::new(FaultStorage::new(185));
@@ -139,8 +207,13 @@ fn capacity_delivery_receipt_failure_retains_claim_and_known_or_unknown_effects(
                 storage.clone(),
                 Arc::new(TestClock(AtomicU64::new(expires_at))),
             );
-            let reconciled = block_on(recovery.deliver_push(push.operation_id())).unwrap();
+            let current = block_on(storage.source_token()).unwrap();
+            assert!(current.epoch() > 0);
+            let before_admission = EventSourceToken::new(current.generation(), 0);
+            let reconciled =
+                block_on(recovery.deliver_push_at(push.operation_id(), before_admission)).unwrap();
             assert_eq!(reconciled.plan().state(), AuthoredDeliveryState::Satisfied);
+            assert!(reconciled.is_replay());
         }
         assert_eq!(sink.calls.load(Ordering::Relaxed), 1);
         assert_eq!(signer.calls.load(Ordering::Relaxed), 1);

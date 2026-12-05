@@ -18,10 +18,14 @@ use crate::{
     atomic::{AtomicCommitDigest, AtomicCommitDisposition, AtomicCommitId},
     authored::{
         AdmissionState, AuthoredArtifact, AuthoredArtifactId, AuthoredOperation, RetrySchedule,
-        WorkFailure, WorkPhase,
+        SigningState, WorkClaim, WorkFailure, WorkPhase,
     },
-    authored_delivery::{AuthoredDeliveryPlan, AuthoredDeliveryPlanId, DeliveryAttemptOutcome},
+    authored_delivery::{
+        AuthoredDeliveryHistory, AuthoredDeliveryPlan, AuthoredDeliveryPlanId,
+        AuthoredDeliveryState, DeliveryAttemptOutcome,
+    },
     authored_draft_submission::PrepareFromDraft,
+    event::EventSourceToken,
     journal::OperationInstanceId,
 };
 
@@ -786,15 +790,83 @@ impl AuthoredAtomicOutcome {
     }
 }
 
+/// Canonical source and signing authority observed together by the provider.
+pub struct AuthoredSigningAuthority {
+    source: EventSourceToken,
+    claim: Option<WorkClaim>,
+    stopped: bool,
+    updated_at_unix_ms: u64,
+}
+
+impl AuthoredSigningAuthority {
+    /// Projects authoritative rows read with the source in one snapshot.
+    pub fn from_durable(
+        source: EventSourceToken,
+        artifact: &AuthoredArtifact,
+        plan: &AuthoredDeliveryPlan,
+    ) -> Result<Self, Error> {
+        if plan.artifact_id() != artifact.artifact_id() {
+            return Err(Error::AtomicWorkflowMismatch);
+        }
+        let stopped = artifact.signing_state() == SigningState::Cancelled
+            || plan.state() == AuthoredDeliveryState::Cancelled
+            || plan.stop_requested_at_unix_ms().is_some();
+        let claim = if stopped || plan.state().is_terminal() {
+            None
+        } else {
+            artifact.signing_claim().cloned()
+        };
+        Ok(Self {
+            source,
+            claim,
+            stopped,
+            updated_at_unix_ms: artifact.updated_at_unix_ms().max(plan.updated_at_unix_ms()),
+        })
+    }
+
+    pub const fn source(&self) -> EventSourceToken {
+        self.source
+    }
+
+    pub const fn claim(&self) -> Option<&WorkClaim> {
+        self.claim.as_ref()
+    }
+
+    pub const fn stopped(&self) -> bool {
+        self.stopped
+    }
+
+    pub const fn updated_at_unix_ms(&self) -> u64 {
+        self.updated_at_unix_ms
+    }
+}
+
 pub trait AuthoredAtomicStorage: radroots_transport::host::HostBound {
     /// Read exact issued-claim provenance; unsupported backends fail closed.
     fn authored_delivery_history(
         &self,
         _plan_id: AuthoredDeliveryPlanId,
-    ) -> BoxFuture<'_, Result<Option<crate::authored_delivery::AuthoredDeliveryHistory>, Error>>
-    {
+    ) -> BoxFuture<'_, Result<Option<AuthoredDeliveryHistory>, Error>> {
         Box::pin(async { Err(Error::BackendUnavailable) })
     }
+
+    /// Reads the canonical source and bound signing authority in one snapshot.
+    fn authored_signing_authority(
+        &self,
+        _artifact_id: AuthoredArtifactId,
+        _plan_id: AuthoredDeliveryPlanId,
+    ) -> BoxFuture<'_, Result<AuthoredSigningAuthority, Error>> {
+        Box::pin(async { Err(Error::BackendUnavailable) })
+    }
+
+    /// Reads the exact delivery history with its observed canonical source token.
+    fn authored_delivery_history_with_source(
+        &self,
+        _plan_id: AuthoredDeliveryPlanId,
+    ) -> BoxFuture<'_, Result<(AuthoredDeliveryHistory, EventSourceToken), Error>> {
+        Box::pin(async { Err(Error::BackendUnavailable) })
+    }
+
     fn execute_authored(
         &self,
         command: AuthoredAtomicCommand,

@@ -220,6 +220,8 @@ pub enum Error {
     VerificationFailed,
     PolicyRejected,
     StorageConflict,
+    /// The caller's canonical event fence is stale. Refresh and revalidate intent.
+    SourceEpochChanged,
     /// Capacity failure; original effects may already be durable and require reconciliation.
     StorageSpaceInsufficient,
     StorageFailed,
@@ -258,6 +260,7 @@ impl core::fmt::Display for Error {
             Self::VerificationFailed => "sync event verification failed",
             Self::PolicyRejected => "sync admission policy rejected the event",
             Self::StorageConflict => "sync input conflicts with durable storage state",
+            Self::SourceEpochChanged => "sync canonical event source changed",
             Self::StorageSpaceInsufficient => "sync storage space is insufficient",
             Self::StorageFailed => "sync storage operation failed",
             Self::InvalidIngestReceipt => "sync storage returned an invalid ingest receipt",

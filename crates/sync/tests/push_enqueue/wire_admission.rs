@@ -20,7 +20,7 @@ impl Variant {
     }
 }
 
-fn verified_admission(event: SignedEvent) -> EventAdmission {
+pub(super) fn verified_admission(event: SignedEvent) -> EventAdmission {
     let target = Target::new(TransportId::NOSTR, "wss://relay.example").expect("target");
     let verified = verify::signature(
         verify::id(RawEvent::new(event.envelope().clone())).expect("identifier"),
@@ -74,6 +74,7 @@ fn alternate(original: &SignedEvent, variant: Variant) -> SignedEvent {
 async fn exercise(
     storage: Arc<dyn SyncStorage>,
     variant: Variant,
+    guarded: bool,
 ) -> (SignedEvent, SignedEvent, SyncId) {
     let sink = Arc::new(ScriptedSink::new([DeliveryBehavior::Outcomes(vec![
         DeliveryOutcome::accepted(),
@@ -92,10 +93,13 @@ async fn exercise(
     .build()
     .expect("engine");
     let push = request(119, "wss://relay.example");
-    let signed = engine
-        .sign_prepared(push.clone())
-        .await
-        .expect("actual signed artifact");
+    let initial = storage.source_token().await.unwrap();
+    let signed = if guarded {
+        engine.sign_prepared_at(push.clone(), initial).await
+    } else {
+        engine.sign_prepared(push.clone()).await
+    }
+    .expect("actual signed artifact");
     let original = signed
         .artifact()
         .signed()
@@ -118,7 +122,17 @@ async fn exercise(
         Err(radroots_storage::Error::EventConflict)
     );
 
-    let result = engine.admit_signed(push.operation_id()).await;
+    let result = if guarded {
+        assert_eq!(
+            engine.admit_signed_at(push.operation_id(), initial).await,
+            Err(Error::SourceEpochChanged)
+        );
+        engine
+            .admit_signed_at(push.operation_id(), storage.source_token().await.unwrap())
+            .await
+    } else {
+        engine.admit_signed(push.operation_id()).await
+    };
     if variant.permits_admission() {
         assert!(
             result
@@ -134,10 +148,46 @@ async fn exercise(
                 .expect("exact admission replay")
                 .is_replay()
         );
-        engine
-            .deliver_push(push.operation_id())
-            .await
-            .expect("original delivery");
+        if guarded {
+            assert!(
+                engine
+                    .sign_prepared_at(push.clone(), initial)
+                    .await
+                    .unwrap()
+                    .is_replay()
+            );
+            assert!(
+                engine
+                    .admit_signed_at(push.operation_id(), initial)
+                    .await
+                    .unwrap()
+                    .is_replay()
+            );
+            assert_eq!(
+                engine.deliver_push_at(push.operation_id(), initial).await,
+                Err(Error::SourceEpochChanged)
+            );
+            let token = storage.source_token().await.unwrap();
+            assert!(
+                !engine
+                    .deliver_push_at(push.operation_id(), token)
+                    .await
+                    .unwrap()
+                    .is_replay()
+            );
+            assert!(
+                engine
+                    .deliver_push_at(push.operation_id(), initial)
+                    .await
+                    .unwrap()
+                    .is_replay()
+            );
+        } else {
+            engine
+                .deliver_push(push.operation_id())
+                .await
+                .expect("original delivery");
+        }
         let requests = sink.requests.lock().expect("delivery records");
         assert_eq!(requests.len(), 1);
         assert_eq!(
@@ -200,6 +250,7 @@ fn memory_wire_variants_preserve_both_originals_and_refuse_profile_or_signature_
                 SourceGeneration::new([generation; 32]).expect("generation"),
             )),
             variant,
+            false,
         ));
     }
 }
@@ -228,7 +279,7 @@ async fn sqlite_wire_variants_preserve_both_originals_across_explicit_close_and_
             .await
             .expect("SQLite"),
         );
-        let (original, remote, operation_id) = exercise(storage.clone(), variant).await;
+        let (original, remote, operation_id) = exercise(storage.clone(), variant, false).await;
         storage.close().await.expect("explicit close");
         let reopened = Arc::new(
             SqliteStorage::open(OpenOptions::new(paths, OpenMode::ReadOnly))
@@ -279,4 +330,25 @@ async fn sqlite_wire_variants_preserve_both_originals_across_explicit_close_and_
         );
         reopened.close().await.expect("close inspection");
     }
+}
+
+#[tokio::test]
+async fn guarded_actions_keep_exact_wire_and_replay_progress_on_both_providers() {
+    let generation = SourceGeneration::new([97; 32]).unwrap();
+    let memory = Arc::new(MemoryStorage::new(generation));
+    let directory = tempfile::tempdir().unwrap();
+    let paths = Paths::from_directory(directory.path()).unwrap();
+    let sqlite = Arc::new(
+        SqliteStorage::open(
+            OpenOptions::new(paths, OpenMode::Create)
+                .with_source_generation(generation, 1)
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    );
+    for storage in [memory as Arc<dyn SyncStorage>, sqlite.clone()] {
+        exercise(storage, Variant::Reordered, true).await;
+    }
+    sqlite.close().await.unwrap();
 }

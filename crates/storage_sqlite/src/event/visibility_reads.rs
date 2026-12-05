@@ -1,6 +1,6 @@
 use super::*;
 use radroots_event::id::Nip01Coordinate;
-use radroots_storage::event::VisibilityIndexBounds;
+use radroots_storage::event::{VisibilityIndexBounds, replaceable_head_key};
 
 type Transaction<'a> = sqlx::Transaction<'a, Sqlite>;
 
@@ -49,6 +49,52 @@ impl SqliteStorage {
             u64_from_i64(row.try_get("verified_events").map_err(map_corrupt)?)?,
             u64_from_i64(row.try_get("visible_events").map_err(map_corrupt)?)?,
         )
+    }
+
+    pub(super) async fn indexed_replaceable_head(
+        &self,
+        coordinate: EventHeadCoordinate,
+        expected: EventSourceToken,
+    ) -> Result<Option<CurrentEventHead>, Error> {
+        let key = replaceable_head_key(&coordinate)?;
+        let mut transaction = self.pool.begin().await.map_err(map_backend)?;
+        self.visibility_header(&mut transaction, Some(expected))
+            .await?;
+        let sql = "SELECT head.event_id, metadata.created_at
+                   FROM radroots_runtime_visibility_heads AS head
+                   LEFT JOIN radroots_runtime_visibility_events AS metadata
+                     ON metadata.source_generation = head.source_generation
+                    AND metadata.source_sequence = head.source_sequence
+                    AND metadata.event_id = head.event_id
+                    AND metadata.head_coordinate = head.head_coordinate
+                   WHERE head.source_generation = ? AND head.head_coordinate = ?";
+        #[cfg(test)]
+        self.work.request(work::Read::Keys, sql);
+        let row = sqlx::query(sql)
+            .bind(self.generation.as_bytes().as_slice())
+            .bind(key.as_slice())
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(map_backend)?;
+        #[cfg(test)]
+        self.work.keys_returned(usize::from(row.is_some()));
+        transaction.commit().await.map_err(map_backend)?;
+        row.map(|row| {
+            let event_id: Vec<u8> = row.try_get("event_id").map_err(map_corrupt)?;
+            let created_at: Vec<u8> = row.try_get("created_at").map_err(map_corrupt)?;
+            Ok(CurrentEventHead {
+                coordinate,
+                event_id: EventId::from_bytes(
+                    event_id.try_into().map_err(|_| Error::CorruptStoredEvent)?,
+                ),
+                created_at: u64::from_be_bytes(
+                    created_at
+                        .try_into()
+                        .map_err(|_| Error::CorruptStoredEvent)?,
+                ),
+            })
+        })
+        .transpose()
     }
 
     pub(super) async fn indexed_visible_page(

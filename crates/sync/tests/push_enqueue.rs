@@ -31,9 +31,12 @@ use radroots_signing::{
 use radroots_storage::{
     EventStore, Journal, Outbox, ProjectionStore,
     atomic::AtomicStorage,
-    authored_atomic::AuthoredAtomicStorage,
-    authored_delivery::AuthoredDeliveryState,
-    event::{EventQuery, EventQueryBounds, SourceGeneration},
+    authored::WorkPhase,
+    authored_atomic::{
+        AuthoredAtomicCommand, AuthoredAtomicStorage, AuthoredSigningAuthority, ClaimAuthoredTarget,
+    },
+    authored_delivery::{AuthoredDeliveryHistory, AuthoredDeliveryPlanId, AuthoredDeliveryState},
+    event::{EventAdmission, EventQuery, EventQueryBounds, EventSourceToken, SourceGeneration},
     journal::{IdempotencyKey, OperationInstanceId},
     memory::MemoryStorage,
     status::StorageStatusProvider,
@@ -71,6 +74,11 @@ mod wire_admission;
 
 struct MockSink;
 
+type BeforeEffectSnapshot = Box<
+    dyn FnOnce() -> radroots_transport::BoxFuture<'static, Result<(), radroots_storage::Error>>
+        + Send,
+>;
+
 struct FaultStorage {
     capacity: Mutex<Option<capacity::Fault>>,
     inner: Arc<MemoryStorage>,
@@ -81,6 +89,8 @@ struct FaultStorage {
     remaining: AtomicUsize,
     admit_error: AtomicUsize,
     prepared: Mutex<Option<radroots_storage::authored_atomic::AuthoredAtomicOutcome>>,
+    source_race: Mutex<Option<(WorkPhase, EventAdmission)>>,
+    before_effect_snapshot: Mutex<Option<(usize, BeforeEffectSnapshot)>>,
 }
 
 impl FaultStorage {
@@ -97,6 +107,8 @@ impl FaultStorage {
             remaining: AtomicUsize::new(0),
             admit_error: AtomicUsize::new(0),
             prepared: Mutex::new(None),
+            source_race: Mutex::new(None),
+            before_effect_snapshot: Mutex::new(None),
         }
     }
 
@@ -123,9 +135,32 @@ impl FaultStorage {
     fn fail_admission_with(&self, value: usize) {
         self.admit_error.store(value, Ordering::Relaxed);
     }
+
+    async fn run_effect_snapshot_hook(&self) -> Result<(), radroots_storage::Error> {
+        let hook = {
+            let mut pending = self.before_effect_snapshot.lock().unwrap();
+            match pending.as_mut() {
+                Some((remaining, _)) if *remaining > 0 => {
+                    *remaining -= 1;
+                    None
+                }
+                _ => pending.take().map(|(_, hook)| hook),
+            }
+        };
+        if let Some(hook) = hook {
+            hook().await?;
+        }
+        Ok(())
+    }
 }
 
 impl EventStore for FaultStorage {
+    fn source_token(
+        &self,
+    ) -> radroots_transport::BoxFuture<'_, Result<EventSourceToken, radroots_storage::Error>> {
+        self.inner.source_token()
+    }
+
     fn status(
         &self,
     ) -> radroots_transport::BoxFuture<
@@ -147,6 +182,16 @@ impl EventStore for FaultStorage {
             3 => Box::pin(async { Err(radroots_storage::Error::SpaceInsufficient) }),
             _ => EventStore::admit(self.inner.as_ref(), value),
         }
+    }
+    fn admit_at(
+        &self,
+        value: EventAdmission,
+        expected: EventSourceToken,
+    ) -> radroots_transport::BoxFuture<
+        '_,
+        Result<radroots_storage::event::AdmissionReceipt, radroots_storage::Error>,
+    > {
+        self.inner.admit_at(value, expected)
     }
     fn query_raw(
         &self,
@@ -489,6 +534,31 @@ impl StorageStatusProvider for FaultStorage {
 }
 
 impl AuthoredAtomicStorage for FaultStorage {
+    fn authored_signing_authority(
+        &self,
+        artifact: radroots_storage::authored::AuthoredArtifactId,
+        plan: AuthoredDeliveryPlanId,
+    ) -> radroots_transport::BoxFuture<'_, Result<AuthoredSigningAuthority, radroots_storage::Error>>
+    {
+        Box::pin(async move {
+            self.run_effect_snapshot_hook().await?;
+            self.inner.authored_signing_authority(artifact, plan).await
+        })
+    }
+
+    fn authored_delivery_history_with_source(
+        &self,
+        plan: AuthoredDeliveryPlanId,
+    ) -> radroots_transport::BoxFuture<
+        '_,
+        Result<(AuthoredDeliveryHistory, EventSourceToken), radroots_storage::Error>,
+    > {
+        Box::pin(async move {
+            self.run_effect_snapshot_hook().await?;
+            self.inner.authored_delivery_history_with_source(plan).await
+        })
+    }
+
     fn execute_authored(
         &self,
         command: radroots_storage::authored_atomic::AuthoredAtomicCommand,
@@ -502,6 +572,24 @@ impl AuthoredAtomicStorage for FaultStorage {
             let receipt =
                 AuthoredAtomicStorage::execute_authored(self.inner.as_ref(), command.clone())
                     .await?;
+            if let AuthoredAtomicCommand::Claim(value) = &command {
+                let phase = match value.target() {
+                    ClaimAuthoredTarget::ArtifactSigning(_) => WorkPhase::Signing,
+                    ClaimAuthoredTarget::ArtifactAdmission(_) => WorkPhase::Admission,
+                    ClaimAuthoredTarget::DeliveryPlan(_) => WorkPhase::Delivery,
+                };
+                let admission = {
+                    let mut race = self.source_race.lock().unwrap();
+                    if race.as_ref().is_some_and(|(armed, _)| *armed == phase) {
+                        race.take().map(|(_, admission)| admission)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(admission) = admission {
+                    self.inner.admit(admission).await?;
+                }
+            }
             capacity::inject(self, &command, true)?;
             delivery_evidence::inject(self, &command, false).await;
             if matches!(
@@ -1118,6 +1206,203 @@ fn fault_engine(
 fn execute_to_admitted(engine: &Engine, push: &PushRequest) {
     block_on(engine.sign_prepared(push.clone())).expect("sign prepared push");
     block_on(engine.admit_signed(push.operation_id())).expect("admit signed push");
+}
+
+fn unrelated_canonical_admission() -> EventAdmission {
+    let signer = Arc::new(MockSigner::new(SignBehavior::Success {
+        completed_at_unix_ms: 1_800_000_200_500,
+    }));
+    let (other, _) = setup_engine(signer);
+    let other = block_on(other.sign_prepared(food_request(187, "wss://relay.example")))
+        .unwrap()
+        .artifact()
+        .signed()
+        .unwrap()
+        .event()
+        .clone();
+    wire_admission::verified_admission(other)
+}
+
+#[test]
+fn guarded_actions_refuse_source_change_after_claim_without_a_fresh_effect() {
+    let mutation = unrelated_canonical_admission();
+    for phase in [
+        WorkPhase::Signing,
+        WorkPhase::Admission,
+        WorkPhase::Delivery,
+    ] {
+        let storage = Arc::new(FaultStorage::new(188));
+        let sink = Arc::new(ScriptedSink::new([]));
+        let signer = Arc::new(MockSigner::new(SignBehavior::Success {
+            completed_at_unix_ms: 1_800_000_200_500,
+        }));
+        let engine = fault_engine(storage.clone(), signer.clone(), sink.clone());
+        let push = request(188, "wss://relay.example");
+        let id = push.operation_id();
+        let event_id = *push.plan().expected_event_id();
+        if phase != WorkPhase::Signing {
+            block_on(engine.sign_prepared(push.clone())).unwrap();
+        }
+        if phase == WorkPhase::Delivery {
+            block_on(engine.admit_signed(id)).unwrap();
+        }
+        let prior_calls = signer.calls.load(Ordering::Relaxed);
+        let expected = block_on(storage.source_token()).unwrap();
+        *storage.source_race.lock().unwrap() = Some((phase, mutation.clone()));
+        let result = match phase {
+            WorkPhase::Signing => block_on(engine.sign_prepared_at(push, expected)).map(|_| ()),
+            WorkPhase::Admission => block_on(engine.admit_signed_at(id, expected)).map(|_| ()),
+            WorkPhase::Delivery => block_on(engine.deliver_push_at(id, expected)).map(|_| ()),
+        };
+        assert_eq!(result, Err(Error::SourceEpochChanged));
+        assert_eq!(
+            block_on(storage.source_token()).unwrap().epoch(),
+            expected.epoch() + 1
+        );
+        assert_eq!(signer.calls.load(Ordering::Relaxed), prior_calls);
+        assert!(sink.requests.lock().unwrap().is_empty());
+        let status = block_on(engine.push_status(id)).unwrap().unwrap();
+        assert_eq!(status.delivery_plan().attempt_count(), 0);
+        assert!(status.delivery_plan().delivery_facts().is_empty());
+        match phase {
+            WorkPhase::Signing => {
+                assert!(status.artifact().signed().is_none());
+                assert!(status.artifact().signing_claim().is_none());
+                assert_eq!(
+                    status.artifact().last_failure().unwrap().code(),
+                    "signing_source_changed"
+                );
+            }
+            WorkPhase::Admission => {
+                assert!(!status.artifact().admission_state().is_admitted());
+                assert!(status.artifact().admission_claim().is_none());
+                assert_eq!(
+                    status.artifact().last_failure().unwrap().code(),
+                    "admission_source_changed"
+                );
+                let query =
+                    EventQuery::for_ids(EventQueryBounds::first(1).unwrap(), vec![event_id])
+                        .unwrap();
+                assert!(
+                    block_on(storage.query_raw(query))
+                        .unwrap()
+                        .items()
+                        .is_empty()
+                );
+            }
+            WorkPhase::Delivery => {
+                assert!(status.artifact().admission_state().is_admitted());
+                // The retained claim remains conservative durable history.
+                assert!(status.delivery_history().has_unresolved_claims());
+            }
+        }
+    }
+}
+
+#[test]
+fn guarded_effects_refuse_stopped_or_expired_claims_at_the_provider_snapshot() {
+    for signing in [true, false] {
+        for stop in [true, false] {
+            let storage = Arc::new(FaultStorage::new(189));
+            let clock = Arc::new(TestClock(AtomicU64::new(1_800_000_200_000)));
+            let sink = Arc::new(ScriptedSink::new([]));
+            let signer = Arc::new(MockSigner::new(SignBehavior::Success {
+                completed_at_unix_ms: 1_800_000_200_500,
+            }));
+            let engine = Arc::new(
+                Engine::builder(
+                    storage.clone(),
+                    clock.clone(),
+                    Arc::new(TestIds(AtomicU64::new(10))),
+                    DeadlinePolicy::new(10_000, 10_000, 10_000).unwrap(),
+                )
+                .sink(sink.clone())
+                .signer(signer.clone())
+                .build()
+                .unwrap(),
+            );
+            let push = request(189, "wss://relay.example");
+            let id = push.operation_id();
+            if !signing {
+                execute_to_admitted(&engine, &push);
+            }
+            let before_calls = signer.calls.load(Ordering::Relaxed);
+            let source = block_on(storage.source_token()).unwrap();
+            let actor = engine.clone();
+            *storage.before_effect_snapshot.lock().unwrap() = Some((
+                1,
+                Box::new(move || {
+                    Box::pin(async move {
+                        if stop {
+                            assert!(actor.cancel_push(id).await.unwrap().changed());
+                        } else {
+                            clock.0.fetch_add(10_000, Ordering::Relaxed);
+                        }
+                        Ok(())
+                    })
+                }),
+            ));
+
+            if signing {
+                let expected = if stop {
+                    Error::SigningCancelled
+                } else {
+                    Error::WorkClaimConflict
+                };
+                assert_eq!(
+                    block_on(engine.sign_prepared_at(push, source)),
+                    Err(expected)
+                );
+            } else {
+                let result = block_on(engine.deliver_push_at(id, source));
+                if stop {
+                    let receipt = result.unwrap();
+                    assert!(receipt.is_replay());
+                    assert_eq!(receipt.plan().state(), AuthoredDeliveryState::Cancelled);
+                } else {
+                    assert_eq!(result, Err(Error::WorkClaimConflict));
+                }
+            }
+            assert!(storage.before_effect_snapshot.lock().unwrap().is_none());
+            assert_eq!(block_on(storage.source_token()).unwrap(), source);
+            assert_eq!(signer.calls.load(Ordering::Relaxed), before_calls);
+            assert!(sink.requests.lock().unwrap().is_empty());
+            let status = block_on(engine.push_status(id)).unwrap().unwrap();
+            assert!(status.delivery_plan().delivery_facts().is_empty());
+        }
+    }
+}
+
+#[test]
+fn guarded_signing_storage_read_failure_never_starts_the_signer() {
+    for after_claim in [false, true] {
+        let storage = Arc::new(FaultStorage::new(190));
+        let signer = Arc::new(MockSigner::new(SignBehavior::Success {
+            completed_at_unix_ms: 1_800_000_200_500,
+        }));
+        let engine = fault_engine(storage.clone(), signer.clone(), Arc::new(MockSink));
+        let push = request(190, "wss://relay.example");
+        let id = push.operation_id();
+        let source = block_on(storage.source_token()).unwrap();
+        *storage.before_effect_snapshot.lock().unwrap() = Some((
+            usize::from(after_claim),
+            Box::new(|| Box::pin(async { Err(radroots_storage::Error::BackendUnavailable) })),
+        ));
+        assert_eq!(
+            block_on(engine.sign_prepared_at(push, source)),
+            Err(Error::StorageFailed)
+        );
+        assert_eq!(signer.calls.load(Ordering::Relaxed), 0);
+        let status = block_on(engine.push_status(id)).unwrap().unwrap();
+        assert!(status.artifact().signing_claim().is_none());
+        assert_eq!(
+            status
+                .artifact()
+                .last_failure()
+                .map(|failure| failure.code()),
+            after_claim.then_some("signing_source_unavailable"),
+        );
+    }
 }
 
 #[test]

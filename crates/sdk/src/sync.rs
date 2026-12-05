@@ -4,7 +4,9 @@
 use std::sync::Arc;
 
 #[cfg(feature = "sync")]
-use radroots_storage::{authored_delivery::AuthoredDeliveryPlan, projection::ProjectionId};
+use radroots_storage::{
+    authored_delivery::AuthoredDeliveryPlan, event::EventSourceToken, projection::ProjectionId,
+};
 #[cfg(feature = "sync")]
 use radroots_sync::{
     Engine, PullReceipt, PullRequest, PushRequest, SyncStatus,
@@ -177,12 +179,30 @@ impl<'a> Operations<'a> {
         self.engine.sign_prepared(request).await
     }
 
+    /// Checks the canonical event-source fence before invoking the signer.
+    pub async fn sign_prepared_at(
+        &self,
+        request: PushRequest,
+        expected: EventSourceToken,
+    ) -> Result<SigningRunReceipt, Error> {
+        self.engine.sign_prepared_at(request, expected).await
+    }
+
     /// Runs one bounded local-admission phase for a durably signed artifact.
     pub async fn admit_signed(
         &self,
         operation_id: radroots_sync::policy::SyncId,
     ) -> Result<AdmissionRunReceipt, Error> {
         self.engine.admit_signed(operation_id).await
+    }
+
+    /// Runs bounded local admission at an exact canonical event-source fence.
+    pub async fn admit_signed_at(
+        &self,
+        operation_id: radroots_sync::policy::SyncId,
+        expected: EventSourceToken,
+    ) -> Result<AdmissionRunReceipt, Error> {
+        self.engine.admit_signed_at(operation_id, expected).await
     }
 
     /// Prepares, signs, and locally admits one authored operation.
@@ -204,6 +224,15 @@ impl<'a> Operations<'a> {
         operation_id: radroots_sync::policy::SyncId,
     ) -> Result<DeliveryExecutionReceipt, Error> {
         self.engine.deliver_push(operation_id).await
+    }
+
+    /// Checks the canonical event-source fence before a fresh delivery attempt.
+    pub async fn deliver_push_at(
+        &self,
+        operation_id: radroots_sync::policy::SyncId,
+        expected: EventSourceToken,
+    ) -> Result<DeliveryExecutionReceipt, Error> {
+        self.engine.deliver_push_at(operation_id, expected).await
     }
 
     /// Attempts an exact subset while retaining the full durable request binding.

@@ -13,7 +13,20 @@ impl Engine {
         &self,
         operation_id: SyncId,
     ) -> Result<DeliveryExecutionReceipt, Error> {
-        self.deliver_push_inner(operation_id, None).await
+        self.deliver_push_inner(operation_id, None, None).await
+    }
+
+    /// Reconciles known delivery facts or checks the canonical fence before a fresh send.
+    ///
+    /// A stale fence withholds a fresh sink call. Retained facts and terminal
+    /// plans can still replay. The fence check does not span the transport call.
+    pub async fn deliver_push_at(
+        &self,
+        operation_id: SyncId,
+        expected: EventSourceToken,
+    ) -> Result<DeliveryExecutionReceipt, Error> {
+        self.deliver_push_inner(operation_id, None, Some(expected))
+            .await
     }
 
     /// Attempts only an exact nonempty subset of the frozen delivery targets.
@@ -24,13 +37,15 @@ impl Engine {
         operation_id: SyncId,
         selected: radroots_transport::TargetSet,
     ) -> Result<DeliveryExecutionReceipt, Error> {
-        self.deliver_push_inner(operation_id, Some(selected)).await
+        self.deliver_push_inner(operation_id, Some(selected), None)
+            .await
     }
 
     async fn deliver_push_inner(
         &self,
         operation_id: SyncId,
         selected: Option<radroots_transport::TargetSet>,
+        expected: Option<EventSourceToken>,
     ) -> Result<DeliveryExecutionReceipt, Error> {
         let status = self.push_status(operation_id).await?.ok_or_else(|| {
             if self.sink.is_none() {
@@ -80,6 +95,23 @@ impl Engine {
                 .validate_target_selection(selected)
                 .map_err(|_| Error::InvalidDeliveryRequest)?;
         }
+        if let Some(expected) = expected {
+            let (before, source) = self.delivery_history_with_source(plan.plan_id()).await?;
+            if before.plan().state().is_terminal() {
+                return Ok(DeliveryExecutionReceipt {
+                    plan: before.plan().clone(),
+                    replay: true,
+                });
+            }
+            if before.plan().pending_delivery_facts().next().is_some() {
+                let at = self.delivery_now()?.max(before.plan().updated_at_unix_ms());
+                let plan = self.reconcile_delivery(&before, None, at).await?;
+                return Ok(DeliveryExecutionReceipt { plan, replay: true });
+            }
+            if source != expected {
+                return Err(Error::SourceEpochChanged);
+            }
+        }
         let claimed = self.claim_delivery_plan(plan, now).await?;
         let claim = claimed
             .claim_evidence()
@@ -87,7 +119,13 @@ impl Engine {
             .ok_or(Error::StorageFailed)?;
         // Re-read after claim admission: an observed stop or newer worker must
         // prevent this callback from initiating an effect.
-        let current = self.delivery_history(claimed.plan_id()).await?;
+        let id = claimed.plan_id();
+        let (current, observed_source) = if expected.is_some() {
+            let (history, source) = self.delivery_history_with_source(id).await?;
+            (history, Some(source))
+        } else {
+            (self.delivery_history(id).await?, None)
+        };
         if current.plan().state().is_terminal() {
             return Ok(DeliveryExecutionReceipt {
                 plan: current.plan().clone(),
@@ -109,6 +147,9 @@ impl Engine {
                 .reconcile_delivery(&current, Some(fence), execution_started_at)
                 .await?;
             return Ok(DeliveryExecutionReceipt { plan, replay: true });
+        }
+        if observed_source != expected {
+            return Err(Error::SourceEpochChanged);
         }
         let outcome = if execution_started_at >= request.deadline_unix_ms() {
             DeliveryAttemptOutcome::SinkFailure(
@@ -218,11 +259,19 @@ impl Engine {
             .await
             .map_err(map_storage_error)?
             .ok_or(Error::StorageFailed)?;
-        history.validate().map_err(map_storage_error)?;
-        if history.plan().plan_id() != id {
-            return Err(Error::StorageFailed);
-        }
-        Ok(history)
+        validated_delivery_history(history, id)
+    }
+
+    async fn delivery_history_with_source(
+        &self,
+        id: AuthoredDeliveryPlanId,
+    ) -> Result<(AuthoredDeliveryHistory, EventSourceToken), Error> {
+        let (history, source) = self
+            .storage
+            .authored_delivery_history_with_source(id)
+            .await
+            .map_err(map_push_source_error)?;
+        Ok((validated_delivery_history(history, id)?, source))
     }
 
     async fn reconcile_delivery(
@@ -310,6 +359,17 @@ impl Engine {
         }
         Ok(claimed.clone())
     }
+}
+
+fn validated_delivery_history(
+    history: AuthoredDeliveryHistory,
+    id: AuthoredDeliveryPlanId,
+) -> Result<AuthoredDeliveryHistory, Error> {
+    history.validate().map_err(map_storage_error)?;
+    if history.plan().plan_id() != id {
+        return Err(Error::StorageFailed);
+    }
+    Ok(history)
 }
 
 fn reconciliation_retry(
