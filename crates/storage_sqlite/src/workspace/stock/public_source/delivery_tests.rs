@@ -409,30 +409,41 @@ async fn wrong_route_event_request_and_target_cannot_create_delivery_or_outcome_
 #[cfg(test)]
 #[tokio::test]
 async fn failed_attempt_and_observation_writes_roll_back_before_same_request_can_be_confirmed() {
-    for (attempt_fault, observation_fault) in [
+    for (attempt_fault, observation_fault, error) in [
         (
             "CREATE TRIGGER fault BEFORE INSERT ON stock_delivery_attempts BEGIN SELECT RAISE(ABORT,'fixture'); END",
             "CREATE TRIGGER fault BEFORE INSERT ON stock_delivery_observations BEGIN SELECT RAISE(IGNORE); END",
+            "storage_failure",
         ),
         (
             "CREATE TRIGGER fault BEFORE INSERT ON stock_delivery_attempts BEGIN SELECT RAISE(IGNORE); END",
             "CREATE TRIGGER fault BEFORE INSERT ON stock_delivery_observations BEGIN SELECT RAISE(ABORT,'fixture'); END",
+            "storage_failure",
         ),
         (
             "CREATE TRIGGER fault BEFORE INSERT ON stock_operations BEGIN SELECT RAISE(ABORT,'fixture'); END",
             "CREATE TRIGGER fault BEFORE INSERT ON stock_operations BEGIN SELECT RAISE(ABORT,'fixture'); END",
+            "storage_failure",
         ),
         (
             "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts BEGIN SELECT RAISE(ABORT,'fixture'); END",
             "CREATE TRIGGER fault BEFORE INSERT ON stock_operation_parts BEGIN SELECT RAISE(ABORT,'fixture'); END",
+            "storage_failure",
         ),
         (
             "CREATE TRIGGER fault BEFORE INSERT ON stock_delivery_attempts BEGIN SELECT RAISE(ABORT,'fixture'); END",
             "CREATE TRIGGER fault BEFORE INSERT ON stock_delivery_observations BEGIN SELECT RAISE(ABORT,'fixture'); END",
+            "storage_failure",
         ),
         (
             "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(ABORT,'fixture'); END",
             "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(ABORT,'fixture'); END",
+            "storage_failure",
+        ),
+        (
+            "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(IGNORE); END",
+            "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority BEGIN SELECT RAISE(IGNORE); END",
+            "recovery_required",
         ),
     ] {
         let (r, original, _, outer) = setup(17).await;
@@ -446,11 +457,18 @@ async fn failed_attempt_and_observation_writes_roll_back_before_same_request_can
                 .await
                 .unwrap_err()
                 .code(),
-            "storage_failure"
+            error
         );
         assert_eq!(inventory_minimum(&r).await, before);
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT count(*) FROM stock_delivery_attempts")
+                .fetch_one(&mut db)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM stock_operations WHERE family=11")
                 .fetch_one(&mut db)
                 .await
                 .unwrap(),
@@ -473,11 +491,18 @@ async fn failed_attempt_and_observation_writes_roll_back_before_same_request_can
                 .await
                 .unwrap_err()
                 .code(),
-            "storage_failure"
+            error
         );
         assert_eq!(inventory_minimum(&r).await, before);
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT count(*) FROM stock_delivery_observations")
+                .fetch_one(&mut db)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM stock_operations WHERE family=12")
                 .fetch_one(&mut db)
                 .await
                 .unwrap(),
@@ -492,6 +517,76 @@ async fn failed_attempt_and_observation_writes_roll_back_before_same_request_can
         db.close().await.unwrap();
         r.store.close().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn sqlite_transaction_rollback_preserves_delivery_records_and_allows_same_owner_retry() {
+    let (r, original, _, outer) = setup(17).await;
+    let envelope = committed_envelope(capture(&r, &original, &outer, None).await.unwrap());
+    let checkpoint = inventory_minimum(&r).await;
+    let mut db = database(&r).await;
+    let trigger = "CREATE TRIGGER fault BEFORE UPDATE ON stock_authority
+                   BEGIN SELECT RAISE(ROLLBACK,'fixture'); END";
+    let counts = "SELECT (SELECT count(*) FROM stock_operations WHERE family=11),
+                         (SELECT count(*) FROM stock_operations WHERE family=12),
+                         (SELECT count(*) FROM stock_delivery_attempts),
+                         (SELECT count(*) FROM stock_delivery_observations)";
+    sqlx::raw_sql(trigger).execute(&mut db).await.unwrap();
+    assert!(matches!(
+        r.store
+            .prepare_stock_delivery_attempt(request(&r, &original, &outer, 7).await, proof(&r))
+            .await,
+        Err(OperationError::StorageFailure)
+    ));
+    assert_eq!(inventory_minimum(&r).await, checkpoint);
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64, i64, i64)>(counts)
+            .fetch_one(&mut db)
+            .await
+            .unwrap(),
+        (0, 0, 0, 0)
+    );
+    sqlx::raw_sql("DROP TRIGGER fault")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let attempt = claim(&r, &original, &outer, 7).await;
+    assert_eq!(attempt.source().receipt(), envelope);
+    let checkpoint = inventory_minimum(&r).await;
+    let observation = observed(&attempt, DeliveryOutcome::accepted(), None);
+
+    sqlx::raw_sql(trigger).execute(&mut db).await.unwrap();
+    assert!(matches!(
+        r.store
+            .record_stock_delivery_observation(&r.binding, r.enrollment.proof(), &observation)
+            .await,
+        Err(OperationError::StorageFailure)
+    ));
+    assert_eq!(inventory_minimum(&r).await, checkpoint);
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64, i64, i64)>(counts)
+            .fetch_one(&mut db)
+            .await
+            .unwrap(),
+        (1, 0, 1, 0)
+    );
+    sqlx::raw_sql("DROP TRIGGER fault")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let retained = save(&r, &observation).await;
+    assert_eq!(retained.observation(), &observation);
+    assert_eq!(retained.observation().source(), envelope);
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64, i64, i64)>(counts)
+            .fetch_one(&mut db)
+            .await
+            .unwrap(),
+        (1, 1, 1, 1)
+    );
+    balances(&r, 80, 9, 0, 1, 3).await;
+    db.close().await.unwrap();
+    r.store.close().await.unwrap();
 }
 
 #[cfg(test)]
