@@ -56,6 +56,10 @@ impl Gate {
             released: false,
         };
     }
+    fn arm_root_seal(&self, schema: &'static str) {
+        // These writes open the old root once. Its key check wraps first.
+        self.arm(Direction::Wrap, schema, 1);
+    }
     fn pause(&self, direction: Direction, schema: &str) {
         let mut state = self.state.lock().unwrap();
         let Some(selection) = state.selection.as_mut() else {
@@ -211,7 +215,7 @@ async fn public_source_writes_recheck_expiry_and_head_rows_after_actual_protecti
         let capture = r.capture("listing_unsupported");
         let minimum = r.minimum().await;
         let mut raw = database(&r).await;
-        provider.gate.arm(Direction::Wrap, r.authority_schema(), 0);
+        provider.gate.arm_root_seal(r.authority_schema());
         let mut future = Box::pin(r.store.retain_stock_listing(
             r.binding.clone(),
             minimum,
@@ -268,9 +272,7 @@ async fn public_source_clock_reversal_during_protection_keeps_the_original_listi
     let minimum = r.minimum().await;
     assert_eq!(r.binding.observed_at().get(), 150);
     r.clock.0.store(155, Ordering::SeqCst);
-    // Opening the authority checks the key by wrapping first. Pause the
-    // next root wrap, which seals the already authorized new checkpoint.
-    provider.gate.arm(Direction::Wrap, r.authority_schema(), 1);
+    provider.gate.arm_root_seal(r.authority_schema());
     let mut future = Box::pin(r.store.retain_stock_listing(
         r.binding.clone(),
         minimum,
