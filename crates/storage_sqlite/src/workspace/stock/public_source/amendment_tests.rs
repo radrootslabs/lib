@@ -10,8 +10,8 @@ fn proof(r: &Rig) -> AttachmentProof {
         .unwrap()
 }
 use radroots_domain::{
-    AgreementLine, CommerceContent, CommerceHeader, CommercePayload, RecordId, Sequence, SourceId,
-    Terms, TermsAuthorization, TermsProposal,
+    AgreementLine, CommerceContent, CommerceHeader, CommercePayload, OrderId, RecordId, Sequence,
+    SourceId, Terms, TermsAuthorization, TermsProposal,
 };
 use radroots_protocol::{
     command::CapturedTermsInstallation,
@@ -238,6 +238,11 @@ async fn prepare_terms(
     r: &Rig,
     command: &CapturedTermsInstallation,
 ) -> Result<StockAcceptanceReceipt, OperationError> {
+    consent_terms(r, command).await?;
+    submit_terms(r, command).await
+}
+
+async fn consent_terms(r: &Rig, command: &CapturedTermsInstallation) -> Result<(), OperationError> {
     let capture = StockConsentCapture::prepare(
         SellerAuthoritySelection::from_attachment(r.enrollment.input()),
         r.enrollment.input().grant_id(),
@@ -255,6 +260,13 @@ async fn prepare_terms(
             r.enrollment.proof(),
         )
         .await?;
+    Ok(())
+}
+
+async fn submit_terms(
+    r: &Rig,
+    command: &CapturedTermsInstallation,
+) -> Result<StockAcceptanceReceipt, OperationError> {
     let (sources, listings, minimum) = minima(r).await;
     let request = StockAcceptanceRequest::capture_terms(
         r.binding.clone(),
@@ -272,6 +284,202 @@ async fn prepare_terms(
         StockAcceptanceOutcome::Prepared(value) => Ok(*value),
         _ => panic!("preparation must confirm"),
     }
+}
+
+#[tokio::test]
+async fn replacement_refuses_stale_expectations_without_creating_a_preparation() {
+    use crate::workspace::{StockInstallationRequest, stock::inventory::acceptance::codec};
+
+    let r = Rig::new().await;
+    seed(&r, "10").await;
+    let terms = inspect(&r).await.terms().clone();
+    let command = command(&r, 90, false).await;
+    consent(&r, &command).await;
+    let original = prepare(&r, &command).await.unwrap();
+    bound(bind(&r, &original, 42).await.unwrap());
+    let recipient = peer(&r, &original);
+    retain(&r, &original, recipient).await;
+    let installed = installed(install(&r, &original).await.unwrap());
+
+    let previous = history(&r).await;
+    let valid = proposal(&r, &original, amount(&terms, "5"), true).await;
+    let observed = history(&r).await;
+    let wire: serde_json::Value = serde_json::from_slice(valid.protected_wire()).unwrap();
+    let rejected = [
+        (
+            "/context/expected/agreement",
+            serde_json::json!(identity("request")),
+            OperationError::StaleState,
+        ),
+        (
+            "/context/expected/seller_sequence",
+            serde_json::json!("2"),
+            OperationError::StaleState,
+        ),
+        (
+            "/context/expected/order_id",
+            serde_json::json!(OrderId::from_bytes([84; 32])),
+            OperationError::StaleState,
+        ),
+        (
+            "/context/expected/buyer_head",
+            serde_json::json!(previous.analysis().buyer_head()),
+            OperationError::StaleState,
+        ),
+        (
+            "/context/expected/checkpoint",
+            serde_json::json!(previous.checkpoint().unwrap()),
+            OperationError::StaleState,
+        ),
+        (
+            "/input/terms_digest",
+            serde_json::json!(EncodedTerms::capture(&terms).unwrap().digest()),
+            OperationError::InvalidEvidence,
+        ),
+    ];
+    let mut db = database(&r).await;
+    for (index, (field, value, error)) in rejected.into_iter().enumerate() {
+        let mut candidate = wire.clone();
+        let operation = OperationId::from_bytes([111 + u8::try_from(index).unwrap(); 32]);
+        candidate["context"]["operation_id"] = serde_json::json!(operation);
+        let field_value = candidate.pointer_mut(field).unwrap();
+        assert_ne!(*field_value, value, "{field}");
+        *field_value = value;
+        let command = approved_terms_installation(candidate);
+        consent_terms(&r, &command).await.unwrap();
+
+        let before = minima(&r).await;
+        assert_eq!(
+            submit_terms(&r, &command).await.err(),
+            Some(error),
+            "{field}"
+        );
+        assert_eq!(minima(&r).await, before, "{field}");
+        assert!(
+            codec::read(
+                &mut db,
+                r.enrollment.input(),
+                &r.fixture.crypto(),
+                operation
+            )
+            .await
+            .unwrap()
+            .is_none(),
+            "{field}"
+        );
+    }
+    db.close().await.unwrap();
+    let after = history(&r).await;
+    assert_eq!(
+        after.analysis().buyer_head(),
+        observed.analysis().buyer_head()
+    );
+    assert_eq!(
+        after.analysis().seller_head(),
+        observed.analysis().seller_head()
+    );
+    assert_eq!(after.checkpoint(), observed.checkpoint());
+    let original_installation = r
+        .store
+        .stock_agreement_installation(
+            StockInstallationRequest::new(
+                r.binding.clone(),
+                inventory_minimum(&r).await,
+                original.attempt().operation_id(),
+                original.attempt().command_digest(),
+            ),
+            r.enrollment.proof(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(original_installation.record_id(), installed.record_id());
+    balances(&r, 80, 7, 0, 3, 3).await;
+    let prepared = prepare_terms(&r, &valid).await.unwrap();
+    assert_eq!(prepared.allocation_count(), 1);
+    balances(&r, 80, 5, 2, 3, 4).await;
+    r.store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn pending_replacement_blocks_another_preparation_until_its_abort_survives_reopen() {
+    use crate::workspace::stock::inventory::acceptance::codec;
+
+    let mut r = Rig::new().await;
+    seed(&r, "10").await;
+    let terms = inspect(&r).await.terms().clone();
+    let command = command(&r, 90, false).await;
+    consent(&r, &command).await;
+    let original = prepare(&r, &command).await.unwrap();
+    bound(bind(&r, &original, 42).await.unwrap());
+    let recipient = peer(&r, &original);
+    retain(&r, &original, recipient).await;
+    let existing = installed(install(&r, &original).await.unwrap());
+
+    let first = proposal(&r, &original, amount(&terms, "5"), true).await;
+    let pending = prepare_terms(&r, &first).await.unwrap();
+    balances(&r, 80, 5, 2, 3, 4).await;
+
+    let mut wire: serde_json::Value = serde_json::from_slice(first.protected_wire()).unwrap();
+    let competing_id = OperationId::from_bytes([111; 32]);
+    wire["context"]["operation_id"] = serde_json::json!(competing_id);
+    let next = approved_terms_installation(wire);
+    consent_terms(&r, &next).await.unwrap();
+    let before = minima(&r).await;
+    assert_eq!(
+        submit_terms(&r, &next).await.err(),
+        Some(OperationError::StaleState)
+    );
+    assert_eq!(minima(&r).await, before);
+    let mut db = database(&r).await;
+    assert!(
+        codec::read(
+            &mut db,
+            r.enrollment.input(),
+            &r.fixture.crypto(),
+            competing_id
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    db.close().await.unwrap();
+    assert_eq!(
+        submit_terms(&r, &first).await.unwrap().attempt(),
+        pending.attempt()
+    );
+    balances(&r, 80, 5, 2, 3, 4).await;
+
+    let aborted = super::aborts::released(super::aborts::abort(&r, &pending).await.unwrap());
+    assert_eq!(
+        aborted.attempt().operation_id(),
+        pending.attempt().operation_id()
+    );
+    balances(&r, 80, 7, 0, 3, 5).await;
+    let after_abort = inventory_minimum(&r).await;
+    reopen_plain(&mut r).await;
+    let recovered = super::aborts::released(super::aborts::abort(&r, &pending).await.unwrap());
+    assert_eq!(recovered.attempt(), aborted.attempt());
+    assert_eq!(inventory_minimum(&r).await, after_abort);
+
+    let resumed = submit_terms(&r, &next).await.unwrap();
+    assert_eq!(resumed.attempt().operation_id(), competing_id);
+    assert_eq!(resumed.order_id(), pending.order_id());
+    balances(&r, 80, 5, 2, 3, 6).await;
+    let resumed_checkpoint = inventory_minimum(&r).await;
+    assert_eq!(
+        submit_terms(&r, &next).await.unwrap().attempt(),
+        resumed.attempt()
+    );
+    assert_eq!(inventory_minimum(&r).await, resumed_checkpoint);
+    let retained_installation = r
+        .store
+        .stock_agreement_installation(super::request(&r, &original).await, r.enrollment.proof())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained_installation.record_id(), existing.record_id());
+    r.store.close().await.unwrap();
 }
 
 #[tokio::test]

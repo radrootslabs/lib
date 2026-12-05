@@ -368,7 +368,7 @@ async fn ordinary_outbox_refuses_retained_stock_signing_installation_and_transpo
     let operation = original.attempt().operation_id();
     let digest = original.attempt().command_digest();
     let recipient = outer.recipient();
-    let (outbox, outbox_proof) = ordinary_outbox(&r).await;
+    let (outbox, _, outbox_proof) = ordinary_outbox(&r).await;
     let copy = || {
         outbox_proof
             .with_secret(|secret| AttachmentProof::from_protected_input(secret))

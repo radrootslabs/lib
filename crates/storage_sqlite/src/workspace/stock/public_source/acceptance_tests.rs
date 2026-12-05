@@ -8,7 +8,7 @@ use radroots_storage::{
         InventoryOutcome, InventoryRequest, InventoryStore, StockAcceptanceOutcome,
         StockAcceptanceReceipt, StockAcceptanceRequest,
     },
-    workspace::seller_stock::StockResources,
+    workspace::{AttachmentInput, seller_stock::StockResources},
 };
 #[path = "signing_tests.rs"]
 mod signing;
@@ -81,6 +81,51 @@ async fn retained_inventory_preserves_the_pool_effect_and_original_movement() {
     db.close().await.unwrap();
     r.store.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn retained_inventory_requires_the_original_actor_predecessor_and_body_head() {
+    let r = Rig::new().await;
+    seed(&r, "10").await;
+    let grant = StockGrantEnrollment::prepare(
+        &SellerAuthoritySelection::from_attachment(r.enrollment.input()),
+        "inventory lineage fixture".into(),
+        UnixSeconds::new(230).unwrap(),
+        StockGrantScope::full_inventory(),
+    )
+    .unwrap();
+    assert!(matches!(
+        r.store
+            .enroll_stock_grant(
+                r.binding.clone(),
+                inventory_minimum(&r).await,
+                r.enrollment.proof(),
+                &grant,
+            )
+            .await
+            .unwrap(),
+        StockGrantOutcome::Committed(_)
+    ));
+    let alternate = r
+        .store
+        .authenticate(grant.input().clone(), grant.proof())
+        .await
+        .unwrap();
+    let checkpoint = inventory_minimum(&r).await;
+    let mut db = database(&r).await;
+    crate::workspace::stock::inventory::verify_retained_inventory_lineage(
+        &mut db,
+        r.enrollment.input(),
+        &r.fixture.crypto(),
+        &r.binding,
+        OperationId::from_bytes([81; 32]),
+        alternate.actor(),
+    )
+    .await;
+    db.close().await.unwrap();
+    assert_eq!(inventory_minimum(&r).await, checkpoint);
+    r.store.close().await.unwrap();
+}
+
 async fn inspect(r: &Rig) -> StockRequestSnapshot {
     let (private, public, _inventory) = minima(r).await;
     r.store
@@ -139,8 +184,8 @@ async fn inspect_named(r: &Rig, name: &str) -> StockRequestSnapshot {
         .await
         .unwrap()
 }
-async fn consent(r: &Rig, command: &CapturedOrderAcceptance) {
-    let scope = StockConsentCapture::prepare(
+fn consent_capture(r: &Rig, command: &CapturedOrderAcceptance) -> StockConsentCapture {
+    StockConsentCapture::prepare(
         SellerAuthoritySelection::from_attachment(r.enrollment.input()),
         r.enrollment.input().grant_id(),
         StockConsentMode::ExecuteAndRecover,
@@ -148,7 +193,10 @@ async fn consent(r: &Rig, command: &CapturedOrderAcceptance) {
         UnixSeconds::new(230).unwrap(),
         CapturedOrderAcceptance::parse(command.protected_wire()).unwrap(),
     )
-    .unwrap();
+    .unwrap()
+}
+async fn consent(r: &Rig, command: &CapturedOrderAcceptance) {
+    let scope = consent_capture(r, command);
     assert!(matches!(
         r.store
             .issue_stock_consent(
@@ -192,8 +240,8 @@ async fn prepare(
 }
 
 #[cfg(test)]
-async fn ordinary_outbox(r: &Rig) -> (NativeWorkspace, AttachmentProof) {
-    let (outbox, _, proof) = NativeWorkspace::initialize_local_outbox(
+async fn ordinary_outbox(r: &Rig) -> (NativeWorkspace, AttachmentInput, AttachmentProof) {
+    NativeWorkspace::initialize_local_outbox(
         &r.path.with_file_name("unsupported-acceptance-outbox"),
         crate::workspace::LocalOutboxConfig::seller(
             r.enrollment.input().participant(),
@@ -206,8 +254,7 @@ async fn ordinary_outbox(r: &Rig) -> (NativeWorkspace, AttachmentProof) {
         r.clock.clone(),
     )
     .await
-    .unwrap();
-    (outbox, proof)
+    .unwrap()
 }
 
 #[tokio::test]
@@ -223,7 +270,11 @@ async fn ordinary_outbox_refuses_stock_inventory_and_source_jobs_without_owner_e
     let mapping = OptionMappingKey::new(line.source().coordinate(), line.option_id());
     let listing = r.capture("listing_fixed");
     let revision = listing.listing_revision();
-    let (outbox, proof) = ordinary_outbox(&r).await;
+    let (outbox, outbox_input, proof) = ordinary_outbox(&r).await;
+    let ordinary_binding = outbox
+        .authenticate(outbox_input.clone(), &proof)
+        .await
+        .unwrap();
     let copy = || {
         proof
             .with_secret(|value| AttachmentProof::from_protected_input(value))
@@ -233,6 +284,20 @@ async fn ordinary_outbox_refuses_stock_inventory_and_source_jobs_without_owner_e
     let (source_minimum, listing_minimum, minimum) = minima(&r).await;
     let operation = command.context().operation_id();
     let subject = r.enrollment.input().grant_id();
+    let grant = StockGrantEnrollment::prepare(
+        &SellerAuthoritySelection::from_attachment(r.enrollment.input()),
+        "ordinary outbox refusal fixture".into(),
+        UnixSeconds::new(230).unwrap(),
+        StockGrantScope::full_inventory(),
+    )
+    .unwrap();
+    assert_eq!(
+        outbox
+            .enroll_stock_grant(r.binding.clone(), minimum, &proof, &grant)
+            .await
+            .err(),
+        Some(WorkspaceError::RecoveryRequired)
+    );
     assert_eq!(
         outbox
             .stock_authority(r.enrollment.input().clone(), &proof)
@@ -240,6 +305,24 @@ async fn ordinary_outbox_refuses_stock_inventory_and_source_jobs_without_owner_e
             .unwrap_err(),
         WorkspaceError::RecoveryRequired
     );
+    let new_pool = serde_json::json!({
+        "type": "stock.create_pool",
+        "context": context(&r, 83),
+        "input": {
+            "id": pool(83), "label": "synthetic pool", "unit": "each",
+            "tick_scale": "0", "initial_quantity": "3"
+        }
+    });
+    let inventory = InventoryRequest::from_protected_wire(
+        r.binding.clone(),
+        minimum,
+        &serde_json::to_vec(&new_pool).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        selected.execute_inventory(inventory, copy()).await,
+        Err(OperationError::UnsupportedOperation)
+    ));
     assert!(matches!(
         selected.prepare_stock_acceptance(request, copy()).await,
         Err(OperationError::UnsupportedOperation)
@@ -282,6 +365,17 @@ async fn ordinary_outbox_refuses_stock_inventory_and_source_jobs_without_owner_e
     ));
     assert!(matches!(
         outbox
+            .issue_stock_consent(
+                r.binding.clone(),
+                minimum,
+                &consent_capture(&r, &command),
+                &proof
+            )
+            .await,
+        Err(OperationError::UnsupportedOperation)
+    ));
+    assert!(matches!(
+        outbox
             .retain_stock_listing(r.binding.clone(), listing_minimum, &listing, &proof)
             .await,
         Err(OperationError::UnsupportedOperation)
@@ -316,11 +410,32 @@ async fn ordinary_outbox_refuses_stock_inventory_and_source_jobs_without_owner_e
             .await,
         Err(OperationError::UnsupportedOperation)
     ));
+    let source = capture_source(&r, "chat").await;
+    assert!(matches!(
+        outbox
+            .retain_stock_source(r.binding.clone(), source_minimum, &source, &proof)
+            .await,
+        Err(OperationError::UnsupportedOperation)
+    ));
+    assert!(matches!(
+        outbox
+            .stock_order_history(
+                r.binding.clone(),
+                minimum,
+                source_minimum,
+                listing_minimum,
+                scope(),
+                &proof
+            )
+            .await,
+        Err(OperationError::UnsupportedOperation)
+    ));
     let (after_source, after_listing, after_inventory) = minima(&r).await;
     assert_eq!(after_source, source_minimum);
     assert_eq!(after_listing, listing_minimum);
     assert_eq!(after_inventory, minimum);
     assert_pool(&r, 80, 10, 0, 1).await;
+    assert!(outbox.authenticate(outbox_input, &proof).await.unwrap() == ordinary_binding);
 
     let owner_proof = r.enrollment.proof();
     assert!(
