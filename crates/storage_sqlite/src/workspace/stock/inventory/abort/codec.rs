@@ -339,6 +339,61 @@ pub(in crate::workspace::stock) async fn verify_retained_abort(
     let invalid = Err(OperationError::RecoveryRequired);
     require_frame(header, &body, body_bytes).unwrap();
     require_original(header, &body, &original).unwrap();
+    let actor = input.participant();
+    plan_selector(connection, actor, body.operation, body.plan.as_ref())
+        .await
+        .unwrap();
+    let unused = OperationId::from_bytes([0x8c; 32]);
+    assert!(matches!(
+        Box::pin(read_entry(connection, input, crypto, body.operation)).await,
+        Err(OperationError::RecoveryRequired)
+    ));
+    assert!(
+        Box::pin(read_entry(connection, input, crypto, unused))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    if let Some(plan) = &body.plan {
+        assert_eq!(
+            plan_selector(connection, actor, body.operation, None).await,
+            invalid
+        );
+        assert_eq!(
+            plan_selector(connection, actor, unused, Some(plan)).await,
+            invalid
+        );
+        for crossed in [
+            Plan {
+                entry: unused,
+                head: plan.head,
+            },
+            Plan {
+                entry: plan.entry,
+                head: CheckpointDigest::from_bytes([0x8d; 32]),
+            },
+        ] {
+            assert_eq!(
+                plan_selector(connection, actor, body.operation, Some(&crossed)).await,
+                invalid
+            );
+        }
+    } else {
+        let absent_plan = Plan {
+            entry: unused,
+            head: CheckpointDigest::from_bytes([0x8d; 32]),
+        };
+        assert_eq!(
+            plan_selector(connection, actor, body.operation, Some(&absent_plan)).await,
+            invalid
+        );
+    }
+    let restored = Box::pin(read_entry(connection, input, crypto, header.operation))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.receipt.attempt(), expected.attempt());
+    assert_eq!(restored.receipt.released_pools(), expected.released_pools());
 
     let mut wrong_version = decode_body();
     wrong_version.version = 0;
