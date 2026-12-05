@@ -623,6 +623,95 @@ async fn capture_rechecks_original_claim_plan_root_and_grant_after_provider_io()
 
 #[cfg(test)]
 #[tokio::test]
+async fn retained_catalogs_admit_signing_plans_and_claims_at_their_original_boundaries() {
+    for catalog in [9, 10, 11] {
+        let mut r = Rig::with_catalog(catalog).await;
+        let (command, preparation) = prepared(&r).await;
+        let recipient = preparation.rumor().recipients()[0];
+        let proof = r.enrollment.proof();
+        let prepared_at = inventory_minimum(&r).await;
+        let result = bind(&r, &preparation, 42).await;
+        let plan = if catalog == 9 {
+            assert_eq!(result.err(), Some(OperationError::UnsupportedOperation));
+            assert_eq!(
+                retained(&r, &preparation).await.err(),
+                Some(OperationError::UnsupportedOperation)
+            );
+            None
+        } else {
+            let plan = bound(result.unwrap());
+            let stored = retained(&r, &preparation).await.unwrap().unwrap();
+            assert!(stored.plan().protected_wire() == plan.plan().protected_wire());
+            Some(plan)
+        };
+        let before_claim = inventory_minimum(&r).await;
+        let claimed = claim(&r, &preparation, recipient).await;
+        let reported = read(&r, &preparation, recipient).await;
+        let selected = selector(&r, &preparation, recipient).await;
+        let page = r
+            .store
+            .stock_signing_evidence_page(selected, None, proof)
+            .await;
+        let selected = selector(&r, &preparation, recipient).await;
+        let evidence = r
+            .store
+            .stock_signing_evidence(selected, [42; 32], proof)
+            .await;
+        let current = inventory_minimum(&r).await;
+        if catalog < 11 {
+            assert_eq!(claimed.err(), Some(OperationError::UnsupportedOperation));
+            assert_eq!(reported.err(), Some(OperationError::UnsupportedOperation));
+            assert_eq!(page.err(), Some(OperationError::UnsupportedOperation));
+            assert_eq!(evidence.err(), Some(OperationError::UnsupportedOperation));
+            assert_eq!(current, before_claim);
+        } else {
+            let StockClaimOutcome::Fresh(permit) = claimed.unwrap() else {
+                panic!("catalog eleven must confirm the original claim");
+            };
+            let report = reported.unwrap().unwrap();
+            assert_eq!(report.attempt_id(), permit.report().attempt_id());
+            assert_eq!(report.recipient(), recipient);
+            let page = page.unwrap();
+            assert!(page.receipts().is_empty());
+            assert_eq!(page.next(), None);
+            assert!(evidence.unwrap().is_none());
+            assert_eq!(current.revision().get(), before_claim.revision().get() + 1);
+        }
+        if catalog == 9 {
+            assert_eq!(current, prepared_at);
+        }
+
+        reopen_plain(&mut r).await;
+        assert_eq!(inventory_minimum(&r).await, current);
+        assert_eq!(
+            prepare(&r, &command).await.unwrap().attempt(),
+            preparation.attempt()
+        );
+        if let Some(plan) = plan {
+            let stored = retained(&r, &preparation).await.unwrap().unwrap();
+            assert!(stored.plan().protected_wire() == plan.plan().protected_wire());
+        }
+        let mut db = database(&r).await;
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(version, catalog);
+        let tables: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_schema WHERE type='table'
+             AND name IN ('stock_signing_claims', 'stock_signing_evidence')",
+        )
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+        assert_eq!(tables, if catalog == 11 { 2 } else { 0 });
+        db.close().await.unwrap();
+        r.store.close().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
 async fn bounded_evidence_pages_recover_all_original_outputs_by_operation_after_reopen() {
     let mut r = Rig::new().await;
     let receipt = ready(&r).await;
