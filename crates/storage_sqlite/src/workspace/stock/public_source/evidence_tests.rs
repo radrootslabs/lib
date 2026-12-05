@@ -303,6 +303,68 @@ async fn distinct_valid_original_encodings_append_without_replacing_the_first_ev
 
 #[cfg(test)]
 #[tokio::test]
+async fn native_typed_capture_enforces_raw_evidence_limit_and_original_workspace() {
+    const LIMIT: usize = 64 * 1024;
+    let mut r = Rig::new().await;
+    let preparation = ready(&r).await;
+    let recipient = preparation.rumor().recipients()[0];
+    let (attempt, raw) = obtained(&r, &preparation, recipient).await;
+    let before = inventory_minimum(&r).await;
+
+    let other = Rig::new().await;
+    assert_ne!(
+        other.binding.input().workspace_id(),
+        r.binding.input().workspace_id()
+    );
+    assert_eq!(
+        StockEvidenceCapture::verify(other.binding.clone(), &attempt, &raw, None).err(),
+        Some(OperationError::InvalidEvidence)
+    );
+    other.store.close().await.unwrap();
+
+    assert!(raw.len() < LIMIT);
+    let mut wire = " ".repeat(LIMIT - raw.len());
+    wire.push_str(&raw);
+    let maximum = StockEvidenceCapture::verify(r.binding.clone(), &attempt, &wire, None).unwrap();
+    wire.push(' ');
+    assert_eq!(wire.len(), LIMIT + 1);
+    assert_eq!(
+        StockEvidenceCapture::verify(r.binding.clone(), &attempt, &wire, None).err(),
+        Some(OperationError::Workspace(WorkspaceError::Capacity))
+    );
+    assert_eq!(wire.pop(), Some(' '));
+    assert_eq!(inventory_minimum(&r).await, before);
+    maximum.with_json(|bytes| assert!(bytes == wire));
+
+    let receipt = committed(
+        r.store
+            .capture_stock_signing_evidence(&maximum, r.enrollment.proof())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(receipt.signing_attempt_id(), attempt.attempt_id());
+    assert_eq!(
+        receipt.digest(),
+        &<[u8; 32]>::from(Sha256::digest(wire.as_bytes()))
+    );
+    reopen_plain(&mut r).await;
+    let original = r
+        .store
+        .stock_signing_evidence(
+            selector(&r, &preparation, recipient).await,
+            *receipt.digest(),
+            r.enrollment.proof(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.receipt(), receipt);
+    original.with_json(|bytes| assert!(bytes == wire));
+    r.store.close().await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
 async fn capture_refuses_wrong_recipient_bad_signature_and_wrong_original_credential() {
     let r = Rig::new().await;
     let receipt = ready(&r).await;
