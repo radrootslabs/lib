@@ -2161,7 +2161,7 @@ impl NostrSlot {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "memory"))]
     pub(crate) async fn hold_transition_for_test(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.transition.lock().await
     }
